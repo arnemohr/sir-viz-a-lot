@@ -734,6 +734,41 @@ impl FxComputePipeline {
         }
     }
 
+    /// P2.5.5 — Build the `mask_collision_reflection` variant.
+    pub fn new_collision_reflection(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        let compute_bgl = Self::make_sdf_compute_bgl(device, "collision_reflection compute bgl");
+        let compute_src = format!(
+            "{}\n{}",
+            SDF_HELPER_WGSL,
+            include_str!("shaders/fx_particles_collision_reflection.wgsl")
+        );
+        let compute_pipeline = Self::make_sdf_compute_pipeline(
+            device,
+            "fx_particles_collision_reflection.wgsl",
+            &compute_src,
+            &compute_bgl,
+            "collision_reflection compute pipeline",
+        );
+        let (render_pipeline, render_bgl) =
+            Self::make_particle_render_pipeline(device, target_format, "collision_reflection");
+        let (params_buf, clock_buf, res_buf, ssbo) =
+            Self::make_particle_buffers(device, "collision_reflection");
+        Self {
+            compute_pipeline,
+            compute_bgl,
+            render_pipeline,
+            render_bgl,
+            params_buf,
+            clock_buf,
+            res_buf,
+            ssbo,
+            write_idx: std::cell::Cell::new(0),
+        }
+    }
+
     /// P2.5.2–P2.5.5 — SDF-reading compute dispatch.
     ///
     /// Identical to `dispatch_compute` except it also binds `sdf_view` at
