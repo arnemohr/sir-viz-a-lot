@@ -702,6 +702,38 @@ impl FxComputePipeline {
         }
     }
 
+    /// P2.5.4 — Build the `mask_field_flow` variant.
+    pub fn new_field_flow(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let compute_bgl = Self::make_sdf_compute_bgl(device, "field_flow compute bgl");
+        let compute_src = format!(
+            "{}\n{}",
+            SDF_HELPER_WGSL,
+            include_str!("shaders/fx_particles_field_flow.wgsl")
+        );
+        let compute_pipeline = Self::make_sdf_compute_pipeline(
+            device,
+            "fx_particles_field_flow.wgsl",
+            &compute_src,
+            &compute_bgl,
+            "field_flow compute pipeline",
+        );
+        let (render_pipeline, render_bgl) =
+            Self::make_particle_render_pipeline(device, target_format, "field_flow");
+        let (params_buf, clock_buf, res_buf, ssbo) =
+            Self::make_particle_buffers(device, "field_flow");
+        Self {
+            compute_pipeline,
+            compute_bgl,
+            render_pipeline,
+            render_bgl,
+            params_buf,
+            clock_buf,
+            res_buf,
+            ssbo,
+            write_idx: std::cell::Cell::new(0),
+        }
+    }
+
     /// P2.5.2–P2.5.5 — SDF-reading compute dispatch.
     ///
     /// Identical to `dispatch_compute` except it also binds `sdf_view` at
