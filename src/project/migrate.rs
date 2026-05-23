@@ -3,8 +3,8 @@
 
 use serde_json::Value;
 
-use super::ProjectError;
 use super::schema::CURRENT_SCHEMA_VERSION;
+use super::ProjectError;
 
 /// Side-channel signal returned alongside the migrated value so callers
 /// can populate `Project.transient_audit_signals` after deserialise.
@@ -45,7 +45,7 @@ pub fn migrate(mut value: Value) -> Result<(Value, MigrationOutcome), ProjectErr
         // layer's new `warp` field. `Project.warps` is preserved during
         // T3.0a so the renderer + audit + mutations keep compiling; T3.0b
         // deletes it once the render graph reads per-layer warps.
-        0..=10 => {
+        0..=11 => {
             if version <= 2 {
                 migrate_v2_to_v3_layers(&mut value);
             }
@@ -116,6 +116,14 @@ pub fn migrate(mut value: Value) -> Result<(Value, MigrationOutcome), ProjectErr
             //     by `mask_graph` for rendering.
             if version <= 10 {
                 migrate_v10_to_v11_mask_graph(&mut value);
+            }
+            // v11 → v12 (005-T2.1):
+            //   • No-op structural bump. Registers the version step so the
+            //     dispatch table knows about it and future readers can
+            //     identify when the `Effect::LightTrail` variant was
+            //     introduced (T2.2).
+            if version <= 11 {
+                migrate_v11_to_v12_noop(&mut value);
             }
             value["schema_version"] = serde_json::json!(CURRENT_SCHEMA_VERSION);
             Ok((value, outcome))
@@ -202,6 +210,21 @@ fn migrate_v8_to_v9_scenes_to_cues(value: &mut Value) {
             cue_obj.entry("out_time_osc").or_insert(Value::Null);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 005-T2.1 — v11 → v12: no-op structural bump.
+// ---------------------------------------------------------------------------
+
+/// 005-T2.1 — No-op migration from v11 to v12.
+///
+/// The version step exists so the dispatch table records the boundary and
+/// future readers can identify when `Effect::LightTrail` (T2.2) was
+/// introduced. No fields are added, removed, or renamed; v11 projects
+/// load and round-trip identically at v12.
+fn migrate_v11_to_v12_noop(_value: &mut Value) {
+    // Intentionally empty. The version bump in the caller (`migrate`) is the
+    // only observable change.
 }
 
 // ---------------------------------------------------------------------------
@@ -704,8 +727,8 @@ fn migrate_v2_to_v3_layers(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::migrate;
-    use crate::project::Project;
     use crate::project::schema::CURRENT_SCHEMA_VERSION;
+    use crate::project::Project;
 
     #[test]
     fn project_v0_migrate() {
@@ -833,11 +856,10 @@ mod tests {
         });
         let (out, outcome) = migrate(v).expect("migrate");
         // Top-level `warps` field is dropped from the migrated value.
-        assert!(
-            out.as_object()
-                .map(|o| !o.contains_key("warps"))
-                .unwrap_or(false)
-        );
+        assert!(out
+            .as_object()
+            .map(|o| !o.contains_key("warps"))
+            .unwrap_or(false));
         let p: Project = serde_json::from_value(out).expect("deserialize as v4");
         assert_eq!(p.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(outcome.previous_warp_count, 2);
@@ -1312,12 +1334,12 @@ mod tests {
 
     // --- P3.2.2 schema migration v7 → v8 tests ---
 
-    /// P7.4.1 — `CURRENT_SCHEMA_VERSION == 11` (bumped from 10 by P7.4.1).
+    /// 005-T2.1 — `CURRENT_SCHEMA_VERSION == 12` (bumped from 11 by 005-T2.1).
     #[test]
-    fn current_schema_version_is_11() {
+    fn current_schema_version_is_12() {
         assert_eq!(
-            CURRENT_SCHEMA_VERSION, 11,
-            "CURRENT_SCHEMA_VERSION must be 11 after P7.4.1"
+            CURRENT_SCHEMA_VERSION, 12,
+            "CURRENT_SCHEMA_VERSION must be 12 after 005-T2.1"
         );
     }
 
@@ -1420,7 +1442,7 @@ mod tests {
     #[test]
     fn old_v7_project_loads_identically_after_migration() {
         use crate::project::audit::{AuditEnv, AuditKind, ProjectAudit};
-        use crate::project::schema::{CURRENT_SCHEMA_VERSION, Project};
+        use crate::project::schema::{Project, CURRENT_SCHEMA_VERSION};
 
         // Construct a minimal v7 project JSON: one Image layer, one FxLayer,
         // no `zone_role` keys anywhere — simulates a pre-P3 saved project.
@@ -1807,5 +1829,109 @@ mod tests {
         } else {
             panic!("identity must have a Polygon node");
         }
+    }
+
+    // ---------------------------------------------------------------------------
+    // 005-T2.1 — v11 → v12 migration tests
+    // ---------------------------------------------------------------------------
+
+    /// 005-T2.1 — A v11 project loads and migrates to v12 with no semantic
+    /// change.  The migration is a structural no-op: every field present in
+    /// the v11 fixture must survive verbatim; only `schema_version` advances.
+    #[test]
+    fn migrate_v11_to_v12_is_noop() {
+        use crate::project::schema::Project;
+
+        let v11_json = serde_json::json!({
+            "schema_version": 11,
+            "layers": [
+                {
+                    "id": "layer-1",
+                    "kind": {"Svg": {"svg_path": "test.svg"}},
+                    "enabled": true,
+                    "transform": {"translate": [0.0, 0.0], "rotate_deg": 0.0, "scale": [1.0, 1.0], "anchor": [0.0, 0.0]},
+                    "effects": [],
+                    "blend_mode": "Normal",
+                    "opacity": 1.0,
+                    "warp": {
+                        "rows": 1,
+                        "cols": 1,
+                        "grid": [[[0.25, 0.25], [0.75, 0.25]], [[0.25, 0.75], [0.75, 0.75]]],
+                        "mask_polygon": [[0.1, 0.2], [0.8, 0.2], [0.8, 0.8]],
+                        "mask_feather": 0.05,
+                        "zone_role": null
+                    },
+                    "bezier_mesh": {
+                        "rows": 1,
+                        "cols": 1,
+                        "anchors": [[[0.25, 0.25], [0.75, 0.25]], [[0.25, 0.75], [0.75, 0.75]]],
+                        "handles_h": [[null, null], [null, null]],
+                        "handles_v": [[null, null], [null, null]],
+                        "mask_polygon": [[0.1, 0.2], [0.8, 0.2], [0.8, 0.8]],
+                        "mask_feather": 0.05,
+                        "zone_role": null
+                    },
+                    "mask_graph": {
+                        "nodes": [
+                            {"kind": "Polygon", "points": [[0.1, 0.2], [0.8, 0.2], [0.8, 0.8]], "feather": 0.05}
+                        ]
+                    }
+                }
+            ],
+            "output_targets": [{"fallback_index": 0, "rgb_matrix": [[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]]}]
+        });
+
+        let (migrated, _) = migrate(v11_json).expect("migrate v11 → v12");
+
+        // (a) schema_version advances to CURRENT_SCHEMA_VERSION (12).
+        assert_eq!(
+            migrated["schema_version"], CURRENT_SCHEMA_VERSION,
+            "schema_version must be 12 after v11→v12 migration"
+        );
+
+        // (b) No semantic change: layer fields are preserved verbatim.
+        let layer = &migrated["layers"][0];
+        assert_eq!(layer["id"], "layer-1");
+        assert_eq!(layer["blend_mode"], "Normal");
+        assert!((layer["opacity"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+        // warp grid preserved.
+        let grid = &layer["warp"]["grid"];
+        assert!((grid[0][0][0].as_f64().unwrap() - 0.25).abs() < 1e-4);
+        assert!((grid[1][1][0].as_f64().unwrap() - 0.75).abs() < 1e-4);
+
+        // mask_graph preserved.
+        let mg = &layer["mask_graph"];
+        assert!(!mg.is_null(), "mask_graph must survive v11→v12");
+        let nodes = mg["nodes"].as_array().expect("nodes is array");
+        assert_eq!(
+            nodes.len(),
+            1,
+            "single-node MaskGraph must survive unchanged"
+        );
+        assert_eq!(nodes[0]["kind"], "Polygon");
+        assert!((nodes[0]["feather"].as_f64().unwrap() - 0.05).abs() < 1e-6);
+
+        // Full round-trip through the typed struct confirms no data loss.
+        let project: Project =
+            serde_json::from_value(migrated).expect("deserialize migrated v12 project");
+        assert_eq!(project.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(project.layers.len(), 1);
+        let lc = &project.layers[0];
+        let mask_graph = lc.mask_graph.as_ref().expect("mask_graph must be Some");
+        assert_eq!(mask_graph.nodes.len(), 1);
+    }
+
+    /// 005-T2.1 — Saving a default project produces `schema_version: 12`.
+    #[test]
+    fn saving_project_produces_schema_version_12() {
+        use crate::project::schema::Project;
+
+        let project = Project::default();
+        let json_value = serde_json::to_value(&project).expect("serialize project");
+        assert_eq!(
+            json_value["schema_version"], CURRENT_SCHEMA_VERSION,
+            "serialized project must have schema_version == 12"
+        );
     }
 }
