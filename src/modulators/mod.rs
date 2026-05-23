@@ -267,6 +267,13 @@ pub fn project_audio_modulator_count(project: &crate::project::schema::Project) 
                         n += 1;
                     }
                 }
+                Effect::LightTrail { progress, .. } => {
+                    // 005-T2.2 — `progress` is the only Modulator-typed field
+                    // on LightTrail. All other parameters are static scalars.
+                    if progress.is_audio_bound() {
+                        n += 1;
+                    }
+                }
             }
         }
     }

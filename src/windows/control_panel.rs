@@ -1910,6 +1910,8 @@ pub(super) fn effect_label(e: &Effect) -> &'static str {
         Effect::Treatment { .. } => "Treatment",
         // PCleanup.1.4 — feedback / trails.
         Effect::Feedback { .. } => "Feedback",
+        // 005-T2.2 — light-trail stroke animation.
+        Effect::LightTrail { .. } => "Light Trail",
     }
 }
 
@@ -2250,6 +2252,10 @@ pub(super) fn show_effect(
                     );
                 }
             }
+        }
+        // 005-T2.2 — UI placeholder; full editor lands in a later task.
+        Effect::LightTrail { .. } => {
+            ui.label("Light Trail (UI coming in a future task).");
         }
     }
     change

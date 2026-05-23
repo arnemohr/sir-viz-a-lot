@@ -61,6 +61,8 @@ pub(crate) fn headline_for_effect(effect: &Effect) -> Option<HeadlineParam> {
         Effect::Transform { .. } => Some(HeadlineParam::Modulator(ModulatorField::TransformScaleX)),
         Effect::Feedback { .. } => Some(HeadlineParam::Modulator(ModulatorField::FeedbackDecay)),
         Effect::External { .. } => None,
+        // 005-T2.2 — no ModulatorField variant for progress yet; None for now.
+        Effect::LightTrail { .. } => None,
         Effect::Treatment { id, .. } => {
             let cap = crate::render::treatments::capability(id);
             cap.headline_param.map(HeadlineParam::TreatmentParam)
@@ -328,6 +330,10 @@ fn show_effect_full_params(
         Effect::Treatment { id, params, .. } => {
             let changes = show_treatment_params_read_only(ui, id, params, node_idx);
             treatment_changes.extend(changes);
+        }
+        // 005-T2.2 — UI placeholder; full editor lands in a later task.
+        Effect::LightTrail { .. } => {
+            ui.label("Light Trail (UI coming in a future task).");
         }
     }
 }

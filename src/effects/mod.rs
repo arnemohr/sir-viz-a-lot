@@ -4,6 +4,7 @@
 pub mod blur;
 pub mod color;
 pub mod feedback;
+pub mod light_trail;
 pub mod registry;
 pub mod tint;
 pub mod transform;
@@ -103,6 +104,41 @@ pub enum Effect {
         /// keeps pre-T1.2 saves loading.
         #[serde(default)]
         collage_paths: Vec<PathBuf>,
+    },
+    /// 005-T2.2 — animated light-trail stroke along a path. `progress` drives
+    /// the head position (0.0–1.0 along the path); `trail_length` controls how
+    /// far back the fading tail extends. GPU pipeline lands in T2.3+.
+    ///
+    /// `render` returns `false` (no-op placeholder) until the pipeline is
+    /// wired in T2.3. This keeps the enum exhaustive at compile time while
+    /// allowing the variant to round-trip through serde and the schema.
+    LightTrail {
+        /// Position of the trail head (0.0 = start, 1.0 = end of path).
+        progress: crate::modulators::Modulator,
+        /// Fraction of path covered by the fading tail (0.0–1.0).
+        trail_length: f32,
+        /// Pixel radius of the glowing head (1–256 px).
+        head_size: f32,
+        /// Width of the stroke in pixels (0.5–32 px).
+        stroke_width: f32,
+        /// Gaussian blur radius for the glow halo (0–128 px).
+        glow_blur: f32,
+        /// Opacity at the tail tip (0.0–1.0).
+        opacity_fade: f32,
+        /// Colour palette for the gradient.
+        palette: light_trail::Palette,
+        /// Fraction of the trail the gradient spans (0.0–1.0).
+        gradient_spread: f32,
+        /// Sub-path start (0.0–1.0).
+        start: f32,
+        /// Sub-path end (0.0–1.0).
+        end: f32,
+        /// Align stroke tangent to path direction.
+        align: bool,
+        /// Index into the project's path list.
+        path_index: u32,
+        /// Number of linear segments for path approximation (64–4096).
+        sample_resolution: u32,
     },
     /// PCleanup.1.4 — feedback / trails / motion smear. Blends the
     /// current-frame source with the previous frame's output of this
@@ -347,6 +383,10 @@ impl Effect {
                 );
                 true
             }
+            // 005-T2.2 — placeholder; returns false (no write) until T2.3
+            // wires the GPU pipeline. Returning false keeps the ping-pong
+            // pointer in place so the layer renders its source unchanged.
+            Effect::LightTrail { .. } => false,
             Effect::Treatment { id, params, .. } => {
                 // 004-T1.7 — per-layer treatment dispatch. Reuses the shared
                 // TreatmentPipeline (the same instance the global
@@ -427,7 +467,7 @@ pub fn intent_group(effect: &Effect) -> IntentGroup {
         Effect::Color { .. } | Effect::Tint { .. } => IntentGroup::Color,
         Effect::Blur { .. } => IntentGroup::Texture,
         Effect::Transform { .. } => IntentGroup::Warp,
-        Effect::Feedback { .. } => IntentGroup::Animate,
+        Effect::Feedback { .. } | Effect::LightTrail { .. } => IntentGroup::Animate,
         Effect::External { .. } => IntentGroup::Generative,
         Effect::Treatment { id, .. } => crate::render::treatments::intent_group_for_preset(id),
     }
@@ -509,6 +549,8 @@ pub fn effect_is_no_op(
             }
         }
         Effect::External { .. } => None,
+        // 005-T2.2 — no-op detection deferred to T2.3 (needs progress eval).
+        Effect::LightTrail { .. } => None,
         Effect::Treatment { id, params, .. } => {
             crate::render::treatments::treatment_is_no_op(id, params, layer)
         }
