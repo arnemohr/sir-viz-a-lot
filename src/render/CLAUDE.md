@@ -36,7 +36,7 @@ Per `EditingState`, every frame:
 5. `GammaPipeline` master pass.
 6. Optional `OverlayPipeline` editor chrome (`O` toggles).
 
-Effects are an **enum** (`Effect::{Color, Tint, Blur, Transform, External}`), not trait objects. Adding a variant without updating the renderer fails at compile time — preserve this property; do not move to dyn dispatch.
+Effects are an **enum** (`Effect::{Color, Tint, Blur, Transform, External, Treatment, Feedback, LightTrail}` — `src/effects/mod.rs`), not trait objects. `Treatment` is the 007 Look-chain node (the six `RenderCtx` context fields above exist for it); `Feedback` is the PCleanup.1.4 trails pass; `LightTrail` is 005's SDF pass. Adding a variant without updating the renderer fails at compile time — preserve this property; do not move to dyn dispatch.
 
 ## Show-day frame wrapper — do not bypass
 

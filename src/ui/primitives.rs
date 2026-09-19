@@ -1097,15 +1097,15 @@ pub fn selection_glyph(sel: Selection) -> &'static str {
     match sel {
         Selection::None => "\u{229E}",                   // ⊞ the show itself
         Selection::Layer(_) => "\u{25A3}",               // ▣
-        Selection::WarpCorner { .. } => "\u{2316}",      // ⌖ (007-T4.3: ✣ is tofu; ◆ collides with Content)
-        Selection::BezierHandle { .. } => "~",           // ~ (007-T4.3: ∿ is tofu)
-        Selection::MaskVertex { .. } => "\u{25C9}",      // ◉ (007-T4.3: ⬡ is tofu)
+        Selection::WarpCorner { .. } => "\u{2316}", // ⌖ (007-T4.3: ✣ is tofu; ◆ collides with Content)
+        Selection::BezierHandle { .. } => "~",      // ~ (007-T4.3: ∿ is tofu)
+        Selection::MaskVertex { .. } => "\u{25C9}", // ◉ (007-T4.3: ⬡ is tofu)
         Selection::MaskGraphVertex { .. } => "\u{25C9}", // ◉
-        Selection::EffectNode { .. } => "\u{25C8}",      // ◈
-        Selection::Cue(_) => "\u{25B8}",                 // ▸
-        Selection::Output(_) => "\u{25A7}",              // ▧
-        Selection::Fixture(_) => "\u{25A4}",             // ▤
-        Selection::Universe(_) => "\u{2261}",            // ≡
+        Selection::EffectNode { .. } => "\u{25C8}", // ◈
+        Selection::Cue(_) => "\u{25B8}",            // ▸
+        Selection::Output(_) => "\u{25A7}",         // ▧
+        Selection::Fixture(_) => "\u{25A4}",        // ▤
+        Selection::Universe(_) => "\u{2261}",       // ≡
     }
 }
 

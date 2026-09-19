@@ -95,6 +95,32 @@ now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
   one row grammar (label · track · value+unit) with double-click reset,
   scrubbing, units, a glossary hover, and binding chips, replacing
   one-off `egui::Slider` calls across the sections. (007-T1.9)
+- **`Space` is GO on both windows; tap tempo moved to `⇧Space`** — the
+  output window's `Space` used to mean `TapTempo`, which doubled as "fire
+  `transport.armed_cue`", a second cue pointer competing with
+  `UiState.next_cue`. There is one pointer now
+  (`EditingState::set_next_cue`); `transport.armed_cue` is kept only as
+  its mirror, for the transport's own follow-chain scheduling. (007-T4.5c)
+- **`+ Luma key…` / `+ Chroma key…` are hidden from the Mask section**
+  — both nodes are a render no-op (they need the rendered frame, not
+  geometry, and the GPU key pass isn't built), so the buttons are gone
+  rather than disabled. An existing Luma/Chroma node — from a migrated or
+  scripted project — still shows on its row, now with a `not rendered yet`
+  warning chip instead of silently doing nothing. (007-T4.3b)
+- **The Perform bar's test-pattern menu is one global action, not a
+  per-output list** — T3.3 shipped a menu with a row per output, but every
+  row fired the same global `CycleTestPattern`: a clickable no-op
+  contradicting its own "BenQ only" label (`OutputState.test_pattern` is a
+  single value). Replaced with one honest "Cycle test pattern" entry and a
+  disabled hint. The button's active state is a `WARNING` outline, not
+  accent — accent means selection and focus only (spec §8). (007-T4.3a)
+- **Glyphs resolve through a font-fallback chain** — `theme::install_fonts`
+  widens Hack into the Proportional family's chain, and
+  `primitives::UI_GLYPHS` plus `every_ui_glyph_has_a_font_glyph` assert
+  that every glyph the UI paints has one. The ~11 that still had none were
+  replaced (✣→⌖, ∿→~, ⬡→◉, ✦→◇, ✕→×, ⌨→“Opt”, …), splitting
+  colliding glyphs apart on the way (◆ meant both a warp corner and
+  Content). (007-T4.3a)
 
 ### Removed
 
@@ -154,6 +180,38 @@ now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
   matched keys off the egui context before any widget renders, plus
   `surrender_focus()` on every top-bar / perform-bar button and the mode
   pills. (007-T1.10)
+- **Go-live put the projector in a macOS Space of its own** —
+  `Fullscreen::Borderless` is AppKit *native* fullscreen, so hitting
+  `Perform ▶` moved the output window to a new Space and left the control
+  window (and the Perform layout it had just switched to) behind on the
+  old one; on a single-display rig the operator lost their control surface
+  entirely. Fullscreen now goes through
+  `WindowExtMacOS::set_simple_fullscreen` in both directions — no Space,
+  no ~1 s transition animation on the projector — and entering Go-live
+  raises the control window. (007-T4.5a)
+- **The Source section reported every project-relative asset as "Missing
+  on disk"** — it called `exists()` on the path as stored in the project
+  file, which resolves against the process CWD, while the loaders resolve
+  it against the project directory. Every demo showed a red "Missing on
+  disk — Replace… to relink." under an image it was drawing correctly.
+  `Reveal…` had the same bug and silently did nothing. (007-T4.5b)
+- **Image and video layers were re-sent to the SVG rasteriser on every
+  resize** — which parses its input as XML, so each resize (Go-live
+  included) logged one "raster worker: skipping failed job … I/O error"
+  per raster layer. Only SVG layers get a raster-job re-send now.
+  (007-T4.5b)
+- **Clicking the stage selected the topmost layer regardless of where it
+  was** — `hit_layer` tested the *inert* `Effect::Transform` box, which
+  sits at its identity default on every layer, so the hit rect was the
+  whole output frame for all of them. It now hit-tests the warp mesh's
+  outer corners. (007-T4.3b)
+- **`make test-gpu` had been failing since 004-P0.5.2** —
+  `warp_pass_golden` built `warp.wgsl` without prepending
+  `sdf::SDF_HELPER_WGSL` (production does), so the test panicked compiling
+  its shader rather than comparing anything; and the three `zone_*`
+  goldens P3.6.2's tests assert against were never committed. Harness
+  fixed, baselines recorded and inspected. The pre-existing goldens are
+  byte-identical, so nothing about the render changed. (007-T4.5d)
 - **The mask graph was evaluated but not rendered** — `MaskNode::Union` /
   `Subtract` combined correctly in the CPU SDF evaluator, but the GPU
   render path never baked the result into the mask texture for layers
