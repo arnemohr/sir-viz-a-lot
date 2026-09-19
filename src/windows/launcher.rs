@@ -40,7 +40,14 @@ use crate::render::RenderError;
 // inline recents picker when it expands. Window also becomes resizable
 // so operators on smaller displays can drag it shorter and rely on the
 // inner ScrollArea (already present) to scroll the content.
-const LAUNCHER_LOGICAL_SIZE: (u32, u32) = (600, 720);
+//
+// 007-T4.2 — widened 600 → 960 for the three-column Recent/New/Demos
+// layout: three `section_frame` cards plus their inner margins need
+// more horizontal room than the old single-column button stack did.
+// Height trimmed slightly (720 → 680) since three parallel cards read
+// shorter than five stacked 44 px buttons; the inner ScrollArea still
+// covers a smaller display.
+const LAUNCHER_LOGICAL_SIZE: (u32, u32) = (960, 680);
 
 #[allow(dead_code)] // Constructed by T-003-T2.2 from the AppState::Launcher path.
 pub struct LauncherWindow {

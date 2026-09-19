@@ -1,21 +1,34 @@
 {
-  "schema_version": 6,
+  "schema_version": 14,
   "layers": [
     {
       "id": "demo_film_strip_frame_1",
+      "name": null,
       "kind": {
         "Image": {
-          "path": "window-glow/photo.jpg",
+          "path": "film-strip/frame-1.jpg",
           "fit": "Cover",
-          "focal": [0.2, 0.3]
+          "focal": [
+            0.5,
+            0.5
+          ]
         }
       },
       "enabled": true,
       "transform": {
-        "translate": [0.13, 0.5],
-        "rotate_deg": -3.0,
-        "scale": [0.22, 0.6],
-        "anchor": [0.5, 0.5]
+        "translate": [
+          0.0,
+          0.0
+        ],
+        "rotate_deg": 0.0,
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "anchor": [
+          0.5,
+          0.5
+        ]
       },
       "effects": [],
       "blend_mode": "Normal",
@@ -24,33 +37,170 @@
         "rows": 1,
         "cols": 1,
         "grid": [
-          [[0.02, 0.02], [0.98, 0.02]],
-          [[0.02, 0.98], [0.98, 0.98]]
+          [
+            [
+              0.03,
+              0.03
+            ],
+            [
+              0.49,
+              0.03
+            ]
+          ],
+          [
+            [
+              0.03,
+              0.49
+            ],
+            [
+              0.49,
+              0.49
+            ]
+          ]
         ],
         "mask_polygon": [
-          [0.02, 0.02],
-          [0.98, 0.02],
-          [0.98, 0.98],
-          [0.02, 0.98]
+          [
+            0.03,
+            0.03
+          ],
+          [
+            0.49,
+            0.03
+          ],
+          [
+            0.49,
+            0.49
+          ],
+          [
+            0.03,
+            0.49
+          ]
         ],
-        "mask_feather": 0.04
+        "mask_feather": 0.015,
+        "zone_role": null
+      },
+      "muted": false,
+      "bezier_mesh": {
+        "rows": 1,
+        "cols": 1,
+        "anchors": [
+          [
+            [
+              0.03,
+              0.03
+            ],
+            [
+              0.49,
+              0.03
+            ]
+          ],
+          [
+            [
+              0.03,
+              0.49
+            ],
+            [
+              0.49,
+              0.49
+            ]
+          ]
+        ],
+        "handles_h": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "handles_v": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "mask_polygon": [
+          [
+            0.03,
+            0.03
+          ],
+          [
+            0.49,
+            0.03
+          ],
+          [
+            0.49,
+            0.49
+          ],
+          [
+            0.03,
+            0.49
+          ]
+        ],
+        "mask_feather": 0.015,
+        "zone_role": null
+      },
+      "mask_graph": {
+        "nodes": [
+          {
+            "kind": "Polygon",
+            "points": [
+              [
+                0.02,
+                0.02
+              ],
+              [
+                0.98,
+                0.02
+              ],
+              [
+                0.98,
+                0.98
+              ],
+              [
+                0.02,
+                0.98
+              ]
+            ],
+            "feather": 0.04
+          }
+        ]
       }
     },
     {
       "id": "demo_film_strip_frame_2",
+      "name": null,
       "kind": {
         "Image": {
-          "path": "window-glow/photo.jpg",
+          "path": "film-strip/frame-2.jpg",
           "fit": "Cover",
-          "focal": [0.45, 0.55]
+          "focal": [
+            0.5,
+            0.5
+          ]
         }
       },
       "enabled": true,
       "transform": {
-        "translate": [0.38, 0.5],
-        "rotate_deg": 1.0,
-        "scale": [0.22, 0.6],
-        "anchor": [0.5, 0.5]
+        "translate": [
+          0.0,
+          0.0
+        ],
+        "rotate_deg": 0.0,
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "anchor": [
+          0.5,
+          0.5
+        ]
       },
       "effects": [],
       "blend_mode": "Normal",
@@ -59,33 +209,170 @@
         "rows": 1,
         "cols": 1,
         "grid": [
-          [[0.02, 0.02], [0.98, 0.02]],
-          [[0.02, 0.98], [0.98, 0.98]]
+          [
+            [
+              0.51,
+              0.03
+            ],
+            [
+              0.97,
+              0.03
+            ]
+          ],
+          [
+            [
+              0.51,
+              0.49
+            ],
+            [
+              0.97,
+              0.49
+            ]
+          ]
         ],
         "mask_polygon": [
-          [0.02, 0.02],
-          [0.98, 0.02],
-          [0.98, 0.98],
-          [0.02, 0.98]
+          [
+            0.51,
+            0.03
+          ],
+          [
+            0.97,
+            0.03
+          ],
+          [
+            0.97,
+            0.49
+          ],
+          [
+            0.51,
+            0.49
+          ]
         ],
-        "mask_feather": 0.04
+        "mask_feather": 0.015,
+        "zone_role": null
+      },
+      "muted": false,
+      "bezier_mesh": {
+        "rows": 1,
+        "cols": 1,
+        "anchors": [
+          [
+            [
+              0.51,
+              0.03
+            ],
+            [
+              0.97,
+              0.03
+            ]
+          ],
+          [
+            [
+              0.51,
+              0.49
+            ],
+            [
+              0.97,
+              0.49
+            ]
+          ]
+        ],
+        "handles_h": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "handles_v": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "mask_polygon": [
+          [
+            0.51,
+            0.03
+          ],
+          [
+            0.97,
+            0.03
+          ],
+          [
+            0.97,
+            0.49
+          ],
+          [
+            0.51,
+            0.49
+          ]
+        ],
+        "mask_feather": 0.015,
+        "zone_role": null
+      },
+      "mask_graph": {
+        "nodes": [
+          {
+            "kind": "Polygon",
+            "points": [
+              [
+                0.02,
+                0.02
+              ],
+              [
+                0.98,
+                0.02
+              ],
+              [
+                0.98,
+                0.98
+              ],
+              [
+                0.02,
+                0.98
+              ]
+            ],
+            "feather": 0.04
+          }
+        ]
       }
     },
     {
       "id": "demo_film_strip_frame_3",
+      "name": null,
       "kind": {
         "Image": {
-          "path": "window-glow/photo.jpg",
+          "path": "film-strip/frame-3.jpg",
           "fit": "Cover",
-          "focal": [0.6, 0.4]
+          "focal": [
+            0.5,
+            0.5
+          ]
         }
       },
       "enabled": true,
       "transform": {
-        "translate": [0.63, 0.5],
-        "rotate_deg": -2.0,
-        "scale": [0.22, 0.6],
-        "anchor": [0.5, 0.5]
+        "translate": [
+          0.0,
+          0.0
+        ],
+        "rotate_deg": 0.0,
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "anchor": [
+          0.5,
+          0.5
+        ]
       },
       "effects": [],
       "blend_mode": "Normal",
@@ -94,33 +381,170 @@
         "rows": 1,
         "cols": 1,
         "grid": [
-          [[0.02, 0.02], [0.98, 0.02]],
-          [[0.02, 0.98], [0.98, 0.98]]
+          [
+            [
+              0.03,
+              0.51
+            ],
+            [
+              0.49,
+              0.51
+            ]
+          ],
+          [
+            [
+              0.03,
+              0.97
+            ],
+            [
+              0.49,
+              0.97
+            ]
+          ]
         ],
         "mask_polygon": [
-          [0.02, 0.02],
-          [0.98, 0.02],
-          [0.98, 0.98],
-          [0.02, 0.98]
+          [
+            0.03,
+            0.51
+          ],
+          [
+            0.49,
+            0.51
+          ],
+          [
+            0.49,
+            0.97
+          ],
+          [
+            0.03,
+            0.97
+          ]
         ],
-        "mask_feather": 0.04
+        "mask_feather": 0.015,
+        "zone_role": null
+      },
+      "muted": false,
+      "bezier_mesh": {
+        "rows": 1,
+        "cols": 1,
+        "anchors": [
+          [
+            [
+              0.03,
+              0.51
+            ],
+            [
+              0.49,
+              0.51
+            ]
+          ],
+          [
+            [
+              0.03,
+              0.97
+            ],
+            [
+              0.49,
+              0.97
+            ]
+          ]
+        ],
+        "handles_h": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "handles_v": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "mask_polygon": [
+          [
+            0.03,
+            0.51
+          ],
+          [
+            0.49,
+            0.51
+          ],
+          [
+            0.49,
+            0.97
+          ],
+          [
+            0.03,
+            0.97
+          ]
+        ],
+        "mask_feather": 0.015,
+        "zone_role": null
+      },
+      "mask_graph": {
+        "nodes": [
+          {
+            "kind": "Polygon",
+            "points": [
+              [
+                0.02,
+                0.02
+              ],
+              [
+                0.98,
+                0.02
+              ],
+              [
+                0.98,
+                0.98
+              ],
+              [
+                0.02,
+                0.98
+              ]
+            ],
+            "feather": 0.04
+          }
+        ]
       }
     },
     {
       "id": "demo_film_strip_frame_4",
+      "name": null,
       "kind": {
         "Image": {
-          "path": "window-glow/photo.jpg",
+          "path": "film-strip/frame-4.jpg",
           "fit": "Cover",
-          "focal": [0.8, 0.7]
+          "focal": [
+            0.5,
+            0.5
+          ]
         }
       },
       "enabled": true,
       "transform": {
-        "translate": [0.88, 0.5],
-        "rotate_deg": 3.0,
-        "scale": [0.22, 0.6],
-        "anchor": [0.5, 0.5]
+        "translate": [
+          0.0,
+          0.0
+        ],
+        "rotate_deg": 0.0,
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "anchor": [
+          0.5,
+          0.5
+        ]
       },
       "effects": [],
       "blend_mode": "Normal",
@@ -129,28 +553,195 @@
         "rows": 1,
         "cols": 1,
         "grid": [
-          [[0.02, 0.02], [0.98, 0.02]],
-          [[0.02, 0.98], [0.98, 0.98]]
+          [
+            [
+              0.51,
+              0.51
+            ],
+            [
+              0.97,
+              0.51
+            ]
+          ],
+          [
+            [
+              0.51,
+              0.97
+            ],
+            [
+              0.97,
+              0.97
+            ]
+          ]
         ],
         "mask_polygon": [
-          [0.02, 0.02],
-          [0.98, 0.02],
-          [0.98, 0.98],
-          [0.02, 0.98]
+          [
+            0.51,
+            0.51
+          ],
+          [
+            0.97,
+            0.51
+          ],
+          [
+            0.97,
+            0.97
+          ],
+          [
+            0.51,
+            0.97
+          ]
         ],
-        "mask_feather": 0.04
+        "mask_feather": 0.015,
+        "zone_role": null
+      },
+      "muted": false,
+      "bezier_mesh": {
+        "rows": 1,
+        "cols": 1,
+        "anchors": [
+          [
+            [
+              0.51,
+              0.51
+            ],
+            [
+              0.97,
+              0.51
+            ]
+          ],
+          [
+            [
+              0.51,
+              0.97
+            ],
+            [
+              0.97,
+              0.97
+            ]
+          ]
+        ],
+        "handles_h": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "handles_v": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "mask_polygon": [
+          [
+            0.51,
+            0.51
+          ],
+          [
+            0.97,
+            0.51
+          ],
+          [
+            0.97,
+            0.97
+          ],
+          [
+            0.51,
+            0.97
+          ]
+        ],
+        "mask_feather": 0.015,
+        "zone_role": null
+      },
+      "mask_graph": {
+        "nodes": [
+          {
+            "kind": "Polygon",
+            "points": [
+              [
+                0.02,
+                0.02
+              ],
+              [
+                0.98,
+                0.02
+              ],
+              [
+                0.98,
+                0.98
+              ],
+              [
+                0.02,
+                0.98
+              ]
+            ],
+            "feather": 0.04
+          }
+        ]
       }
     }
   ],
-  "scenes": [],
-  "output_target": {
-    "uuid": null,
-    "fallback_index": 0
-  },
+  "cues": [],
+  "output_targets": [
+    {
+      "uuid": null,
+      "fallback_index": 0,
+      "rgb_matrix": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "gamma_override": null,
+      "brightness_override": null,
+      "contrast_override": null
+    }
+  ],
   "output_windowed": true,
-  "background_color": [0.05, 0.05, 0.08, 1.0],
+  "output_resolution": null,
+  "background_color": [
+    0.05,
+    0.05,
+    0.08,
+    1.0
+  ],
+  "asset_root": null,
   "gamma": 1.0,
   "brightness": 0.0,
   "contrast": 1.0,
-  "crossfade_duration_s": 0.0
+  "gamma_override": null,
+  "brightness_override": null,
+  "contrast_override": null,
+  "crossfade_duration_s": 0.0,
+  "solo": null,
+  "quantize_bars": null,
+  "edge_blend": null,
+  "fixture_groups": [],
+  "fixture_chases": [],
+  "artnet_dest": null,
+  "light_cue": null,
+  "rig": {
+    "universes": [],
+    "fixtures": []
+  }
 }

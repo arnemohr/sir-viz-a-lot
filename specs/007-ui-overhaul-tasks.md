@@ -141,7 +141,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 - [ ] **007-T4.1 (S)** Perform space `ui/perform.rs`: layout swap on GoLive / `L` / toolbar;
   cue rows (number, name, timing, NEXT/LIVE), large GO, Blackout/Freeze, meters, live
   output thumbnail; `Build ◼` returns. Accept: driven capture; Space fires; Esc does nothing.
-- [ ] **007-T4.2 (S)** Launcher + demos: Recent / New show / Demos; copy rig-first; fix
+- [x] **007-T4.2 (S)** Launcher + demos: Recent / New show / Demos; copy rig-first; fix
   relative asset resolution in the raster worker (project-dir relative); replace the
   64×96 placeholder with procedurally generated 1280×800 demo media
   (`examples/gen_demo_photo.rs`); add a `led-wall` demo with 2 strips + 1 panel. Accept:

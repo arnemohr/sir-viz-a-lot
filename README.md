@@ -12,11 +12,10 @@ scene in about fifteen minutes — no coding, no shader writing.
 
 **Media supported today:** SVG, PNG, JPG; H.264 video (mp4 / mov / m4v).
 
-<!-- TODO: screenshot of launcher -->
-
-<!-- TODO: screenshot of canvas with photo layer and warp handles -->
-
-<!-- TODO: screenshot of show-day strip -->
+See `specs/screenshots/2026-09-19-v4-launcher.jpg` for the launcher, and
+`specs/screenshots/2026-09-19-v4-demo-film-strip.jpg` /
+`specs/screenshots/2026-09-19-v4-demo-led-wall.jpg` for two of the bundled
+demos rendering on the stage.
 
 ## Getting rmap on your machine
 
@@ -32,14 +31,19 @@ macOS is the only supported platform in v1 — the live-show features
 
 ## Quick start
 
-1. Launch rmap. The launcher window opens.
-2. Click **Try a demo** for one of four built-in demos:
-   - **window-glow** — a lit architectural still.
-   - **film-strip** — multi-layer composition.
-   - **test-grid** — alignment grid, useful for verifying the warp.
-   - **fx-ripple-wash** — animated ripple along a mask edge.
-3. To use your own visuals, click **Open a recent show** or drag a JPG,
-   PNG, SVG, or MP4 onto the canvas after a project is open.
+1. Launch rmap. The launcher window opens with three cards: **Recent
+   shows**, **New show**, and **Demos**.
+2. Pick a card in **Demos** — one of five built-in demos, each with a
+   thumbnail and a one-line description:
+   - **Window Glow** — a lit architectural still.
+   - **Film Strip** — four photo layers in a 2×2 collage.
+   - **Test Grid** — alignment grid, useful for verifying the warp.
+   - **Ripple Wash** — animated ripple along a mask edge.
+   - **LED Wall** — two Art-Net strips and a 16×16 panel framing a photo,
+     the starting point for the Rig workflow (strips, panels, palettes).
+3. To use your own visuals, pick a show from **Recent shows**, click
+   **Start a new show**, or drag a JPG, PNG, SVG, or MP4 onto the canvas
+   after a project is open.
 4. Drag the **warp corners** on the canvas until the image lines up with
    the wall or screen.
 5. Tap **Save** in the toolbar — the project becomes a `.rmap.json` file

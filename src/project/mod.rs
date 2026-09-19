@@ -128,13 +128,12 @@ impl Project {
     }
 
     /// Resolve a path relative to the project file or to [`Project::asset_root`].
-    #[allow(dead_code)] // T-M6: used when multi-asset-root project loading lands
+    ///
+    /// Thin wrapper around [`resolve_asset_path`] — kept as a method because
+    /// most call sites already hold a `&Project` and the project's own
+    /// file path, not a bare `project_dir`.
     pub fn resolve_asset(&self, project_path: &Path, rel: &Path) -> PathBuf {
-        let base = self
-            .asset_root
-            .as_deref()
-            .unwrap_or_else(|| project_path.parent().unwrap_or(Path::new(".")));
-        base.join(rel)
+        resolve_asset_path(project_path.parent(), self.asset_root.as_deref(), rel)
     }
 
     /// 003-T2.23 — save the project with layer asset paths normalized to
@@ -174,6 +173,44 @@ impl Project {
             .iter()
             .any(|l| l.kind.asset_path().is_some_and(|p| p.is_absolute()))
     }
+}
+
+/// Resolve a stored asset path (as written in a project file's
+/// `LayerKind`) against a project directory / asset root, following the
+/// **one rule every asset load site must obey** (006 §B0's "the demo
+/// renders black" bug: the raster worker was resolving relative paths
+/// against the process CWD instead of the project's directory):
+///
+/// 1. An absolute `path` passes through unchanged.
+/// 2. A relative `path` resolves against `asset_root` when one is set.
+/// 3. Otherwise it resolves against `project_dir` (the project file's
+///    parent directory).
+/// 4. If neither is available, it resolves against `.` (CWD) — this is
+///    the only case where CWD is used, and only for an in-memory
+///    project that has never been saved.
+///
+/// `~` is **never** expanded (see `CLAUDE.md`'s gitignore footguns: a
+/// literal `~/` directory is gitignored because the save-path field
+/// doesn't shell-expand) — a stored path of `~/foo` is treated as a
+/// literal relative path segment named `~`, not the operator's home
+/// directory.
+///
+/// Every load site that turns a stored `LayerKind` asset path into a
+/// filesystem path — the SVG raster worker's job queue, the image
+/// loader, the video worker spawn, and every hot-reload re-send — must
+/// go through this helper (or [`Project::resolve_asset`], which wraps
+/// it) rather than joining the stored path against a bare `PathBuf` or
+/// handing it to `std::fs` as-is.
+pub fn resolve_asset_path(
+    project_dir: Option<&Path>,
+    asset_root: Option<&Path>,
+    path: &Path,
+) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let base = asset_root.or(project_dir).unwrap_or(Path::new("."));
+    base.join(path)
 }
 
 /// Rewrite each layer's asset path to be relative to `project_dir` when
@@ -439,6 +476,47 @@ mod tests {
         let proj = Path::new("shows/event/show.rmap.json");
         let got = p.resolve_asset(proj, Path::new("logo.svg"));
         assert_eq!(got, Path::new("assets/shared/logo.svg"));
+    }
+
+    #[test]
+    fn resolve_asset_path_absolute_passes_through() {
+        let got = resolve_asset_path(
+            Some(Path::new("shows/event")),
+            Some(Path::new("assets/shared")),
+            Path::new("/abs/photo.jpg"),
+        );
+        assert_eq!(got, Path::new("/abs/photo.jpg"));
+    }
+
+    #[test]
+    fn resolve_asset_path_relative_prefers_asset_root() {
+        let got = resolve_asset_path(
+            Some(Path::new("shows/event")),
+            Some(Path::new("assets/shared")),
+            Path::new("logo.svg"),
+        );
+        assert_eq!(got, Path::new("assets/shared/logo.svg"));
+    }
+
+    #[test]
+    fn resolve_asset_path_relative_falls_back_to_project_dir() {
+        let got = resolve_asset_path(Some(Path::new("shows/event")), None, Path::new("photo.jpg"));
+        assert_eq!(got, Path::new("shows/event/photo.jpg"));
+    }
+
+    #[test]
+    fn resolve_asset_path_tilde_not_expanded() {
+        // A literal `~/foo` stored path is joined as-is — CLAUDE.md's
+        // gitignore footgun exists precisely because this does NOT
+        // shell-expand to the operator's home directory.
+        let got = resolve_asset_path(Some(Path::new("shows/event")), None, Path::new("~/foo.jpg"));
+        assert_eq!(got, Path::new("shows/event/~/foo.jpg"));
+    }
+
+    #[test]
+    fn resolve_asset_path_no_base_falls_back_to_cwd_relative() {
+        let got = resolve_asset_path(None, None, Path::new("photo.jpg"));
+        assert_eq!(got, Path::new("./photo.jpg"));
     }
 
     #[test]

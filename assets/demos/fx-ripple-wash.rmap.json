@@ -1,27 +1,39 @@
 {
-  "schema_version": 7,
+  "schema_version": 14,
   "layers": [
     {
       "id": "demo_fx_ripple_wash",
+      "name": null,
       "kind": {
         "FxLayer": {
           "preset_id": "mask_edge_ripple_wash",
           "params": {
+            "falloff": 0.08,
             "wavelength": 40.0,
             "speed": 2.0,
-            "falloff": 0.08,
-            "base_r": 0.4,
+            "base_b": 1.0,
             "base_g": 0.6,
-            "base_b": 1.0
-          }
+            "base_r": 0.4
+          },
+          "seed": 0,
+          "t_layer_added_secs": 0.0
         }
       },
       "enabled": true,
       "transform": {
-        "translate": [0.0, 0.0],
+        "translate": [
+          0.0,
+          0.0
+        ],
         "rotate_deg": 0.0,
-        "scale": [1.0, 1.0],
-        "anchor": [0.5, 0.5]
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "anchor": [
+          0.5,
+          0.5
+        ]
       },
       "effects": [],
       "blend_mode": "Normal",
@@ -30,35 +42,195 @@
         "rows": 1,
         "cols": 1,
         "grid": [
-          [[0.1, 0.1], [0.9, 0.1]],
-          [[0.1, 0.9], [0.9, 0.9]]
+          [
+            [
+              0.1,
+              0.1
+            ],
+            [
+              0.9,
+              0.1
+            ]
+          ],
+          [
+            [
+              0.1,
+              0.9
+            ],
+            [
+              0.9,
+              0.9
+            ]
+          ]
         ],
         "mask_polygon": [
-          [0.2, 0.15],
-          [0.8, 0.15],
-          [0.8, 0.85],
-          [0.2, 0.85]
+          [
+            0.2,
+            0.15
+          ],
+          [
+            0.8,
+            0.15
+          ],
+          [
+            0.8,
+            0.85
+          ],
+          [
+            0.2,
+            0.85
+          ]
         ],
-        "mask_feather": 0.04
+        "mask_feather": 0.04,
+        "zone_role": null
+      },
+      "muted": false,
+      "bezier_mesh": {
+        "rows": 1,
+        "cols": 1,
+        "anchors": [
+          [
+            [
+              0.1,
+              0.1
+            ],
+            [
+              0.9,
+              0.1
+            ]
+          ],
+          [
+            [
+              0.1,
+              0.9
+            ],
+            [
+              0.9,
+              0.9
+            ]
+          ]
+        ],
+        "handles_h": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "handles_v": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "mask_polygon": [
+          [
+            0.2,
+            0.15
+          ],
+          [
+            0.8,
+            0.15
+          ],
+          [
+            0.8,
+            0.85
+          ],
+          [
+            0.2,
+            0.85
+          ]
+        ],
+        "mask_feather": 0.04,
+        "zone_role": null
+      },
+      "mask_graph": {
+        "nodes": [
+          {
+            "kind": "Polygon",
+            "points": [
+              [
+                0.2,
+                0.15
+              ],
+              [
+                0.8,
+                0.15
+              ],
+              [
+                0.8,
+                0.85
+              ],
+              [
+                0.2,
+                0.85
+              ]
+            ],
+            "feather": 0.04
+          }
+        ]
       }
     }
   ],
-  "scenes": [],
+  "cues": [],
   "output_targets": [
     {
       "uuid": null,
       "fallback_index": 0,
       "rgb_matrix": [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0]
-      ]
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "gamma_override": null,
+      "brightness_override": null,
+      "contrast_override": null
     }
   ],
   "output_windowed": true,
-  "background_color": [0.0, 0.0, 0.0, 1.0],
+  "output_resolution": null,
+  "background_color": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+  ],
+  "asset_root": null,
   "gamma": 1.0,
   "brightness": 0.0,
   "contrast": 1.0,
-  "crossfade_duration_s": 0.0
+  "gamma_override": null,
+  "brightness_override": null,
+  "contrast_override": null,
+  "crossfade_duration_s": 0.0,
+  "solo": null,
+  "quantize_bars": null,
+  "edge_blend": null,
+  "fixture_groups": [],
+  "fixture_chases": [],
+  "artnet_dest": null,
+  "light_cue": null,
+  "rig": {
+    "universes": [],
+    "fixtures": []
+  }
 }

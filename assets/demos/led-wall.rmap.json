@@ -1,0 +1,343 @@
+{
+  "schema_version": 14,
+  "layers": [
+    {
+      "id": "demo_led_wall_backdrop",
+      "name": null,
+      "kind": {
+        "Image": {
+          "path": "window-glow/photo.jpg",
+          "fit": "Cover",
+          "focal": [
+            0.5,
+            0.5
+          ]
+        }
+      },
+      "enabled": true,
+      "transform": {
+        "translate": [
+          0.0,
+          0.0
+        ],
+        "rotate_deg": 0.0,
+        "scale": [
+          1.0,
+          1.0
+        ],
+        "anchor": [
+          0.5,
+          0.5
+        ]
+      },
+      "effects": [],
+      "blend_mode": "Normal",
+      "opacity": 1.0,
+      "warp": {
+        "rows": 1,
+        "cols": 1,
+        "grid": [
+          [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              0.0
+            ]
+          ],
+          [
+            [
+              0.0,
+              1.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ]
+        ],
+        "mask_polygon": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            1.0,
+            0.0
+          ],
+          [
+            1.0,
+            1.0
+          ],
+          [
+            0.0,
+            1.0
+          ]
+        ],
+        "mask_feather": 0.0,
+        "zone_role": null
+      },
+      "muted": false,
+      "bezier_mesh": {
+        "rows": 1,
+        "cols": 1,
+        "anchors": [
+          [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              0.0
+            ]
+          ],
+          [
+            [
+              0.0,
+              1.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ]
+        ],
+        "handles_h": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "handles_v": [
+          [
+            null,
+            null
+          ],
+          [
+            null,
+            null
+          ]
+        ],
+        "mask_polygon": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            1.0,
+            0.0
+          ],
+          [
+            1.0,
+            1.0
+          ],
+          [
+            0.0,
+            1.0
+          ]
+        ],
+        "mask_feather": 0.0,
+        "zone_role": null
+      },
+      "mask_graph": {
+        "nodes": [
+          {
+            "kind": "Polygon",
+            "points": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ],
+              [
+                0.0,
+                1.0
+              ]
+            ],
+            "feather": 0.0
+          }
+        ]
+      }
+    }
+  ],
+  "cues": [],
+  "output_targets": [
+    {
+      "uuid": null,
+      "fallback_index": 0,
+      "rgb_matrix": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "gamma_override": null,
+      "brightness_override": null,
+      "contrast_override": null
+    }
+  ],
+  "output_windowed": true,
+  "output_resolution": null,
+  "background_color": [
+    0.0,
+    0.0,
+    0.0,
+    1.0
+  ],
+  "asset_root": null,
+  "gamma": 1.0,
+  "brightness": 0.0,
+  "contrast": 1.0,
+  "gamma_override": null,
+  "brightness_override": null,
+  "contrast_override": null,
+  "crossfade_duration_s": 0.0,
+  "solo": null,
+  "quantize_bars": null,
+  "edge_blend": null,
+  "fixture_groups": [],
+  "fixture_chases": [],
+  "artnet_dest": null,
+  "light_cue": null,
+  "rig": {
+    "universes": [
+      {
+        "id": 1,
+        "label": "Universe 1",
+        "artnet_dest": null,
+        "rate_hz": 44
+      }
+    ],
+    "fixtures": [
+      {
+        "id": 1,
+        "name": "Strip A — bottom",
+        "kind": {
+          "Strip": {
+            "count": 100,
+            "reverse": false
+          }
+        },
+        "patch": {
+          "universe": 1,
+          "start_channel": 1,
+          "color_order": "Grb"
+        },
+        "placement": {
+          "pos": [
+            0.5,
+            0.95
+          ],
+          "size": [
+            0.86,
+            0.02
+          ],
+          "rotation_deg": 0.0
+        },
+        "content": {
+          "Effect": {
+            "effect_id": "rainbow",
+            "params": {},
+            "palette": "spectrum"
+          }
+        },
+        "enabled": true
+      },
+      {
+        "id": 2,
+        "name": "Strip B — top",
+        "kind": {
+          "Strip": {
+            "count": 100,
+            "reverse": false
+          }
+        },
+        "patch": {
+          "universe": 1,
+          "start_channel": 301,
+          "color_order": "Grb"
+        },
+        "placement": {
+          "pos": [
+            0.5,
+            0.05
+          ],
+          "size": [
+            0.86,
+            0.02
+          ],
+          "rotation_deg": 0.0
+        },
+        "content": {
+          "Effect": {
+            "effect_id": "chase",
+            "params": {},
+            "palette": "ember"
+          }
+        },
+        "enabled": true
+      },
+      {
+        "id": 3,
+        "name": "Panel — right",
+        "kind": {
+          "Panel": {
+            "cols": 16,
+            "rows": 16,
+            "wiring": "Serpentine",
+            "origin": "TopLeft"
+          }
+        },
+        "patch": {
+          "universe": 1,
+          "start_channel": 601,
+          "color_order": "Grb"
+        },
+        "placement": {
+          "pos": [
+            0.85,
+            0.5
+          ],
+          "size": [
+            0.2,
+            0.32
+          ],
+          "rotation_deg": 0.0
+        },
+        "content": {
+          "Effect": {
+            "effect_id": "breathe",
+            "params": {},
+            "palette": "ocean"
+          }
+        },
+        "enabled": true
+      }
+    ]
+  }
+}
