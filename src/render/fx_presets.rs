@@ -10,7 +10,7 @@
 //!
 //! | Binding | Resource                                       | Notes                                           |
 //! |---------|------------------------------------------------|-------------------------------------------------|
-//! | 0       | SDF texture (`R32Float`, unfilterable)         | Always bound; caller must call `sync_mesh_and_mask` first |
+//! | 0       | SDF texture (`R32Float`, unfilterable)         | Always bound; caller must call `sync_from_layer` |
 //! | 1       | Sampler (`NonFiltering`)                       | Required by layout; `textureLoad` presets don't sample through it |
 //! | 2       | `FxParamsUniform` (8 × f32, 32 bytes)          | Written each frame via `queue.write_buffer`     |
 //! | 3       | Clock uniform (`vec4<f32>`, `.x` = secs)       | Written each frame via `queue.write_buffer`     |
@@ -831,7 +831,7 @@ pub struct FxShaderInputs<'a> {
     /// Output texture view — preset renders into this.
     pub dst: &'a wgpu::TextureView,
     /// Layer's per-frame SDF (R32Float). Must be up-to-date; caller is
-    /// responsible for calling `sync_mesh_and_mask` before dispatch.
+    /// responsible for calling `WarpRenderer::sync_from_layer` before dispatch.
     pub sdf_view: &'a wgpu::TextureView,
     /// Elapsed clock time in seconds (`Clock::elapsed().as_secs_f32()`).
     pub clock_secs: f32,
@@ -1312,7 +1312,7 @@ impl FxEdgeWaveWashPipeline {
 
     /// Render into `dst` using `sdf_view` and the preset's params.
     ///
-    /// The caller must call `sync_mesh_and_mask` before this so the SDF is
+    /// The caller must call `WarpRenderer::sync_from_layer` before this so the SDF is
     /// current.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
@@ -1624,7 +1624,7 @@ impl FxPresetPipeline {
     /// `clock_secs` is the per-frame elapsed-time scalar (from
     /// `Clock::elapsed().as_secs_f32()`).
     ///
-    /// The caller is responsible for calling `sync_mesh_and_mask` on the
+    /// The caller is responsible for calling `WarpRenderer::sync_from_layer` on the
     /// layer's `WarpRenderer` *before* this call so the SDF is up to date.
     #[allow(clippy::too_many_arguments)]
     pub fn render(

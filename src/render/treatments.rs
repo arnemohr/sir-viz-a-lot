@@ -202,7 +202,7 @@ pub struct TreatmentInputs<'a> {
     pub collage: &'a [&'a wgpu::TextureView],
 
     /// Layer's per-frame SDF (R32Float). Populated by the caller after
-    /// `sync_mesh_and_mask`. `blur_mask` consumes this to gate the
+    /// `WarpRenderer::sync_from_layer`. `blur_mask` consumes this to gate the
     /// gaussian radius by distance-to-edge; other presets ignore it.
     pub sdf: Option<&'a wgpu::TextureView>,
 

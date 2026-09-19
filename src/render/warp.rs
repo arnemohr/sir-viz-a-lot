@@ -176,6 +176,120 @@ fn eval_cubic_bezier(p0: Vec2, h0: BezierHandle, h1: BezierHandle, p3: Vec2, t: 
     u * u * u * p0 + 3.0 * u * u * t * h0 + 3.0 * u * t * t * h1 + t * t * t * p3
 }
 
+/// 007-T3.1c — bake the SDF a layer's mask should be sampled through:
+/// the composed `mask_graph` when the layer has an active one, else the
+/// legacy single polygon (`bezier_mesh.mask_polygon`, or `warp`'s for a
+/// pre-v10 layer).
+///
+/// Pure — no device, no queue — so the "does a Subtract node actually
+/// reach the projector?" question is answerable in a CPU unit test.
+/// `WarpRenderer::sync_mask_from_layer` is the only production caller.
+pub fn layer_mask_sdf(cfg: &crate::project::schema::LayerConfig, size: usize) -> Vec<f32> {
+    if let Some(graph) = cfg
+        .mask_graph
+        .as_ref()
+        .filter(|g| WarpRenderer::mask_graph_is_active(g))
+    {
+        return sdf::bake_mask_graph_sdf(graph, size);
+    }
+    let legacy_poly: &[[f32; 2]] = match &cfg.bezier_mesh {
+        Some(bm) => &bm.mask_polygon,
+        None => &cfg.warp.mask_polygon,
+    };
+    sdf::bake_polygon_sdf(legacy_poly, size)
+}
+
+/// 007-T3.1 — geometry hash for a `BezierMesh`: dimensions, anchors and
+/// both handle grids. Extracted from `sync_bezier_and_mask` so
+/// `sync_from_layer` can reuse it after 007-T3.1c split geometry and
+/// mask caching apart.
+fn bezier_geometry_hash(bm: &BezierMesh) -> u64 {
+    use std::hash::Hash;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bm.rows.hash(&mut hasher);
+    bm.cols.hash(&mut hasher);
+    for row in &bm.anchors {
+        for pt in row {
+            pt[0].to_bits().hash(&mut hasher);
+            pt[1].to_bits().hash(&mut hasher);
+        }
+    }
+    // Both handle grids take part: a handle drag must re-tessellate.
+    // (Pre-007-T3.1 only `handles_h` was hashed, so dragging a *vertical*
+    // tangent silently kept the stale vertex buffer.)
+    for grid in [&bm.handles_h, &bm.handles_v] {
+        for row in grid {
+            for h in row {
+                match h {
+                    Some(pt) => {
+                        1u8.hash(&mut hasher);
+                        pt[0].to_bits().hash(&mut hasher);
+                        pt[1].to_bits().hash(&mut hasher);
+                    }
+                    None => 0u8.hash(&mut hasher),
+                }
+            }
+        }
+    }
+    std::hash::Hasher::finish(&hasher)
+}
+
+/// 007-T3.1c — structural hash of a `MaskGraph`, so an edit to any node
+/// (a moved vertex, a new Subtract, a flipped Inverse) invalidates the
+/// baked SDF exactly like a legacy polygon edit does.
+fn hash_mask_graph(graph: &crate::project::schema::MaskGraph, h: &mut impl std::hash::Hasher) {
+    use crate::project::schema::MaskNode;
+    use std::hash::Hash;
+    graph.nodes.len().hash(h);
+    for node in &graph.nodes {
+        match node {
+            MaskNode::Polygon { points, feather } => {
+                0u8.hash(h);
+                points.len().hash(h);
+                for pt in points {
+                    pt[0].to_bits().hash(h);
+                    pt[1].to_bits().hash(h);
+                }
+                feather.to_bits().hash(h);
+            }
+            MaskNode::Inverse { of } => {
+                1u8.hash(h);
+                of.hash(h);
+            }
+            MaskNode::Union { a, b } => {
+                2u8.hash(h);
+                a.hash(h);
+                b.hash(h);
+            }
+            MaskNode::Subtract { base, sub } => {
+                3u8.hash(h);
+                base.hash(h);
+                sub.hash(h);
+            }
+            MaskNode::LumaKey {
+                threshold,
+                softness,
+            } => {
+                4u8.hash(h);
+                threshold.to_bits().hash(h);
+                softness.to_bits().hash(h);
+            }
+            MaskNode::ChromaKey {
+                hue_center_deg,
+                hue_range_deg,
+                saturation_threshold,
+                softness,
+            } => {
+                5u8.hash(h);
+                hue_center_deg.to_bits().hash(h);
+                hue_range_deg.to_bits().hash(h);
+                saturation_threshold.to_bits().hash(h);
+                softness.to_bits().hash(h);
+            }
+        }
+    }
+}
+
 /// P7.3.2 — Build tessellated vertices for a `BezierMesh` using Coons patches.
 ///
 /// `sub` is the number of sub-divisions per cell edge (≥ 1). Returns the same
@@ -379,6 +493,15 @@ pub struct WarpRenderer {
     sdf_view: wgpu::TextureView,
     last_mesh_hash: u64,
     last_mask_hash: Option<u64>,
+    /// 007-T3.1c — whether the last synced layer has a mask that should
+    /// be sampled at all. `render` receives only the legacy `WarpMesh`
+    /// and used to derive this from `mask_polygon.len() >= 3`, which is
+    /// empty for a layer masked entirely through `mask_graph`.
+    mask_active: bool,
+    /// 007-T3.1c — feather resolved by `sync_mask_from_layer` (the graph
+    /// root polygon's, else the mesh's). `None` until the first sync, in
+    /// which case `render` falls back to the mesh it is handed.
+    mask_feather: Option<f32>,
 }
 
 impl WarpRenderer {
@@ -511,6 +634,8 @@ impl WarpRenderer {
             sdf_view: sdf_v,
             last_mesh_hash: 0,
             last_mask_hash: None,
+            mask_active: false,
+            mask_feather: None,
         }
     }
 
@@ -536,25 +661,173 @@ impl WarpRenderer {
     /// `mesh.mask_feather` is intentionally NOT in the key: it is sample-time
     /// only (a uniform read in `warp.wgsl`'s smoothstep), never an input to
     /// `bake_polygon_sdf`. Including it would invalidate the cache on every
-    /// feather-slider drag and re-bake a 256×256 SDF for no reason.
-    /// `SDF_SIZE` is a `pub const` and would belong here only if it ever
-    /// becomes runtime-configurable — revisit then.
-    pub fn mask_hash(mesh: &WarpMesh) -> u64 {
-        use std::hash::Hash;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for pt in &mesh.mask_polygon {
-            pt[0].to_bits().hash(&mut h);
-            pt[1].to_bits().hash(&mut h);
-        }
-        std::hash::Hasher::finish(&h)
-    }
-
-    pub fn sync_mesh_and_mask(
+    /// P7.3.2 — Sync the warp geometry and mask from a `LayerConfig`.
+    ///
+    /// Dispatches to `build_bezier_vertices` when `cfg.bezier_mesh` is `Some`,
+    /// otherwise falls back to the legacy `build_warp_vertices` path.
+    ///
+    /// 007-T3.1c — the **mask** is then re-derived from `cfg.mask_graph`
+    /// when the layer carries a non-identity graph, via
+    /// [`sdf::bake_mask_graph_sdf`]. Before this the GPU only ever saw
+    /// `bake_polygon_sdf(mesh.mask_polygon, …)`, so the mask-graph
+    /// editor's Subtract / Union / Inverse nodes drew on the stage and
+    /// changed nothing on the projector. Legacy layers (no graph, or an
+    /// identity graph) keep the single-polygon fast path unchanged.
+    pub fn sync_from_layer(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        mesh: &WarpMesh,
+        cfg: &crate::project::schema::LayerConfig,
     ) {
+        if let Some(bm) = &cfg.bezier_mesh {
+            self.sync_bezier_geometry(device, bm);
+        } else {
+            self.sync_mesh_geometry(device, &cfg.warp);
+        }
+        self.sync_mask_from_layer(device, queue, cfg);
+    }
+
+    /// 007-T3.1c — `true` when this graph would change the rendered
+    /// image. Mirrors the legacy `mask_polygon.len() >= 3` gate exactly
+    /// for the common migrated case (root is a single `Polygon`), and
+    /// treats any operator root (`Subtract` / `Union` / `Inverse` / a
+    /// key node) as active.
+    ///
+    /// Gating matters because `MaskGraph::identity()` — a single
+    /// `Polygon` with no points — is what `migrate_v10_to_v11` produced
+    /// for every unmasked layer in the show.
+    pub fn mask_graph_is_active(graph: &crate::project::schema::MaskGraph) -> bool {
+        use crate::project::schema::MaskNode;
+        match graph.nodes.first() {
+            None => false,
+            Some(MaskNode::Polygon { points, .. }) => points.len() >= 3,
+            Some(_) => true,
+        }
+    }
+
+    /// 007-T3.1c — feather for the layer's active mask: the root
+    /// polygon's when the graph supplies one, else the mesh's
+    /// `mask_feather`. Feather is sample-time (read by the warp shader's
+    /// uniform), not baked into the SDF, which is why it is resolved here
+    /// and not inside the bake.
+    fn layer_mask_feather(cfg: &crate::project::schema::LayerConfig) -> f32 {
+        if let Some(graph) = &cfg.mask_graph {
+            let base = graph.base_polygon_id();
+            if let Some((_, _, feather)) =
+                graph.polygons().into_iter().find(|(id, _, _)| *id == base)
+            {
+                return feather;
+            }
+        }
+        match &cfg.bezier_mesh {
+            Some(bm) => bm.mask_feather,
+            None => cfg.warp.mask_feather,
+        }
+    }
+
+    /// 007-T3.1c — bake and upload the layer's mask SDF, from the mask
+    /// graph when there is an active one and from the legacy polygon
+    /// otherwise. Cached on a hash that covers *both* sources, so
+    /// editing a graph node invalidates it exactly like a polygon edit
+    /// always did.
+    fn sync_mask_from_layer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cfg: &crate::project::schema::LayerConfig,
+    ) {
+        use std::hash::Hash;
+        let graph = cfg
+            .mask_graph
+            .as_ref()
+            .filter(|g| Self::mask_graph_is_active(g));
+        let legacy_poly: &[[f32; 2]] = match &cfg.bezier_mesh {
+            Some(bm) => &bm.mask_polygon,
+            None => &cfg.warp.mask_polygon,
+        };
+        let feather = Self::layer_mask_feather(cfg);
+
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match graph {
+            Some(g) => {
+                1u8.hash(&mut h);
+                hash_mask_graph(g, &mut h);
+            }
+            None => {
+                0u8.hash(&mut h);
+                for pt in legacy_poly {
+                    pt[0].to_bits().hash(&mut h);
+                    pt[1].to_bits().hash(&mut h);
+                }
+            }
+        }
+        feather.to_bits().hash(&mut h);
+        let mask_h = std::hash::Hasher::finish(&h);
+
+        // `mask_active` / `mask_feather` are read by `render`, which only
+        // receives the legacy `WarpMesh` and would otherwise gate the mask
+        // off for a graph-masked layer whose `mask_polygon` is empty.
+        self.mask_active = match graph {
+            Some(_) => true,
+            None => legacy_poly.len() >= 3,
+        };
+        self.mask_feather = Some(feather);
+
+        if self.last_mask_hash == Some(mask_h) {
+            return;
+        }
+        self.last_mask_hash = Some(mask_h);
+
+        let data = layer_mask_sdf(cfg, SDF_SIZE);
+        self.upload_sdf(device, queue, &data, "mask sdf layer");
+    }
+
+    /// Recreate the SDF texture from `data` and upload it.
+    fn upload_sdf(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &[f32],
+        label: &str,
+    ) {
+        let size = wgpu::Extent3d {
+            width: SDF_SIZE as u32,
+            height: SDF_SIZE as u32,
+            depth_or_array_layers: 1,
+        };
+        self.sdf_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.sdf_view = self
+            .sdf_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let raw: Vec<u8> = data.iter().flat_map(|&f| f.to_le_bytes()).collect();
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.sdf_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &raw,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * SDF_SIZE as u32),
+                rows_per_image: Some(SDF_SIZE as u32),
+            },
+            size,
+        );
+    }
+
+    /// Geometry-only half of [`WarpRenderer::sync_from_layer`].
+    fn sync_mesh_geometry(&mut self, device: &wgpu::Device, mesh: &WarpMesh) {
         let geo_h = Self::mesh_geometry_hash(mesh);
         if geo_h != self.last_mesh_hash {
             self.last_mesh_hash = geo_h;
@@ -564,101 +837,11 @@ impl WarpRenderer {
             self.index_buffer = ib;
             self.index_count = ic;
         }
-
-        let mask_h = Self::mask_hash(mesh);
-        if self.last_mask_hash == Some(mask_h) {
-            return;
-        }
-        self.last_mask_hash = Some(mask_h);
-
-        let data = sdf::bake_polygon_sdf(&mesh.mask_polygon, SDF_SIZE);
-        let size = wgpu::Extent3d {
-            width: SDF_SIZE as u32,
-            height: SDF_SIZE as u32,
-            depth_or_array_layers: 1,
-        };
-        self.sdf_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("mask sdf"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        self.sdf_view = self
-            .sdf_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let raw: Vec<u8> = data.iter().flat_map(|&f| f.to_le_bytes()).collect();
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.sdf_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &raw,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * SDF_SIZE as u32),
-                rows_per_image: Some(SDF_SIZE as u32),
-            },
-            size,
-        );
     }
 
-    /// P7.3.2 — Sync the warp geometry and mask from a `LayerConfig`.
-    ///
-    /// Dispatches to `build_bezier_vertices` when `cfg.bezier_mesh` is `Some`,
-    /// otherwise falls back to the legacy `build_warp_vertices` path.
-    /// Mask polygon is sourced from `bezier_mesh.mask_polygon` / `warp.mask_polygon`
-    /// respectively (mask_graph integration pending W4.2).
-    pub fn sync_from_layer(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        cfg: &crate::project::schema::LayerConfig,
-    ) {
-        if let Some(bm) = &cfg.bezier_mesh {
-            self.sync_bezier_and_mask(device, queue, bm);
-        } else {
-            self.sync_mesh_and_mask(device, queue, &cfg.warp);
-        }
-    }
-
-    /// P7.3.2 — Sync geometry from a `BezierMesh` + mask from its polygon.
-    pub fn sync_bezier_and_mask(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        bm: &BezierMesh,
-    ) {
-        // Geometry: hash the anchors + handles.
-        use std::hash::Hash;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        bm.rows.hash(&mut hasher);
-        bm.cols.hash(&mut hasher);
-        for row in &bm.anchors {
-            for pt in row {
-                pt[0].to_bits().hash(&mut hasher);
-                pt[1].to_bits().hash(&mut hasher);
-            }
-        }
-        // Include handles in hash so handle drags trigger re-tessellation.
-        for row in &bm.handles_h {
-            for h in row {
-                if let Some(pt) = h {
-                    pt[0].to_bits().hash(&mut hasher);
-                    pt[1].to_bits().hash(&mut hasher);
-                } else {
-                    0u64.hash(&mut hasher);
-                }
-            }
-        }
-        let geo_h = std::hash::Hasher::finish(&hasher);
-
+    /// Geometry-only half of [`sync_bezier_and_mask`].
+    fn sync_bezier_geometry(&mut self, device: &wgpu::Device, bm: &BezierMesh) {
+        let geo_h = bezier_geometry_hash(bm);
         if geo_h != self.last_mesh_hash {
             self.last_mesh_hash = geo_h;
             let (v, idx) = build_bezier_vertices(bm, 12);
@@ -667,60 +850,6 @@ impl WarpRenderer {
             self.index_buffer = ib;
             self.index_count = ic;
         }
-
-        // Mask: use bezier_mesh.mask_polygon (mask_graph integration: W4.2).
-        let mask_poly = &bm.mask_polygon;
-        let feather = bm.mask_feather;
-
-        // Simple hash for mask_polygon.
-        let mut mh = std::collections::hash_map::DefaultHasher::new();
-        for pt in mask_poly {
-            pt[0].to_bits().hash(&mut mh);
-            pt[1].to_bits().hash(&mut mh);
-        }
-        feather.to_bits().hash(&mut mh);
-        let mask_h = std::hash::Hasher::finish(&mh);
-
-        if self.last_mask_hash == Some(mask_h) {
-            return;
-        }
-        self.last_mask_hash = Some(mask_h);
-
-        let data = sdf::bake_polygon_sdf(mask_poly, SDF_SIZE);
-        let size = wgpu::Extent3d {
-            width: SDF_SIZE as u32,
-            height: SDF_SIZE as u32,
-            depth_or_array_layers: 1,
-        };
-        self.sdf_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("mask sdf bezier"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        self.sdf_view = self
-            .sdf_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let raw: Vec<u8> = data.iter().flat_map(|&f| f.to_le_bytes()).collect();
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.sdf_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &raw,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * SDF_SIZE as u32),
-                rows_per_image: Some(SDF_SIZE as u32),
-            },
-            size,
-        );
     }
 
     pub fn render(
@@ -733,12 +862,17 @@ impl WarpRenderer {
         mesh: &WarpMesh,
         load: wgpu::LoadOp<wgpu::Color>,
     ) {
-        let use_mask = if mesh.mask_polygon.len() >= 3 {
+        // 007-T3.1c — prefer the state `sync_mask_from_layer` resolved
+        // (which knows about `mask_graph`); fall back to the legacy
+        // polygon gate for callers that only ever synced a bare mesh.
+        let use_mask = if self.mask_feather.is_some() {
+            if self.mask_active { 1.0f32 } else { 0.0 }
+        } else if mesh.mask_polygon.len() >= 3 {
             1.0f32
         } else {
             0.0
         };
-        let feather = mesh.mask_feather.max(1e-5);
+        let feather = self.mask_feather.unwrap_or(mesh.mask_feather).max(1e-5);
         let u = [use_mask, feather, SDF_SIZE as f32, 0.0];
         let mut b = [0u8; 16];
         for (i, f) in u.iter().enumerate() {
@@ -943,5 +1077,100 @@ mod tests {
                 vz.src_uv[1],
             );
         }
+    }
+
+    // ── 007-T3.1c: the mask graph drives the render ─────────────────────
+
+    fn layer_with_graph(
+        graph: Option<crate::project::schema::MaskGraph>,
+    ) -> crate::project::schema::LayerConfig {
+        let mut layer =
+            crate::project::schema::layer_from_image_path("l1", std::path::PathBuf::from("a.png"));
+        layer.bezier_mesh = Some(BezierMesh::from_grid(&layer.warp));
+        layer.mask_graph = graph;
+        layer
+    }
+
+    /// The identity graph `migrate_v10_to_v11` wrote onto every unmasked
+    /// layer in the show must NOT arm the mask — otherwise wiring the
+    /// graph into the render path would blank the whole project.
+    #[test]
+    fn an_identity_mask_graph_is_inactive() {
+        use crate::project::schema::MaskGraph;
+        assert!(!WarpRenderer::mask_graph_is_active(&MaskGraph::identity()));
+        assert!(!WarpRenderer::mask_graph_is_active(&MaskGraph {
+            nodes: vec![]
+        }));
+        assert!(WarpRenderer::mask_graph_is_active(
+            &MaskGraph::from_polygon(vec![[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]], 0.02)
+        ));
+    }
+
+    /// 007-T3.1c — a `Subtract` node carves a hole that the **render
+    /// path** sees. Before this, `sync_from_layer` always baked
+    /// `bake_polygon_sdf(mesh.mask_polygon, …)`, so the mask-graph
+    /// editor's nodes were stage-only decoration.
+    #[test]
+    fn a_subtract_node_reaches_the_render_sdf() {
+        use crate::project::schema::{MaskGraph, MaskNode};
+        let size = 64;
+        // Base covers the whole frame; the subtracted square sits dead centre.
+        let graph = MaskGraph {
+            nodes: vec![
+                MaskNode::Subtract { base: 1, sub: 2 },
+                MaskNode::Polygon {
+                    points: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                    feather: 0.02,
+                },
+                MaskNode::Polygon {
+                    points: vec![[0.4, 0.4], [0.6, 0.4], [0.6, 0.6], [0.4, 0.6]],
+                    feather: 0.02,
+                },
+            ],
+        };
+        let layer = layer_with_graph(Some(graph));
+        let field = layer_mask_sdf(&layer, size);
+
+        let sample = |x: f32, y: f32| -> f32 {
+            let tx = ((x * size as f32) as usize).min(size - 1);
+            let ty = ((y * size as f32) as usize).min(size - 1);
+            field[ty * size + tx]
+        };
+        assert!(
+            sample(0.5, 0.5) > 0.0,
+            "the subtracted region must read as OUTSIDE (positive), got {}",
+            sample(0.5, 0.5)
+        );
+        assert!(
+            sample(0.1, 0.1) < 0.0,
+            "outside the hole but inside the base must stay INSIDE (negative), got {}",
+            sample(0.1, 0.1)
+        );
+    }
+
+    /// A layer with no graph keeps the legacy polygon path bit-for-bit.
+    #[test]
+    fn a_graphless_layer_still_bakes_its_legacy_polygon() {
+        let mut layer = layer_with_graph(None);
+        let poly = vec![[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]];
+        layer.bezier_mesh.as_mut().unwrap().mask_polygon = poly.clone();
+        let via_layer = layer_mask_sdf(&layer, 32);
+        let direct = crate::render::sdf::bake_polygon_sdf(&poly, 32);
+        assert_eq!(via_layer, direct);
+    }
+
+    /// 007-T3.1 — the geometry hash must react to a *vertical* tangent
+    /// drag. The pre-007-T3.1 hash covered `handles_h` only, so bowing an
+    /// edge with a vertical handle left the stale vertex buffer bound.
+    #[test]
+    fn the_bezier_geometry_hash_covers_both_handle_grids() {
+        let base = BezierMesh::identity(1, 1);
+        let h0 = bezier_geometry_hash(&base);
+        let mut with_v = base.clone();
+        with_v.handles_v[0][0] = Some([0.05, 0.3]);
+        assert_ne!(h0, bezier_geometry_hash(&with_v));
+        let mut with_h = base.clone();
+        with_h.handles_h[0][0] = Some([0.3, 0.05]);
+        assert_ne!(h0, bezier_geometry_hash(&with_h));
     }
 }

@@ -110,13 +110,18 @@ pub fn bake_polygon_sdf(poly: &[[f32; 2]], size: usize) -> Vec<f32> {
 /// - `LumaKey`, `ChromaKey` — require a rendered frame as input; return
 ///   an all-negative SDF (fully opaque) as a safe fallback.
 ///
+/// ## Render wiring (007-T3.1c)
+/// `WarpRenderer::sync_from_layer` calls this whenever
+/// `LayerConfig.mask_graph` is `Some` and the graph is not the identity
+/// (see `WarpRenderer::mask_graph_is_active`), falling back to
+/// `bake_polygon_sdf` on the legacy polygon otherwise. So Subtract /
+/// Union / Inverse nodes now affect the projector, not just the stage
+/// overlay.
+///
 /// ## TODO(P7.4.2-gpu)
-/// Wire this evaluator into the render pipeline:
-/// - Replace the `bake_polygon_sdf(layer.warp.mask_polygon, …)` call site
-///   in `warp.rs` with `bake_mask_graph_sdf(layer.mask_graph, …)`.
-/// - LumaKey / ChromaKey evaluation requires the layer's rendered texture
-///   as input; defer until the render pipeline has that texture available.
-#[allow(dead_code)] // TODO(P7.4.2-gpu): wire to render pipeline
+/// LumaKey / ChromaKey still evaluate to "no mask": they need the
+/// layer's *rendered pixels*, which this geometry-only bake does not
+/// have. The Mask section labels those two node kinds accordingly.
 pub fn bake_mask_graph_sdf(graph: &crate::project::schema::MaskGraph, size: usize) -> Vec<f32> {
     if graph.nodes.is_empty() || size == 0 {
         // Empty graph = full-canvas identity (no mask; all negative = inside).
@@ -128,7 +133,6 @@ pub fn bake_mask_graph_sdf(graph: &crate::project::schema::MaskGraph, size: usiz
 }
 
 /// Recursively evaluate the SDF of a single `MaskNode` by index.
-#[allow(dead_code)] // called from bake_mask_graph_sdf; both deferred until GPU wiring lands
 fn eval_node(nodes: &[crate::project::schema::MaskNode], idx: usize, size: usize) -> Vec<f32> {
     use crate::project::schema::MaskNode;
 
@@ -139,6 +143,16 @@ fn eval_node(nodes: &[crate::project::schema::MaskNode], idx: usize, size: usize
 
     match node {
         MaskNode::Polygon { points, feather: _ } => {
+            // 007-T3.1c — a polygon with fewer than three vertices is not a
+            // shape; it is "no mask here". `bake_polygon_sdf` answers
+            // all-positive (everything outside) for an empty polygon, which
+            // was harmless while the graph was unrendered but would blank a
+            // layer the moment a `Subtract` node is composed on top of an
+            // untouched base. Full-canvas-inside is the neutral element for
+            // both `max(base, -sub)` and `min(a, b)`, so compose it here.
+            if points.len() < 3 {
+                return vec![-1.0; size * size];
+            }
             // Single-node polygon path — pixel-identical to the legacy
             // `bake_polygon_sdf` (backward-compat invariant, P7.4.2).
             bake_polygon_sdf(points, size)
