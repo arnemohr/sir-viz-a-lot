@@ -30,4 +30,14 @@
 // `src/lighting/mod.rs`'s identical situation.
 #![allow(dead_code)]
 
+pub mod color;
+pub mod effects;
+pub mod mapper;
 pub mod schema;
+
+// These items are public library API (used by the lib crate and future
+// rig-runtime/UI code, T2.4+). The binary crate declares this module but
+// has not yet wired every item to a call site; suppress the false-positive
+// lint (mirrors `src/calibration/mod.rs`'s identical situation).
+#[allow(unused_imports)]
+pub use effects::{AudioBands, EffectInput, Palette, ParamDesc, Params, StripEffect};

@@ -93,7 +93,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   `ParamDesc`, `REGISTRY`, palettes (8 curated + custom), effects Solid, Gradient,
   Rainbow, Chase, Breathe, EnergyGradient (audio optional, LFO idle), Sparkle; pure
   functions, deterministic per seed; unit tests per effect (length, range, determinism).
-- [ ] **007-T2.3 (S)** Pixel mapper + packer `src/rig/mapper.rs`: strip/panel pixel positions
+- [x] **007-T2.3 (S)** Pixel mapper + packer `src/rig/mapper.rs`: strip/panel pixel positions
   (serpentine/progressive, origin corner, reverse), `build_rig_frames(rig, colors) ->
   Vec<UniverseFrame>` (colour order, 170-px universe rollover, conflicts report).
   Tests: 16×16 serpentine ordering, rollover at 512 ch, GRB swap.
