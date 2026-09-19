@@ -114,7 +114,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   live colours (pixels as rounded rects, panels as grids); select on click; drag move,
   corner scale, ⌥ rotate, arrow nudge, edge snap; new fixtures spawn selected at centre
   with Rainbow. Accept: driven capture with strip + panel visibly animating.
-- [ ] **007-T2.6 (S)** Rig inspector + browser: sections `fixture.rs`, `content.rs`
+- [x] **007-T2.6 (S)** Rig inspector + browser: sections `fixture.rs`, `content.rs`
   (effect picker + params + palette + 1-row preview), `universe.rs` (patch table with
   conflict highlight, Identify, Blackout universe); browser `rig.rs` section (universes →
   fixtures, `+ Add strip / panel / universe`). Accept: table shows a red row for an

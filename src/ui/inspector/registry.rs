@@ -5,18 +5,19 @@
 //!
 //! ```text
 //! Source · Look · Geometry · Mask · Bindings   → Layer / EffectNode / sub-objects
+//! Fixture · Content                            → Fixture
+//! Universe                                     → Universe
 //! Cue                                          → Cue
 //! Output                                       → Output
 //! Show                                         → None
 //! ```
 //!
-//! Still to land: `Fixture` + `Content` (→ `Fixture`) and `Universe`
-//! (→ `Universe`) in 007-T2.6. Both are one file plus one line here.
+//! `Fixture`/`Content`/`Universe` landed in 007-T2.6.
 
 use super::{
-    InspectorSection, bindings::BindingsSection, cue::CueSection, geometry::GeometrySection,
-    look::LookSection, mask::MaskSection, output::OutputSection, show::ShowSection,
-    source::SourceSection,
+    InspectorSection, bindings::BindingsSection, content::ContentSection, cue::CueSection,
+    fixture::FixtureSection, geometry::GeometrySection, look::LookSection, mask::MaskSection,
+    output::OutputSection, show::ShowSection, source::SourceSection, universe::UniverseSection,
 };
 
 /// Construct the registered sections, in render order.
@@ -31,6 +32,9 @@ pub fn sections() -> Vec<Box<dyn InspectorSection>> {
         Box::new(GeometrySection),
         Box::new(MaskSection),
         Box::new(BindingsSection),
+        Box::new(FixtureSection),
+        Box::new(ContentSection),
+        Box::new(UniverseSection),
         Box::new(CueSection),
         Box::new(OutputSection),
         Box::new(ShowSection),
@@ -76,6 +80,36 @@ mod tests {
         p
     }
 
+    /// [`project_with`] plus one patched fixture (id 1) and one universe
+    /// (id 1), for exercising `Selection::Fixture`/`Selection::Universe`.
+    fn project_with_rig(layers: usize, cues: usize) -> Project {
+        use crate::rig::schema::{
+            FixtureContent, FixtureKind, Patch, Placement, RigFixture, UniverseConfig,
+        };
+
+        let mut p = project_with(layers, cues);
+        p.rig.universes.push(UniverseConfig {
+            id: 1,
+            ..Default::default()
+        });
+        p.rig.fixtures.push(RigFixture {
+            id: RigFixtureId(1),
+            name: "Strip 1".to_string(),
+            kind: FixtureKind::Strip {
+                count: 60,
+                reverse: false,
+            },
+            patch: Patch {
+                universe: 1,
+                ..Default::default()
+            },
+            placement: Placement::default(),
+            content: FixtureContent::default(),
+            enabled: true,
+        });
+        p
+    }
+
     #[test]
     fn section_ids_are_unique() {
         let sections = sections();
@@ -117,7 +151,7 @@ mod tests {
     /// or narrows its filter fails here rather than in a driven capture.
     #[test]
     fn applies_matrix_matches_spec_4() {
-        let p = project_with(1, 1);
+        let p = project_with_rig(1, 1);
         let selections: [(Selection, &[&str]); 10] = [
             (Selection::None, &["show"]),
             (
@@ -152,10 +186,9 @@ mod tests {
             ),
             (Selection::Cue(0), &["cue"]),
             (Selection::Output(0), &["output"]),
-            // Fixture / Universe are 007-T2.6; nothing applies yet, and the
-            // panel's empty state says so rather than showing layer controls.
-            (Selection::Fixture(RigFixtureId(1)), &[]),
-            (Selection::Universe(1), &[]),
+            // 007-T2.6 — a fixture/universe that actually exists in the rig.
+            (Selection::Fixture(RigFixtureId(1)), &["fixture", "content"]),
+            (Selection::Universe(1), &["universe"]),
         ];
 
         for (sel, expected) in selections {
@@ -190,6 +223,28 @@ mod tests {
             },
             Selection::Cue(9),
             Selection::Output(9),
+            // A fixture/universe id that doesn't exist in an empty rig.
+            Selection::Fixture(RigFixtureId(1)),
+            Selection::Universe(1),
+        ] {
+            let got: Vec<&str> = sections()
+                .iter()
+                .filter(|s| s.applies(&sel, &p))
+                .map(|s| s.id())
+                .collect();
+            assert!(got.is_empty(), "{sel:?} still matched {got:?}");
+        }
+    }
+
+    /// A fixture/universe id that exists in the rig, but isn't the one
+    /// being selected, must still filter out (stale selection after a
+    /// remove — same guard as `out_of_range_selections_apply_to_nothing`).
+    #[test]
+    fn unknown_fixture_and_universe_ids_apply_to_nothing() {
+        let p = project_with_rig(1, 1);
+        for sel in [
+            Selection::Fixture(RigFixtureId(99)),
+            Selection::Universe(99),
         ] {
             let got: Vec<&str> = sections()
                 .iter()

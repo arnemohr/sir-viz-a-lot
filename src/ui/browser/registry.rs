@@ -1,13 +1,17 @@
 //! 007-T0.5 — **the** browser registry. One line per section.
 //!
-//! Target shape (spec §3.2): `Layers · Rig · Cues`. The Rig section lands
-//! with 007-T2.6; until then the tree is two sections deep.
+//! Target shape (spec §3.2): `Layers · Rig · Cues`. The Rig section landed
+//! in 007-T2.6.
 
-use super::{BrowserSection, cues, layers};
+use super::{BrowserSection, cues, layers, rig};
 
 /// Construct the registered browser sections, top to bottom.
 pub fn sections() -> Vec<Box<dyn BrowserSection>> {
-    vec![Box::new(layers::LayersSection), Box::new(cues::CuesSection)]
+    vec![
+        Box::new(layers::LayersSection),
+        Box::new(rig::RigSection),
+        Box::new(cues::CuesSection),
+    ]
 }
 
 #[cfg(test)]

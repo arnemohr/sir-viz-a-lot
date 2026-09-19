@@ -20,7 +20,9 @@
 //! answers questions about a surface.
 
 pub mod bindings;
+pub mod content;
 pub mod cue;
+pub mod fixture;
 pub mod geometry;
 pub mod look;
 pub mod mask;
@@ -28,6 +30,7 @@ pub mod output;
 pub mod registry;
 pub mod show;
 pub mod source;
+pub mod universe;
 
 use crate::project::command::Mutation;
 use crate::project::schema::Project;
@@ -382,6 +385,25 @@ fn selection_chips(project: &Project, sel: Selection) -> Vec<(String, egui::Colo
                     theme::TEXT_SECONDARY,
                 ));
             }
+        }
+        Selection::Fixture(id) => {
+            if let Some(f) = project.rig.fixtures.iter().find(|f| f.id == id) {
+                chips.push((
+                    format!("U{} ch {}", f.patch.universe, f.patch.start_channel),
+                    theme::TEXT_SECONDARY,
+                ));
+                chips.push((format!("{} px", f.pixel_count()), theme::TEXT_SECONDARY));
+                if !f.enabled {
+                    chips.push(("disabled".to_string(), theme::TEXT_TERTIARY));
+                }
+            }
+        }
+        Selection::Universe(u) => {
+            let used = crate::rig::mapper::universe_usage(&project.rig)
+                .get(&u)
+                .copied()
+                .unwrap_or(0);
+            chips.push((format!("{used}/512 ch"), theme::TEXT_SECONDARY));
         }
         _ => {}
     }

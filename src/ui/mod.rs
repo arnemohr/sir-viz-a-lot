@@ -161,6 +161,19 @@ pub struct UiState {
     /// never opens mid-scroll on a section the operator did not ask for.
     pub last_inspector_selection: Selection,
 
+    // ── Rig (007-T2.6) ─────────────────────────────────────────────────
+    /// The fixture the operator asked to "Identify" (Universe inspector
+    /// section), and when the flash started. Read by T2.4/T2.5 (rig
+    /// runtime + stage overlay) via [`identify_active`] to paint that
+    /// fixture white for [`IDENTIFY_DURATION`]; this module only owns the
+    /// state, not the paint.
+    pub identify: Option<(crate::rig::schema::RigFixtureId, std::time::Instant)>,
+    /// Universes the operator has toggled to blackout from the Universe
+    /// inspector section's "Blackout universe" button. T2.4's rig runtime
+    /// reads this to zero a universe's frame before sending; purely
+    /// session state, never serialised.
+    pub universe_blackout: std::collections::HashSet<u16>,
+
     // ── Stage nudge (007-T3.3) ───────────────────────────────────────
     /// In-flight arrow-key nudge burst on the stage, for coalescing
     /// consecutive presses on the same warp corner / mask vertex into one
@@ -186,6 +199,8 @@ impl Default for UiState {
             effect_detail_open: None,
             collapsed_sections: std::collections::HashSet::new(),
             last_inspector_selection: Selection::None,
+            identify: None,
+            universe_blackout: std::collections::HashSet::new(),
             nudge_session: None,
         }
     }
@@ -203,6 +218,26 @@ impl UiState {
     pub fn zoom_stage(&mut self, factor: f32) {
         self.zoom = (self.zoom * factor).clamp(0.25, 8.0);
     }
+}
+
+/// How long an "Identify" flash stays active once armed.
+#[allow(dead_code)] // read by the rig runtime / stage overlay (T2.4/T2.5)
+pub const IDENTIFY_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The fixture currently mid-"Identify"-flash, if `state.identify` is set
+/// and hasn't yet expired.
+///
+/// A pure function of `state` plus an explicit `now` (rather than reading
+/// `Instant::now()` itself) so it's unit-testable without a wall-clock
+/// dependency, and so the stage overlay (T2.5) and the rig runtime (T2.4)
+/// agree on exactly the same instant within one frame.
+#[allow(dead_code)] // read by the rig runtime / stage overlay (T2.4/T2.5)
+pub fn identify_active(
+    state: &UiState,
+    now: std::time::Instant,
+) -> Option<crate::rig::schema::RigFixtureId> {
+    let (id, started) = state.identify?;
+    (now.saturating_duration_since(started) < IDENTIFY_DURATION).then_some(id)
 }
 
 // ── Region size constraints (spec §3.2) ────────────────────────────────
@@ -248,5 +283,42 @@ mod tests {
         st.fit_stage();
         assert_eq!(st.zoom, 1.0);
         assert_eq!(st.pan, egui::Vec2::ZERO);
+    }
+
+    // ── identify_active (007-T2.6) ──────────────────────────────────────
+
+    #[test]
+    fn identify_active_none_by_default() {
+        let st = UiState::default();
+        assert_eq!(identify_active(&st, std::time::Instant::now()), None);
+    }
+
+    #[test]
+    fn identify_active_true_immediately_after_arming() {
+        let mut st = UiState::default();
+        let id = crate::rig::schema::RigFixtureId(3);
+        let now = std::time::Instant::now();
+        st.identify = Some((id, now));
+        assert_eq!(identify_active(&st, now), Some(id));
+    }
+
+    #[test]
+    fn identify_active_expires_after_duration() {
+        let mut st = UiState::default();
+        let id = crate::rig::schema::RigFixtureId(3);
+        let started = std::time::Instant::now();
+        st.identify = Some((id, started));
+        let later = started + IDENTIFY_DURATION + std::time::Duration::from_millis(1);
+        assert_eq!(identify_active(&st, later), None);
+    }
+
+    #[test]
+    fn identify_active_still_active_just_before_expiry() {
+        let mut st = UiState::default();
+        let id = crate::rig::schema::RigFixtureId(7);
+        let started = std::time::Instant::now();
+        st.identify = Some((id, started));
+        let almost = started + IDENTIFY_DURATION - std::time::Duration::from_millis(1);
+        assert_eq!(identify_active(&st, almost), Some(id));
     }
 }

@@ -17,6 +17,7 @@
 pub mod cues;
 pub mod layers;
 pub mod registry;
+pub mod rig;
 
 use crate::ui::SectionCx;
 use crate::ui::primitives;
