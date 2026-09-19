@@ -87,42 +87,56 @@ pub fn show(
     // ── 2. Bottom strips ───────────────────────────────────────────────
     show_bottom_strips(ui, project, ui_state, panel, scene, inputs, &mut actions);
 
-    // ── 3. Browser + inspector + 4. stage ──────────────────────────────
+    // ── 3. Browser + inspector + 4. stage, or the Perform space ─────────
     // Scoped so `SectionCx`'s borrows end before the glossary window and the
-    // action drain below.
-    {
-        let selection = scene.selected;
-        let mut cx = SectionCx {
-            project,
-            ui_state,
-            selection,
-            inputs,
-            actions: &mut actions,
-            panel,
-            scene,
-        };
+    // action drain below. Perform (007-T4.1) has no browser, inspector or
+    // stage — `ui::perform` replaces all three with cue rows + the output
+    // feed; the top bar above and the perform bar below are unaffected by
+    // this match (spec §3.1: "same window, layout swap").
+    match ui_state.workspace {
+        crate::ui::Workspace::Build => {
+            let selection = scene.selected;
+            let mut cx = SectionCx {
+                project,
+                ui_state,
+                selection,
+                inputs,
+                actions: &mut actions,
+                panel,
+                scene,
+            };
 
-        let browser_w = cx
-            .ui_state
-            .browser_width
-            .clamp(BROWSER_MIN_W, BROWSER_MAX_W);
-        let resp = egui::SidePanel::left("rmap_browser")
-            .resizable(true)
-            .default_width(browser_w)
-            .width_range(BROWSER_MIN_W..=BROWSER_MAX_W)
-            .show_inside(ui, |ui| {
-                browser::show_browser(ui, &mut cx);
-            });
-        cx.ui_state.browser_width = resp.response.rect.width();
+            let browser_w = cx
+                .ui_state
+                .browser_width
+                .clamp(BROWSER_MIN_W, BROWSER_MAX_W);
+            let resp = egui::SidePanel::left("rmap_browser")
+                .resizable(true)
+                .default_width(browser_w)
+                .width_range(BROWSER_MIN_W..=BROWSER_MAX_W)
+                .show_inside(ui, |ui| {
+                    browser::show_browser(ui, &mut cx);
+                });
+            cx.ui_state.browser_width = resp.response.rect.width();
 
-        show_inspector_panel(ui, &mut cx);
+            show_inspector_panel(ui, &mut cx);
 
-        let texture = inputs.scene_texture;
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG_DEEP))
-            .show_inside(ui, |ui| {
-                stage::show_stage(ui, &mut cx, texture);
-            });
+            let texture = inputs.scene_texture;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG_DEEP))
+                .show_inside(ui, |ui| {
+                    stage::show_stage(ui, &mut cx, texture);
+                });
+        }
+        crate::ui::Workspace::Perform => {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::BG_DEEP))
+                .show_inside(ui, |ui| {
+                    if let Some(a) = crate::ui::perform::show(ui, project, ui_state, inputs) {
+                        actions.push(a);
+                    }
+                });
+        }
     }
 
     // ── Glossary (floating; 007-T4.3 turns it into `?` hovers) ─────────

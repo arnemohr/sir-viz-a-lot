@@ -454,34 +454,51 @@ fn output_group(
 }
 
 /// Rightmost group: overflow `…` menu, then Perform ▶ / Build ◼.
-fn perform_group(ui: &mut Ui, inputs: &ControlPanelInputs, action: &mut Option<UiAction>) {
+///
+/// 007-T4.1 — `Build ◼` also has to return from a **windowed** Perform
+/// (`SetWorkspace(Build)`, no fullscreen involved), not just from
+/// `AppState::GoLive` (`RequestExitGoLive`); `ui_state.workspace` is what
+/// tells the two apart when `inputs.is_go_live` is false. The chevron menu
+/// gained a third entry, `Perform (windowed)`, for rehearsing the Perform
+/// layout without fullscreening a projector (spec §3.1's "rehearse mode").
+fn perform_group(
+    ui: &mut Ui,
+    ui_state: &crate::ui::UiState,
+    inputs: &ControlPanelInputs,
+    action: &mut Option<UiAction>,
+) {
     use crate::controls::GoLiveTarget;
+    use crate::ui::Workspace;
+
+    let windowed_perform = !inputs.is_go_live && ui_state.workspace == Workspace::Perform;
 
     // `right_to_left` renders children in the order added, right-most first —
     // add the Perform/Build button first so it lands at the true right edge.
-    if inputs.is_go_live {
+    if inputs.is_go_live || windowed_perform {
         if ui.button("Build \u{25FC}").clicked() {
-            *action = Some(UiAction::RequestExitGoLive);
+            *action = Some(if inputs.is_go_live {
+                UiAction::RequestExitGoLive
+            } else {
+                UiAction::SetWorkspace(Workspace::Build)
+            });
         }
-    } else if inputs.output_count >= 2 {
+    } else {
         ui.menu_button("\u{02C7}", |menu| {
-            if menu.button("Lead only (keep Follow as preview)").clicked() {
-                *action = Some(UiAction::RequestEnterGoLive(GoLiveTarget::LeadOnly));
-                menu.close();
+            if inputs.output_count >= 2 {
+                if menu.button("Lead only (keep Follow as preview)").clicked() {
+                    *action = Some(UiAction::RequestEnterGoLive(GoLiveTarget::LeadOnly));
+                    menu.close();
+                }
+                if menu.button("Both projectors").clicked() {
+                    *action = Some(UiAction::RequestEnterGoLive(GoLiveTarget::Both));
+                    menu.close();
+                }
             }
-            if menu.button("Both projectors").clicked() {
-                *action = Some(UiAction::RequestEnterGoLive(GoLiveTarget::Both));
+            if menu.button("Perform (windowed)").clicked() {
+                *action = Some(UiAction::SetWorkspace(Workspace::Perform));
                 menu.close();
             }
         });
-        let perform =
-            egui::Button::new(egui::RichText::new("Perform \u{25B6}").color(theme::ACCENT))
-                .stroke(egui::Stroke::new(1.0, theme::ACCENT))
-                .fill(egui::Color32::TRANSPARENT);
-        if ui.add(perform).clicked() {
-            *action = Some(UiAction::RequestEnterGoLive(GoLiveTarget::Both));
-        }
-    } else {
         let perform =
             egui::Button::new(egui::RichText::new("Perform \u{25B6}").color(theme::ACCENT))
                 .stroke(egui::Stroke::new(1.0, theme::ACCENT))
@@ -572,7 +589,7 @@ pub fn show(
         output_group(ui, project, scene, inputs, collapse_outputs);
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            perform_group(ui, inputs, &mut action);
+            perform_group(ui, ui_state, inputs, &mut action);
         });
     });
 

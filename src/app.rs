@@ -5746,22 +5746,30 @@ fn handle_editing_window_event(
                     // else clear the scene-editor selection, else back out to
                     // Layer mode. It never quits the app; Quit is `⌘Q` only
                     // (specs/007-ui-overhaul.md §7, §11.3).
-                    use crate::windows::scene_editor::{EscapeAction, escape_action};
-                    let action = escape_action(
-                        crate::controls::midi_learn::is_active(),
-                        state.scene_editor.selected.is_some(),
-                        state.scene_editor.mode,
-                    );
-                    match action {
-                        EscapeAction::CancelLearn => crate::controls::midi_learn::cancel(),
-                        EscapeAction::ClearSelection => {
-                            state.scene_editor.selected = crate::ui::Selection::None;
-                            state.scene_editor.drag = None;
+                    //
+                    // 007-T4.1: in the Perform space Esc does nothing at all
+                    // (spec §7) — there is no mode, no editing selection, and
+                    // no learn session to cancel from that surface, so the
+                    // ladder is simply never consulted.
+                    if state.ui_state.workspace != crate::ui::Workspace::Perform {
+                        use crate::windows::scene_editor::{EscapeAction, escape_action};
+                        let action = escape_action(
+                            crate::controls::midi_learn::is_active(),
+                            state.scene_editor.selected.is_some(),
+                            state.scene_editor.mode,
+                        );
+                        match action {
+                            EscapeAction::CancelLearn => crate::controls::midi_learn::cancel(),
+                            EscapeAction::ClearSelection => {
+                                state.scene_editor.selected = crate::ui::Selection::None;
+                                state.scene_editor.drag = None;
+                            }
+                            EscapeAction::LeaveMode => {
+                                state.scene_editor.mode =
+                                    crate::windows::scene_editor::EditMode::Layer;
+                            }
+                            EscapeAction::Nothing => {}
                         }
-                        EscapeAction::LeaveMode => {
-                            state.scene_editor.mode = crate::windows::scene_editor::EditMode::Layer;
-                        }
-                        EscapeAction::Nothing => {}
                     }
                 }
                 PhysicalKey::Code(KeyCode::KeyB) => {
@@ -5810,6 +5818,21 @@ fn handle_editing_window_event(
                         // the safe default (every output goes fullscreen).
                         EditingTransition::EnterGoLive(crate::controls::GoLiveTarget::Both)
                     });
+                }
+                // 007-T4.1 — `⌘.` returns to Build, mirroring the top bar's
+                // `Build ◼` affordance: exits `AppState::GoLive` when
+                // fullscreen, or just flips `ui_state.workspace` back for a
+                // windowed rehearsal. A no-op from Build (nothing to return
+                // from), so it's safe to leave unconditional here rather
+                // than gating it on workspace/is_go_live first.
+                PhysicalKey::Code(KeyCode::Period) if state.modifiers.super_key() => {
+                    if is_go_live {
+                        tracing::info!(target: "rmap::ux", event = "build_keybind_exit_golive");
+                        editing_transition = Some(EditingTransition::ExitGoLive);
+                    } else if state.ui_state.workspace == crate::ui::Workspace::Perform {
+                        tracing::info!(target: "rmap::ux", event = "build_keybind_exit_windowed");
+                        state.ui_state.workspace = crate::ui::Workspace::Build;
+                    }
                 }
                 PhysicalKey::Code(KeyCode::KeyZ) => {
                     // 003-T1.18: Cmd-Z / Ctrl-Z = undo, +Shift = redo.
@@ -6788,6 +6811,12 @@ impl ApplicationHandler for App {
                             // P5.5.3 — fan-out Go-live to lighting subscribers.
                             #[cfg(feature = "lighting")]
                             editing.light_subscribers.go_live();
+                            // 007-T4.1 — layout swap follows the fullscreen
+                            // transition, not the other way round: only once
+                            // every output is confirmed live does the control
+                            // window show the Perform space.
+                            editing.ui_state.workspace =
+                                crate::ui::perform::workspace_after_golive(true);
                             self.state = AppState::GoLive(editing);
                         } else {
                             // Roll back only the outputs that successfully
@@ -6853,6 +6882,12 @@ impl ApplicationHandler for App {
                             tracing::error!(?e, "set_fullscreen(false) failed; staying in GoLive");
                             self.state = AppState::GoLive(editing);
                         } else {
+                            // 007-T4.1 — back to Build once every output has
+                            // actually left fullscreen (the `first_err`
+                            // branch above deliberately leaves the workspace
+                            // as Perform, matching the state it stayed in).
+                            editing.ui_state.workspace =
+                                crate::ui::perform::workspace_after_golive(false);
                             self.state = AppState::Editing(editing);
                         }
                     }

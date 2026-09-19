@@ -373,8 +373,8 @@ pub struct ControlPanelInputs {
 /// now lives behind one of the three registries.
 ///
 /// Kept as a function rather than inlined at the `app.rs` call site so the
-/// binding between "the control window renders" and "the Build workspace" has
-/// exactly one place to change when 007-T4.1 adds the Perform layout.
+/// binding between "the control window renders" and "the workspace shell"
+/// has exactly one place to change.
 pub fn show(
     ui: &mut Ui,
     project: &mut Project,
@@ -383,13 +383,10 @@ pub fn show(
     scene: &mut SceneEditorState,
     inputs: &ControlPanelInputs,
 ) -> ControlPanelAction {
-    match ui_state.workspace {
-        // 007-T4.1 fills in the Perform layout; until then both spaces render
-        // Build, so the enum can be threaded through without a dead branch.
-        crate::ui::Workspace::Build | crate::ui::Workspace::Perform => {
-            crate::ui::shell::show(ui, project, ui_state, st, scene, inputs)
-        }
-    }
+    // 007-T4.1 — `shell::show` itself dispatches on `ui_state.workspace`
+    // (Build: browser/stage/inspector; Perform: `ui::perform`), so there is
+    // nothing left to branch on here.
+    crate::ui::shell::show(ui, project, ui_state, st, scene, inputs)
 }
 
 // ---------------------------------------------------------------------------

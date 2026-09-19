@@ -65,6 +65,7 @@ pub mod browser;
 pub mod cues;
 pub mod fx_picker;
 pub mod inspector;
+pub mod perform;
 pub mod performbar;
 pub mod primitives;
 pub mod selection;
@@ -82,20 +83,22 @@ pub use selection::Selection;
 /// `Build` is everything: browser, stage with editing overlays, inspector.
 /// `Perform` swaps the layout for running the show — cue rows, a dominant GO,
 /// Blackout / Freeze, meters, a live output thumbnail, and no editing
-/// affordances at all. Landing in 007-T4.1; declared here so the toggle,
-/// the `L` key and `UiAction::SetWorkspace` have a type to name.
+/// affordances at all (`ui::perform`, 007-T4.1). Reached three ways: the top
+/// bar's `Perform ▶` button and the `L` key both go through `AppState::GoLive`
+/// (fullscreen), while the top bar's `… ▾ → Perform (windowed)` entry sets
+/// this directly for a no-fullscreen rehearsal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Workspace {
     #[default]
     Build,
-    /// Constructed by the top bar's `Perform ▶` button and the `L` key in
-    /// 007-T4.1; until then it is only matched, never built.
-    #[allow(dead_code)]
+    /// Set by `app.rs` on a successful `EnterGoLive` transition
+    /// (`ui::perform::workspace_after_golive`), and directly by the top
+    /// bar's windowed-rehearse menu entry.
     Perform,
 }
 
 impl Workspace {
-    #[allow(dead_code)] // read by the top-bar toggle + `L` key (T1.1 / T4.1)
+    #[allow(dead_code)] // no caller yet; kept for the next surface that needs a workspace label
     pub fn label(self) -> &'static str {
         match self {
             Workspace::Build => "Build",
