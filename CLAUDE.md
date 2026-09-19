@@ -56,8 +56,8 @@ Heavier checks (clippy `--all-features`, the full test suite, doctests) live in 
 
 ## Cargo features
 
-- `gpu-tests` — opts in the headless-wgpu golden-image harness (`tests/headless_gpu.rs`). Off by default so `cargo test` stays CPU-only.
-- `audio` (`cpal` + `rustfft`), `midi` (`midir`), `osc` (`rosc`) — M7 input sources. Each is gated so the show-day binary stays lean. Do not promote to default.
+- `gpu-tests` — opts in the headless-wgpu golden-image harness (`tests/headless_gpu.rs`). Off by default so `cargo test` stays CPU-only. Do not promote to default.
+- `audio` (`cpal` + `rustfft`), `midi` (`midir`), `osc` (`rosc`), `lighting` (`artnet_protocol`) — M7 input sources plus Art-Net DMX output. All four are default-on (007-T0.4): the Rig (fixtures, strips, panels) and audio-reactive modulation are first-class, table-stakes surfaces, not opt-in extras. `cargo build --no-default-features` still compiles with all of them stripped out for a leaner binary.
 
 ## Architecture (big picture)
 

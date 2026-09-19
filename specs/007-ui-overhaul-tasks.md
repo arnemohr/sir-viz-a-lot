@@ -24,7 +24,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   `PanelOrigin`, `ColorOrder`, `Patch`, `Placement`, `FixtureContent`, `RigFixtureId`),
   `migrate_v13_to_v14` (additive), tests + proptest round-trip of `Rig`. Accept: v13
   fixture loads with empty rig and `name: None`; `CURRENT_SCHEMA_VERSION == 14`.
-- [ ] **007-T0.4 (S)** Flip `lighting` and `audio` to default-on in `Cargo.toml`; keep the
+- [x] **007-T0.4 (S)** Flip `lighting` and `audio` to default-on in `Cargo.toml`; keep the
   cfg gates; `cargo build --no-default-features` must still compile. Update README
   "Building with audio support" and CHANGELOG. Accept: default build links artnet + cpal.
 - [ ] **007-T0.5 (O)** UI architecture skeleton `src/ui/`: `mod.rs` (Workspace{Build,Perform},

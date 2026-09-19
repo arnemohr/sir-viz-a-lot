@@ -111,12 +111,14 @@ Use this top-to-bottom before doors; aim for under five minutes once you know yo
 
 ## Audio feature (v1.1)
 
-25b. **Audio feature compiled in?** — If your show binds any parameter to
-    `Modulator::Audio { band, .. }`, ensure rmap was built with
-    `cargo build --features audio` (CPAL is opt-in). The launcher emits a
-    one-shot warn-toast at project load if audio modulators exist but the
-    feature is compiled out; if you see that toast, rebuild with the
-    feature before doors.
+25b. **Audio feature compiled in?** — `audio` is default-on (007-T0.4), so
+    a normal `cargo build` includes it. If your show binds any parameter
+    to `Modulator::Audio { band, .. }` and the operator binary was built
+    with `--no-default-features` (and `audio` not added back), the
+    feature is missing. The launcher emits a one-shot warn-toast at
+    project load if audio modulators exist but the feature is compiled
+    out; if you see that toast, rebuild with `--features audio` before
+    doors.
 
 ## FX layer presets (v0.4)
 

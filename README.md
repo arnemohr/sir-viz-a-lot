@@ -330,18 +330,19 @@ that speaks OSC. In the modulator combobox, switch to **osc**, then
 enter the address (e.g. `/1/fader1`), a scale, and an offset. Active
 OSC bindings are summarised in **Advanced → Live → OSC**.
 
-### Audio-reactive (needs audio build)
+### Audio-reactive (always available)
 
-When the binary was built with `--features audio`, an 8-band FFT meter
-strip appears above the cue strip. In the modulator combobox, switch to
-**audio** and pick the band (0 = sub-bass, 7 = highs). The slider
-follows the FFT amplitude in real time.
+Audio support is built in by default. An 8-band FFT meter strip appears
+above the cue strip. In the modulator combobox, switch to **audio** and
+pick the band (0 = sub-bass, 7 = highs). The slider follows the FFT
+amplitude in real time.
 
-Default builds do not include audio capture. If you switch a slider to
-**audio** in such a build, the value resolves to 0.0 and rmap shows a
-one-shot toast at project load explaining the binary lacks audio
-support. Ask whoever built your app to rebuild with audio support if you
-need this.
+If you (or whoever built your binary) built with
+`--no-default-features` and left `audio` out, switching a slider to
+**audio** resolves to 0.0 and rmap shows a one-shot toast at project
+load explaining the binary lacks audio support. Rebuild with
+`--features audio` (or without `--no-default-features`) if you need
+this.
 
 ### Internal LFOs (always available, music-free)
 
@@ -380,9 +381,10 @@ a layer in or out mid-cue before committing to a scene save.
 
 ### Blackout
 
-Press **B** to kill the projector output (and, if `--features lighting`
-is enabled, all Art-Net fixtures in the same frame). Press **B** again
-to restore.
+Press **B** to kill the projector output and all Art-Net fixtures in
+the same frame (Art-Net lighting is built in by default; see
+[Lighting output](#lighting-output-dmx) if you built with
+`--no-default-features`). Press **B** again to restore.
 
 ### Save and reload
 
@@ -523,18 +525,23 @@ The canonical key-binding list is in
 
 ### Cargo features
 
-- `midi`, `osc` — MIDI CC and OSC live input. **Default-on**.
-- `audio` — 8-band FFT audio input. **Off by default** because the
-  `cpal` dependency adds meaningful build-time cost. Audio-band
-  modulators on any project load regardless; without this feature they
-  resolve to 0.0 and a one-shot toast tells the operator the binary
-  lacks audio.
-- `lighting` — Art-Net DMX output. Off by default.
+- `midi`, `osc`, `audio`, `lighting` — MIDI CC / OSC / 8-band FFT audio
+  live input and Art-Net DMX output. **All default-on.** Audio-reactive
+  content and the Art-Net Rig (fixtures, strips, panels) are first-class
+  surfaces, not opt-in extras — Art-Net lighting output is built in.
+  Audio-band modulators on any project load regardless of build; if
+  `audio` is compiled out they resolve to 0.0 and a one-shot toast tells
+  the operator the binary lacks audio.
 - `gpu-tests` — headless wgpu golden-image harness. Off by default.
 
+Build with `--no-default-features` to slim the binary down (drops
+`cpal`, `artnet_protocol`, MIDI/OSC transports, video decode) and add
+back only what you need:
+
 ```bash
-cargo build --features audio                                # default + audio
-cargo build --no-default-features --features audio,osc,midi  # minimal
+cargo build                                                    # everything, including audio + lighting
+cargo build --no-default-features --features audio,osc,midi    # minimal, audio kept
+cargo build --no-default-features                               # smallest binary
 ```
 
 ### Build profiles
@@ -551,8 +558,9 @@ with `RUST_LOG`.
 
 ### Lighting output (DMX)
 
-Build with `--features lighting`. Enables Art-Net DMX output so one
-scene drives both projection and physical lights.
+Built in by default. Art-Net DMX output lets one scene drive both
+projection and physical lights. If you built with
+`--no-default-features`, add it back with `--features lighting`.
 
 - **Art-Net transport** sends `ArtDmx` PDUs at ~44 Hz over UDP. Default
   destination is subnet broadcast (`255.255.255.255:6454`); override in

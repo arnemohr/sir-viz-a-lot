@@ -35,6 +35,7 @@ Cross-cutting cleanup phase that converts stranded features (tech-demo presets, 
 
 ### Changed
 
+- **`lighting` and `audio` cargo features are default-on** — the Rig (Art-Net fixtures, strips, panels) is a first-class surface and audio-reactive LED content is table stakes, so both ship in the default binary now. `cargo build --no-default-features` still compiles without either; use it for a slimmer show binary that doesn't need Art-Net or `cpal`. (007-T0.4)
 - **v2 UI removed; `v3` feature flag retired** — the tabbed v2 control panel (`ControlTab`, Scene / Layers / Scenes tabs and their helpers) is deleted and every `#[cfg(feature = "v3")]` / `#[cfg(not(feature = "v3"))]` guard is gone, so the v3 UI, state machine, command/mutation pattern and undo stack are unconditional. `v3` is no longer a cargo feature; `cargo build --no-default-features` still compiles. (007-T0.1)
 - **`Effect::External` no longer appears in the v2 effect picker** — the default-empty `ExternalRegistry` would create an effect that warn-and-skips at render. Operators with a real plugin still author the effect via the project JSON file. Picker entry re-introduced (gated on `registry.is_empty()`) when M7 plugins land. (PCleanup.4.2)
 - **`Effect::Tint` and `Effect::Treatment` added to the v2 effect picker** — gap-fill from PCleanup.4.1 and PCleanup.1.3, which added the variants + dispatches but didn't surface them in the "Add effect" dropdown. Both default to inert-on-add. (PCleanup.4.2)
