@@ -69,6 +69,13 @@ impl InspectorSection for MaskSection {
         template_row(ui, cx, idx);
         selected_vertex_rows(ui, cx);
         ui.add_space(theme::SP_1);
+        // 007-T3.2 — `+ Subtract polygon` / `+ Union polygon` / key buttons
+        // are visible here too: they are what *creates* the graph (lazy
+        // migration on this, the first, add — spec bullet 1). Gating them
+        // behind `mask_graph.is_some()` would make the graph editor
+        // unreachable from a fresh layer.
+        graph::add_buttons_row(ui, cx, idx);
+        ui.add_space(theme::SP_1);
         actions_row(ui, cx, idx);
     }
 }
@@ -574,7 +581,7 @@ mod graph {
                 cx.ui_state.mask_draw = Some(MaskDraw::start(idx, MaskDrawOp::Union));
             }
             if ui.small_button("+ Luma key\u{2026}").clicked() {
-                if let Some(mut graph) = cx.project.layers[idx].mask_graph.clone() {
+                if let Some(mut graph) = graph_or_migrate(cx, idx) {
                     let new_id = graph.add_luma_key(0.5, 0.1);
                     let m = cx.project.set_layer_mask_graph_mutation(idx, Some(graph));
                     cx.push_mutation(m);
@@ -582,7 +589,7 @@ mod graph {
                 }
             }
             if ui.small_button("+ Chroma key\u{2026}").clicked() {
-                if let Some(mut graph) = cx.project.layers[idx].mask_graph.clone() {
+                if let Some(mut graph) = graph_or_migrate(cx, idx) {
                     let new_id = graph.add_chroma_key(120.0, 30.0, 0.3, 0.1);
                     let m = cx.project.set_layer_mask_graph_mutation(idx, Some(graph));
                     cx.push_mutation(m);
@@ -590,6 +597,21 @@ mod graph {
                 }
             }
         });
+    }
+
+    /// The layer's `mask_graph`, or a lazily-migrated one built from its
+    /// legacy `warp.mask_polygon` + `mask_feather` (spec bullet 1's "first
+    /// time the operator adds a second polygon" — the Luma/Chroma key
+    /// buttons are the immediate-add equivalent of a drawn polygon, so they
+    /// trigger the same migration). `None` only if `idx` is stale.
+    fn graph_or_migrate(cx: &SectionCx, idx: usize) -> Option<crate::project::schema::MaskGraph> {
+        let layer = cx.project.layers.get(idx)?;
+        Some(layer.mask_graph.clone().unwrap_or_else(|| {
+            crate::project::schema::MaskGraph::from_legacy(
+                layer.warp.mask_polygon.clone(),
+                layer.warp.mask_feather,
+            )
+        }))
     }
 
     /// Selected-vertex readout for `Selection::MaskGraphVertex` — mirrors
