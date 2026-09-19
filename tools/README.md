@@ -9,12 +9,20 @@ precedes them), so driven UI captures use CGEvent directly.
 swiftc -O -o /tmp/uidrive tools/uidrive.swift
 /tmp/uidrive click X Y            # move + click (screen points, not pixels)
 /tmp/uidrive dblclick X Y | shiftclick X Y | drag X1 Y1 X2 Y2 | scroll X Y DY | key KEYCODE [cmd|shift]
+/tmp/uidrive type "some text"     # unicode key events, layout-independent
 screencapture -T 2 -x shot.png    # capture 2 s later
 ```
 
 Requirements: the terminal host app (Terminal / VS Code) needs **Accessibility** and
 **Screen Recording** in System Settings → Privacy & Security. Retina point = pixel / 2.
 Used by the 007 acceptance tour (`specs/007-ui-overhaul-tasks.md` T4.3 / T4.5).
+
+`type` (007-T4.5) exists for the one thing clicks can't reach: a native
+**NSOpenPanel**. `+ Add layer ▾ → Image…` opens one, and §11.2's tour starts
+by adding an image. Note that macOS's ⌘⇧G "Go to folder" sheet autocompletes
+as you type and will swallow the tail of a long path — the tour navigates with
+the panel's sidebar (`Downloads`) and a `dblclick` on the row instead, which is
+what a person does anyway.
 
 ## uidrive-focused.sh — the house tool for driven captures
 

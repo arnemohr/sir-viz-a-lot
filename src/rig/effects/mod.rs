@@ -177,7 +177,11 @@ pub trait StripEffect: Send + Sync {
     fn render(&self, input: &EffectInput, params: &Params, palette: &Palette, out: &mut [Rgb]);
 }
 
-static REGISTRY: [&dyn StripEffect; 7] = [
+// 007-T4.5: a slice, not `[…; 7]`. Spec §11.4 promises a new strip effect
+// touches two files; a fixed-size array makes the second of those a
+// two-line edit where one of the lines is a count that exists only to be
+// wrong later.
+static REGISTRY: &[&dyn StripEffect] = &[
     &solid::Solid,
     &gradient::Gradient,
     &rainbow::Rainbow,
@@ -189,7 +193,7 @@ static REGISTRY: [&dyn StripEffect; 7] = [
 
 /// All registered effects, in picker order.
 pub fn registry() -> &'static [&'static dyn StripEffect] {
-    &REGISTRY
+    REGISTRY
 }
 
 /// Look up a registered effect by id.
