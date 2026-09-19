@@ -89,7 +89,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   `SetRigFixture{params}`, `SetFixturePlacement`, `SetFixturePatch`, `SetFixtureContent`,
   `AddUniverse`, `SetUniverse`, `RemoveUniverse` with Reverse storage per
   `src/project/CLAUDE.md`; proptest round-trips. Accept: proptest green.
-- [ ] **007-T2.2 (S)** Strip effect engine `src/rig/effects/`: `StripEffect` trait,
+- [x] **007-T2.2 (S)** Strip effect engine `src/rig/effects/`: `StripEffect` trait,
   `ParamDesc`, `REGISTRY`, palettes (8 curated + custom), effects Solid, Gradient,
   Rainbow, Chase, Breathe, EnergyGradient (audio optional, LFO idle), Sparkle; pure
   functions, deterministic per seed; unit tests per effect (length, range, determinism).
