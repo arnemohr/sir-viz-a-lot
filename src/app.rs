@@ -444,6 +444,10 @@ struct EditingState {
     warp_rt: wgpu::Texture,
     warp_rt_view: wgpu::TextureView,
     control_panel: ControlPanelState,
+    /// 007-T0.5 — session-only UI arrangement (workspace, panel widths, stage
+    /// zoom/pan, armed cue). Sibling of `control_panel` and `scene_editor`
+    /// rather than a field of either: it outlives both in the 007 refactor.
+    ui_state: crate::ui::UiState,
     clock: Clock,
     keyboard: KeyboardSource,
     color_pipeline: ColorPipeline,
@@ -1448,10 +1452,16 @@ fn rebuild_layers_for_state(state: &mut EditingState) {
     ) {
         Ok(layers) => {
             state.layers = layers;
-            state.control_panel.selected_layer = state
-                .control_panel
-                .selected_layer
-                .min(state.project.layers.len().saturating_sub(1));
+            // 007-T0.5 — the selection is the only "current layer" pointer
+            // now; drop it if the rebuild left it dangling.
+            if state
+                .scene_editor
+                .selected
+                .layer_index()
+                .is_some_and(|i| i >= state.project.layers.len())
+            {
+                state.scene_editor.selected = crate::ui::Selection::None;
+            }
         }
         Err(e) => tracing::error!(?e, "rebuild layers failed"),
     }
@@ -2263,6 +2273,7 @@ fn assemble_editing_state(
         warp_rt: graph.warp_rt,
         warp_rt_view: graph.warp_rt_view,
         control_panel,
+        ui_state: crate::ui::UiState::default(),
         clock: Clock::new(),
         keyboard: inputs.keyboard,
         color_pipeline: output.color_pipeline,
@@ -4829,8 +4840,7 @@ fn handle_editing_window_event(
                         // is selected. Selection state is session-scoped
                         // (not undoable), so this is a plain field write,
                         // not a Mutation.
-                        state.scene_editor.selected =
-                            Some(crate::windows::scene_editor::Selection::Layer(position));
+                        state.scene_editor.selected = crate::ui::Selection::Layer(position);
                         state.toast_queue.push(crate::windows::toast::Toast::new(
                             crate::windows::toast::ToastKind::Info,
                             format!("Added {basename}"),
@@ -4995,6 +5005,7 @@ fn handle_editing_window_event(
                         panel_action = control_panel_show(
                             ui,
                             &mut state.project,
+                            &mut state.ui_state,
                             &mut state.control_panel,
                             &mut state.scene_editor,
                             &inputs,
@@ -5034,7 +5045,7 @@ fn handle_editing_window_event(
                             }
                         }
                         // 004-P2-followup — Cmd-Backspace deletes the
-                        // currently selected layer (from control_panel.selected_layer).
+                        // currently selected layer (from `Selection::layer_index`).
                         // Cmd-Z undoes it via the undo stack (RemoveLayer's
                         // Reverse is AddLayer — the asymmetric exception).
                         {
@@ -5043,23 +5054,22 @@ fn handle_editing_window_event(
                                     && i.key_pressed(egui::Key::Backspace)
                             });
                             if delete_layer_intent {
-                                let idx = state.control_panel.selected_layer;
-                                // Guard: must be a valid index and the project
-                                // must have at least one layer to remove.
-                                if idx < state.project.layers.len() {
-                                    let mutation =
-                                        crate::project::command::Mutation::RemoveLayer { idx };
-                                    state.undo_stack.push(mutation, &mut state.project);
-                                    state.dirty = true;
-                                    // Selected-layer index may now be out of
-                                    // bounds (e.g. we deleted the last layer).
-                                    // Clamp it to the new last index.
-                                    state.control_panel.selected_layer = state
-                                        .control_panel
-                                        .selected_layer
-                                        .min(state.project.layers.len().saturating_sub(1));
-                                    // Layer topology changed — rebuild GPU LayerState vec.
-                                    undo_rebuild_after_render = true;
+                                // 007-T0.5 — the deleted layer is whatever the
+                                // single `Selection` names, not a second
+                                // `selected_layer` field that could disagree
+                                // with the highlight on screen.
+                                if let Some(idx) = state.scene_editor.selected.layer_index() {
+                                    if idx < state.project.layers.len() {
+                                        let mutation =
+                                            crate::project::command::Mutation::RemoveLayer { idx };
+                                        state.undo_stack.push(mutation, &mut state.project);
+                                        state.dirty = true;
+                                        // Every index after `idx` shifted; the
+                                        // honest answer is "nothing is selected".
+                                        state.scene_editor.selected = crate::ui::Selection::None;
+                                        // Layer topology changed — rebuild GPU LayerState vec.
+                                        undo_rebuild_after_render = true;
+                                    }
                                 }
                             }
                         }
@@ -5330,6 +5340,37 @@ fn handle_editing_window_event(
                     ControlPanelAction::SetGlobalQuantize(q) => {
                         state.transport.global_quantize_override = q;
                     }
+
+                    // ── 007 additions ──────────────────────────────────
+                    // Declared in 007-T0.5 so the enum is complete and the
+                    // Wave-1 surfaces have somewhere to land. Three of the
+                    // five already do the whole job (they only touch
+                    // session UI state); `FireNextCue` needs the cue
+                    // scheduler and lands with 007-T1.6.
+                    ControlPanelAction::SetWorkspace(w) => {
+                        tracing::info!(target: "rmap::ux", event = "workspace_changed", to = ?w);
+                        state.ui_state.workspace = w;
+                    }
+                    ControlPanelAction::SetNextCue(idx) => {
+                        tracing::debug!(?idx, "next cue armed");
+                        state.ui_state.next_cue = idx;
+                    }
+                    ControlPanelAction::FitStage => {
+                        state.ui_state.fit_stage();
+                    }
+                    ControlPanelAction::ZoomStage(factor) => {
+                        state.ui_state.zoom_stage(factor);
+                    }
+                    ControlPanelAction::FireNextCue => {
+                        // 007-T1.6 wires this to the same quantize-aware
+                        // scheduling path as `Command::SceneRecall`, then
+                        // advances `next_cue`. No-op until then rather than
+                        // a half-wired fire that ignores crossfade timing.
+                        tracing::debug!(
+                            next = ?state.ui_state.next_cue,
+                            "FireNextCue not wired yet (007-T1.6)",
+                        );
+                    }
                 }
             }
             _ => {}
@@ -5412,7 +5453,7 @@ fn handle_editing_window_event(
                     match action {
                         EscapeAction::CancelLearn => crate::controls::midi_learn::cancel(),
                         EscapeAction::ClearSelection => {
-                            state.scene_editor.selected = None;
+                            state.scene_editor.selected = crate::ui::Selection::None;
                             state.scene_editor.drag = None;
                         }
                         EscapeAction::LeaveMode => {
@@ -5885,10 +5926,7 @@ fn handle_editing_window_event(
                 // inside render_m5_pipeline.
                 let surface_format = state.outputs[0].config.format;
                 let overlay_enabled = state.output_state.show_editor_overlay;
-                let overlay_selected = match state.scene_editor.selected {
-                    Some(crate::windows::scene_editor::Selection::Layer(i)) => Some(i),
-                    _ => None,
-                };
+                let overlay_selected = state.scene_editor.selected.layer_index();
                 let outputs: &[OutputWindow] = &state.outputs;
                 render_m5_pipeline(
                     &state.renderer,
@@ -5918,7 +5956,7 @@ fn handle_editing_window_event(
                     // T1.9 — ab_compare bypasses the effect chain when true.
                     // T1.29 adds the UI toggle; field exists on ControlPanelState
                     // and defaults false so the chain runs normally until then.
-                    state.control_panel.ab_compare,
+                    state.ui_state.ab_compare,
                 )
             } else {
                 // Empty project — render a blank frame for each output.

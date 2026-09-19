@@ -33,6 +33,10 @@ mod telemetry;
 mod test_patterns;
 /// P6.5.1 — Transport state machine.
 mod transport;
+/// 007-T0.5 — workspace shell: regions, selection, and the inspector /
+/// browser / stage-overlay registries. Binary-only: it wraps `windows::*`,
+/// which `lib.rs` deliberately does not expose (see that file's docs).
+mod ui;
 mod video_layer;
 mod windows;
 

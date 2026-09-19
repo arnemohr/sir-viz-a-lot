@@ -632,6 +632,7 @@ fn show_effect_detail_panel(
     ui: &mut Ui,
     project: &mut Project,
     st: &mut ControlPanelState,
+    ui_state: &mut crate::ui::UiState,
     layer_idx: usize,
     effect_idx: usize,
     staged_changes: &mut Vec<(usize, EffectChange)>,
@@ -664,7 +665,7 @@ fn show_effect_detail_panel(
                 .on_hover_text("Close detail panel")
                 .clicked()
             {
-                st.effect_detail_open = None;
+                ui_state.effect_detail_open = None;
             }
         });
     });
@@ -721,6 +722,7 @@ pub fn show_look_chain_section(
     ui: &mut Ui,
     project: &mut Project,
     st: &mut ControlPanelState,
+    ui_state: &mut crate::ui::UiState,
     layer_idx: usize,
 ) {
     if layer_idx >= project.layers.len() {
@@ -730,9 +732,9 @@ pub fn show_look_chain_section(
 
     // ---- Auto-close guard: clear stale detail selection --------------------
     let effects_len = project.layers[layer_idx].effects.len();
-    if let Some((open_li, open_ei)) = st.effect_detail_open {
+    if let Some((open_li, open_ei)) = ui_state.effect_detail_open {
         if open_li != layer_idx || open_ei >= effects_len {
-            st.effect_detail_open = None;
+            ui_state.effect_detail_open = None;
         }
     }
 
@@ -740,13 +742,13 @@ pub fn show_look_chain_section(
     ui.horizontal(|ui| {
         ui.strong("Look chain");
         ui.add_space(8.0);
-        let ab_label = if st.ab_compare {
+        let ab_label = if ui_state.ab_compare {
             "A/B compare: ON"
         } else {
             "A/B compare"
         };
-        if ui.selectable_label(st.ab_compare, ab_label).clicked() {
-            st.ab_compare = !st.ab_compare;
+        if ui.selectable_label(ui_state.ab_compare, ab_label).clicked() {
+            ui_state.ab_compare = !ui_state.ab_compare;
         }
     });
     ui.separator();
@@ -800,7 +802,7 @@ pub fn show_look_chain_section(
     let mut pending_remove: Option<usize> = None;
 
     // ---- Master-detail layout split ----------------------------------------
-    let detail_open = st.effect_detail_open;
+    let detail_open = ui_state.effect_detail_open;
     let available = ui.available_width();
     let narrow = available < 520.0;
 
@@ -818,6 +820,7 @@ pub fn show_look_chain_section(
                         ui,
                         project,
                         st,
+                        ui_state,
                         layer_idx,
                         effects_len,
                         &mut pending_reorder,
@@ -838,6 +841,7 @@ pub fn show_look_chain_section(
                                 ui,
                                 project,
                                 st,
+                                ui_state,
                                 open_li,
                                 open_ei,
                                 &mut staged_changes,
@@ -855,6 +859,7 @@ pub fn show_look_chain_section(
             ui,
             project,
             st,
+            ui_state,
             layer_idx,
             effects_len,
             &mut pending_reorder,
@@ -868,6 +873,7 @@ pub fn show_look_chain_section(
                     ui,
                     project,
                     st,
+                    ui_state,
                     open_li,
                     open_ei,
                     &mut staged_changes,
@@ -895,12 +901,12 @@ pub fn show_look_chain_section(
             "look_chain pending_remove dispatched remove_idx={remove_idx}"
         );
         // Auto-close detail if the removed effect was open.
-        if st
+        if ui_state
             .effect_detail_open
             .map(|(l, e)| l == layer_idx && e == remove_idx)
             .unwrap_or(false)
         {
-            st.effect_detail_open = None;
+            ui_state.effect_detail_open = None;
         }
         let mut new = project.layers[layer_idx].effects.clone();
         new.remove(remove_idx);
@@ -1034,10 +1040,12 @@ pub fn show_look_chain_section(
 /// Render the drag-reorder row list. Collects `pending_reorder` and
 /// `pending_remove`. The caller dispatches mutations and handles the detail
 /// panel (which stages `staged_changes` / `treatment_param_changes`).
+#[allow(clippy::too_many_arguments)]
 fn render_chain_rail(
     ui: &mut Ui,
     project: &mut Project,
     st: &mut ControlPanelState,
+    ui_state: &mut crate::ui::UiState,
     layer_idx: usize,
     effects_len: usize,
     pending_reorder: &mut Option<(usize, usize)>,
@@ -1046,7 +1054,7 @@ fn render_chain_rail(
     for idx in 0..effects_len {
         let (_, drop_payload) = ui.dnd_drop_zone::<usize, _>(egui::Frame::default(), |ui| {
             // Determine if this row is selected (for highlight frame).
-            let is_selected = st.effect_detail_open == Some((layer_idx, idx));
+            let is_selected = ui_state.effect_detail_open == Some((layer_idx, idx));
             let highlight_color = if is_selected {
                 // Use selection bg_fill with reduced alpha for a subtle highlight.
                 let sel = ui.visuals().selection.bg_fill;
@@ -1147,7 +1155,7 @@ fn render_chain_rail(
                         || del_rect.is_some_and(|r| r.contains(p))
                 });
                 if !on_child {
-                    st.effect_detail_open = Some((layer_idx, idx));
+                    ui_state.effect_detail_open = Some((layer_idx, idx));
                 }
             }
         });

@@ -109,6 +109,45 @@ pub const LAYER_PALETTE: [egui::Color32; 8] = [
     egui::Color32::from_rgb(180, 180, 220), // grey-violet
 ];
 
+// ── 007 §8 — spacing scale + semantic colours ────────────────────────────────
+//
+// One scale, four steps. Every gap in `src/ui/` is one of these; ad-hoc
+// `add_space(7.0)` is how the v3 panels drifted into looking hand-stacked.
+
+/// 4 px — inside a row, between a glyph and its label.
+pub const SP_1: f32 = 4.0;
+/// 8 px — between rows inside a section card.
+pub const SP_2: f32 = 8.0;
+/// 12 px — a section card's inner margin.
+pub const SP_3: f32 = 12.0;
+/// 16 px — between section cards, and panel edge insets.
+pub const SP_4: f32 = 16.0;
+
+/// Standard control-row height (spec §8: "row height 26").
+pub const ROW_H: f32 = 26.0;
+
+/// Warp mesh / bezier geometry — **blue** per the §8 meaning rules
+/// (accent = selection only; blue = mesh; violet = mask).
+/// The translucent grid-line variant stays [`MESH_LINE`].
+pub const MESH: egui::Color32 = egui::Color32::from_rgb(110, 180, 255);
+
+/// Mask geometry — **violet**. Alias of the pre-007 [`MASK_EDGE`] so both
+/// names resolve to one colour while call sites migrate.
+pub const MASK: egui::Color32 = MASK_EDGE;
+
+/// Live / OK — **green**. Alias of [`SUCCESS`], named for what it means on
+/// the stage and in the cue list ("this is what the projector shows now").
+pub const LIVE: egui::Color32 = SUCCESS;
+
+/// Frame for one inspector / browser **section card**: `BG_DEEP` inset on
+/// `BG_PANEL`, per §8. Used by `ui::primitives::section_card`.
+pub fn section_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_DEEP)
+        .inner_margin(egui::Margin::symmetric(SP_3 as i8, SP_2 as i8))
+        .corner_radius(egui::CornerRadius::same(4))
+}
+
 // ── Theme hook ────────────────────────────────────────────────────────────────
 
 /// Apply rmap's egui theme to `ctx`. Call once, immediately after

@@ -14,6 +14,7 @@ Nested `CLAUDE.md` files live next to the code they govern; Claude Code auto-loa
 
 - **`src/project/CLAUDE.md`** — scene snapshot invariants (`restore_scene` ≠ `restore`, `snapshots_share_layer_topology` gating); `Mutation` Reverse-storage rules (whole-enum, effects-vec, snapshot); the `Command` vs `Mutation` separation.
 - **`src/render/CLAUDE.md`** — GPU bring-up split (device before surface), per-frame render-graph order (including the Look chain — the per-layer `Vec<EffectNode>` that is the unified treatment + effects surface), surface-acquisition outcome mapping, the `panic_restore` frame wrapper, build-time WGSL validation.
+- **`src/ui/CLAUDE.md`** — the 007 workspace shell: the five regions and the panel-declaration order that produces them; the three registries (inspector section / browser section / stage overlay) and the "add a section in 2 files" recipe; `SectionCx`'s borrowing rules (mutations not field writes, `cx.select` not `scene.selected`); and the invariant that `Selection` is the single source of truth.
 
 ## Commands
 

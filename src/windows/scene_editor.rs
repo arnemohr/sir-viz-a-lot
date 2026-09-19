@@ -76,39 +76,11 @@ pub fn snap_corner_target(pos: [f32; 2], preview_rect: egui::Rect) -> Option<[f3
     best.map(|(_, c)| c)
 }
 
-/// What the operator currently has selected in the Scene preview. Single-
-/// select for v2; multi-select is deferred. The non-Layer variants land
-/// at M11 — declared now so the dispatch shape doesn't change later.
-#[allow(dead_code)] // M11 fills in the WarpCorner/MaskVertex/SourceRect arms.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Selection {
-    Layer(usize),
-    /// (M11) Single warp control point at `(grid[r][c])`.
-    WarpCorner {
-        warp: usize,
-        r: usize,
-        c: usize,
-    },
-    /// (M11) One mask polygon vertex.
-    MaskVertex {
-        warp: usize,
-        idx: usize,
-    },
-    /// (M11) One of the four `source_rect` corners.
-    SourceRect {
-        warp: usize,
-        corner: SourceRectCorner,
-    },
-}
-
-#[allow(dead_code)] // M11 wires source-rect corner editing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SourceRectCorner {
-    TopLeft,
-    TopRight,
-    BottomRight,
-    BottomLeft,
-}
+// 007-T0.5 — the scene editor no longer owns a `Selection` type. The unified
+// enum (spec §3.3) lives in `crate::ui::selection` and is shared by the
+// browser, the stage and the inspector; the pre-007 `SourceRect` variant was
+// never constructed (schema v4 removed source rects) and is gone with it.
+pub use crate::ui::Selection;
 
 /// Drag-time snapshot. Different selection types snapshot different
 /// fields; one struct + one enum covers them so `handle_scene_input`
@@ -175,6 +147,11 @@ pub enum EditMode {
     /// selected layer's mask; T3.7 just gates the visual on this
     /// mode.
     Mask,
+    /// 007-T0.5 — place and patch LED fixtures on the stage plan
+    /// (spec §5.3). Declared now so the `V W M R` mode pills (007-T1.1)
+    /// and `Selection::implies_mode` have a target; the overlay that
+    /// makes it do anything lands in 007-T2.5.
+    Rig,
     /// Selection only, no drag.
     Inspect,
 }
@@ -188,7 +165,10 @@ pub enum DragMode {
 
 #[derive(Default)]
 pub struct SceneEditorState {
-    pub selected: Option<Selection>,
+    /// 007-T0.5 — the single source of truth for what the operator is
+    /// working on, shared with the browser and the inspector. `Selection::None`
+    /// is "nothing selected", not a missing value, so it is not an `Option`.
+    pub selected: Selection,
     pub drag: Option<DragSession>,
     pub mode: EditMode,
     /// Last mode rendered — used by [`mode_banner`] to drive the cross-fade
@@ -593,11 +573,7 @@ pub fn handle_scene_input(
             Some(egui::CursorIcon::Grabbing)
         } else if let Some(pos) = pointer {
             let warp_layer_idx = if scene.mode == EditMode::Warp {
-                match scene.selected {
-                    Some(Selection::Layer(idx)) => Some(idx),
-                    Some(Selection::WarpCorner { warp, .. }) => Some(warp),
-                    _ => None,
-                }
+                scene.selected.layer_index()
             } else {
                 None
             };
@@ -632,13 +608,7 @@ pub fn handle_scene_input(
             // a fallback when no corner is hit, so the operator can
             // re-select another layer mid-Warp.
             let warp_layer_idx = if scene.mode == EditMode::Warp {
-                if let Some(Selection::Layer(idx)) = scene.selected {
-                    Some(idx)
-                } else if let Some(Selection::WarpCorner { warp, .. }) = scene.selected {
-                    Some(warp)
-                } else {
-                    None
-                }
+                scene.selected.layer_index()
             } else {
                 None
             };
@@ -650,11 +620,10 @@ pub fn handle_scene_input(
             // layer) → mask vertices → layer body.
             if let Some((layer_idx, (r, c))) = warp_hit {
                 let start_pos = project.layers[layer_idx].warp.grid[r][c];
-                scene.selected = Some(Selection::WarpCorner {
-                    warp: layer_idx,
-                    r,
-                    c,
-                });
+                scene.selected = Selection::WarpCorner {
+                    layer: layer_idx,
+                    corner: (r, c),
+                };
                 scene.drag = Some(DragSession {
                     start_screen: pos,
                     kind: DragKind::WarpCorner {
@@ -667,10 +636,10 @@ pub fn handle_scene_input(
             } else if let Some((w_idx, v_idx)) = hit_mask_vertex(project, pos, preview_rect) {
                 let start_pos = project.layers[w_idx].warp.mask_polygon[v_idx];
                 scene.mode = EditMode::Mask;
-                scene.selected = Some(Selection::MaskVertex {
-                    warp: w_idx,
-                    idx: v_idx,
-                });
+                scene.selected = Selection::MaskVertex {
+                    layer: w_idx,
+                    vertex: v_idx,
+                };
                 scene.drag = Some(DragSession {
                     start_screen: pos,
                     kind: DragKind::MaskVertex {
@@ -691,7 +660,7 @@ pub fn handle_scene_input(
                 // a specific bug report: clicking near (but not on) a
                 // mask vertex was translating the underlying image.
                 if matches!(scene.mode, EditMode::Warp | EditMode::Mask) {
-                    scene.selected = Some(Selection::Layer(idx));
+                    scene.selected = Selection::Layer(idx);
                 } else {
                     let (translate, scale, rotate) =
                         effective_static_transform(&project.layers[idx]);
@@ -703,7 +672,7 @@ pub fn handle_scene_input(
                         DragMode::Translate
                     };
                     let start_warp = project.layers[idx].warp.clone();
-                    scene.selected = Some(Selection::Layer(idx));
+                    scene.selected = Selection::Layer(idx);
                     scene.drag = Some(DragSession {
                         start_screen: pos,
                         kind: DragKind::LayerTransform {
@@ -716,7 +685,7 @@ pub fn handle_scene_input(
                     });
                 }
             } else {
-                scene.selected = None;
+                scene.selected = Selection::None;
             }
         }
     }
@@ -734,7 +703,7 @@ pub fn handle_scene_input(
                     start_warp,
                     ..
                 } => {
-                    if let Some(Selection::Layer(idx)) = scene.selected {
+                    if let Selection::Layer(idx) = scene.selected {
                         if let Some(layer) = project.layers.get_mut(idx) {
                             // 003-T3.29 — the warp IS the layer's
                             // placement; Layer-mode drags transform the warp
@@ -829,7 +798,7 @@ pub fn handle_scene_input(
                         mode,
                         DragMode::Translate | DragMode::Scale | DragMode::Rotate
                     ) {
-                        if let Some(Selection::Layer(layer_idx)) = scene.selected {
+                        if let Selection::Layer(layer_idx) = scene.selected {
                             if let Some(layer) = project.layers.get_mut(layer_idx) {
                                 let old = start_warp.clone();
                                 let new = layer.warp.clone();
@@ -967,6 +936,7 @@ pub fn mode_banner_copy(mode: EditMode, has_layer_selected: bool) -> &'static st
                 "Select a layer first."
             }
         }
+        EditMode::Rig => "Rig mode \u{2014} click a fixture to patch \u{00B7} arrows nudge",
         EditMode::Inspect => "Click anything to inspect.",
     }
 }
@@ -1112,6 +1082,10 @@ pub fn cursor_for_mode(mode: EditMode) -> egui::CursorIcon {
         EditMode::Layer => egui::CursorIcon::Default,
         EditMode::Warp => egui::CursorIcon::Crosshair,
         EditMode::Mask => egui::CursorIcon::Cell,
+        // 007-T0.5 — Rig placement drags read as ordinary object handling;
+        // the default arrow is right until T2.5 adds move/scale/rotate
+        // affordances of its own.
+        EditMode::Rig => egui::CursorIcon::Default,
         EditMode::Inspect => egui::CursorIcon::Default,
     }
 }
@@ -1170,7 +1144,7 @@ pub fn paint_layer_outlines(
             let ry = lx * sin_r + ly * cos_r;
             to_screen([center[0] + rx, center[1] + ry])
         });
-        let selected = matches!(scene.selected, Some(Selection::Layer(i)) if i == idx);
+        let selected = matches!(scene.selected, Selection::Layer(i) if i == idx);
         let color = layer_color(idx);
         let stroke_w = if selected { 2.5 } else { 1.25 };
         let stroke = egui::Stroke::new(stroke_w, color);
@@ -1242,8 +1216,8 @@ pub fn paint_warp_grid_overlay(
             let center = to_screen(*p);
             let is_selected = matches!(
                 scene.selected,
-                Some(Selection::WarpCorner { warp, r: sr, c: sc })
-                    if warp == layer_idx && sr == r && sc == c
+                Selection::WarpCorner { layer, corner: (sr, sc) }
+                    if layer == layer_idx && sr == r && sc == c
             );
             let (fill, stroke) = if is_selected {
                 (HANDLE_ACTIVE, egui::Stroke::new(2.0, egui::Color32::WHITE))
@@ -1332,8 +1306,8 @@ pub fn paint_mask_overlays(
             let center = to_screen(*p);
             let is_selected = matches!(
                 scene.selected,
-                Some(Selection::MaskVertex { warp, idx })
-                    if warp == w_idx && idx == v_idx
+                Selection::MaskVertex { layer, vertex }
+                    if layer == w_idx && vertex == v_idx
             );
             let (fill, stroke) = if is_selected {
                 (HANDLE_ACTIVE, egui::Stroke::new(2.0, egui::Color32::WHITE))
@@ -1732,10 +1706,10 @@ mod tests {
         assert_eq!(scene.mode, EditMode::Layer, "starts in Layer mode");
 
         scene.mode = EditMode::Mask;
-        scene.selected = Some(Selection::MaskVertex {
-            warp: w_idx,
-            idx: v_idx,
-        });
+        scene.selected = Selection::MaskVertex {
+            layer: w_idx,
+            vertex: v_idx,
+        };
         scene.drag = Some(DragSession {
             start_screen: pos,
             kind: DragKind::MaskVertex {
@@ -1752,7 +1726,10 @@ mod tests {
         );
         assert_eq!(
             scene.selected,
-            Some(Selection::MaskVertex { warp: 0, idx: 0 })
+            Selection::MaskVertex {
+                layer: 0,
+                vertex: 0
+            }
         );
     }
 

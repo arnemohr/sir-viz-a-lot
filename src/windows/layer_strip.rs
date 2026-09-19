@@ -155,7 +155,7 @@ pub fn show(
 
             for idx in 0..n {
                 let layer = &project.layers[idx];
-                let is_selected = matches!(scene.selected, Some(Selection::Layer(i)) if i == idx);
+                let is_selected = matches!(scene.selected, Selection::Layer(i) if i == idx);
                 let is_muted = layer.muted;
                 let is_solo = project.solo == Some(idx);
 
@@ -539,7 +539,7 @@ pub fn show(
                     && !solo_resp.clicked()
                     && !mute_resp.clicked()
                 {
-                    scene.selected = Some(Selection::Layer(idx));
+                    scene.selected = Selection::Layer(idx);
                 }
 
                 // ── right-click context menu ────────────────────────────

@@ -15,9 +15,7 @@ use crate::effects::{Effect, EffectNode};
 use crate::modulators::Modulator;
 use crate::project::command::{ModulatorField, Mutation};
 use crate::project::schema::Project;
-use crate::windows::anim;
-use crate::windows::scene_editor::{self, SceneEditorState};
-use crate::windows::theme;
+use crate::windows::scene_editor::SceneEditorState;
 
 /// 003-T1.18 — live-preview slider that emits a `Mutation` on
 /// drag-stop instead of binding directly to a project field.
@@ -246,138 +244,53 @@ pub fn load_presets_from_disk() -> Vec<Preset> {
     out
 }
 
+/// 007-T0.5 — what is left of the pre-007 control-panel grab-bag: the
+/// **pending-work queues** `app.rs` drains after the frame, and the
+/// **session caches** that are expensive to rebuild.
+///
+/// Everything that was a UI *flag* (`controls_open`, `output_panel_open`,
+/// `glossary_open`, `selected_cue`, `audio_bands_expanded`, `ab_compare`,
+/// `effect_detail_open`) moved to [`crate::ui::UiState`]; `selected_layer`
+/// is gone entirely — it derives from
+/// [`crate::ui::Selection::layer_index`]. Two of the flags
+/// (`controls_open`, `output_panel_open`) did not move at all: the floating
+/// Controls window and the Output side panel they gated no longer exist.
+///
+/// Wave 1 empties the rest of this struct as the real sections take over.
 #[derive(Default)]
 pub struct ControlPanelState {
-    pub selected_layer: usize,
-    /// 003-T1.18 — `Mutation`s emitted by `command_*` helpers during
-    /// the current `show()` call. The app drains this after the
-    /// frame and routes each entry through `EditingState.undo_stack`
-    /// so every always-visible binding becomes Cmd-Z reversible.
-    /// v2 builds carry no undo machinery; the field is gated.
+    /// 003-T1.18 — `Mutation`s emitted during the current frame. `app.rs`
+    /// drains this afterwards and routes each entry through
+    /// `EditingState.undo_stack`, so every UI binding is `⌘Z`-reversible.
     pub pending_mutations: Vec<Mutation>,
-    /// P2.5.6 — `Toast`s to push into `EditingState.toast_queue` after
-    /// the control panel frame. Drained by `app.rs` alongside
-    /// `pending_mutations`.
+    /// P2.5.6 — `Toast`s to push into `EditingState.toast_queue` after the
+    /// frame. Drained alongside `pending_mutations`.
     pub pending_toasts: Vec<crate::windows::toast::Toast>,
-    /// P0.4.3 — `VideoControl` messages to dispatch to worker threads
-    /// during this frame. Each entry is `(layer_idx, message)`. The app
-    /// drains this alongside `pending_mutations` and routes each message
-    /// to `state.layers[layer_idx].video_control` via `try_send`.
+    /// P0.4.3 — `(layer_idx, message)` video-worker control messages to
+    /// dispatch this frame. Drained alongside `pending_mutations`.
     pub pending_video_controls: Vec<(usize, crate::video_layer::VideoControl)>,
-    /// Target path for **Save** in the Project file panel (`*.rmap.json`).
+    /// Target path for **Save** in the Project section (`*.rmap.json`).
     pub project_save_path: String,
     pub project_save_message: String,
-    /// Cached preset bundles loaded from `assets/presets/`. Populated lazily
-    /// on first show; refreshed via the "Reload" button (T-M7-08).
+    /// Preset bundles loaded from `assets/presets/`; populated lazily on
+    /// first show, refreshed via the "Reload" button (T-M7-08).
     pub presets: Vec<Preset>,
-    /// `true` once we've tried to load presets — keeps the empty case from
+    /// `true` once a load has been attempted — keeps the empty case from
     /// re-scanning every frame.
     pub presets_loaded: bool,
-    /// Selected preset index in the Effects-tab dropdown; reset on layer change.
+    /// Selected preset index in the FX preset dropdown; reset on layer change.
     pub preset_picker_index: usize,
-    /// 003-T3.1 + P1.UX: when true, the **Controls** window (renamed
-    /// from "Advanced") opens as a floating egui window alongside the
-    /// canvas. Toggled by the toolbar button.
-    pub controls_open: bool,
-    /// 003-T4.2 — per-session cache of egui `TextureHandle`s for scene
-    /// thumbnails, keyed by a hash of the thumbnail pixel bytes. Rebuilt
-    /// automatically when a scene is saved with a new thumbnail; stale
-    /// entries (from deleted scenes) are evicted lazily across frames since
-    /// the set is small (≤ 9 tiles in practice).
+    /// 003-T4.2 — per-session egui `TextureHandle` cache for cue thumbnails,
+    /// keyed by a hash of the thumbnail bytes.
     pub thumbnail_cache: crate::windows::cue_strip::ThumbnailCache,
-    /// 003-T5.12 — whether the in-app Glossary window is visible. Toggled
-    /// by the "Glossary" button in the toolbar right section. The window
-    /// renders all [`GlossaryTerm`] entries in a scrollable popup so the
-    /// operator can scan the full vocabulary without hovering over each label.
-    pub glossary_open: bool,
-    /// P0.7.5 — whether the Output panel is rendered as a peer right-side
-    /// `SidePanel` (alongside Advanced, not inside it). Toggled by the
-    /// "Output" button in the toolbar; visible only when
-    /// `output_targets.len() >= 1`. The minimum-viable "Output mode pill":
-    /// the full Warp/Mask/Content cluster + canvas mode-tint border that
-    /// the spec describes is M3 follow-on work that hasn't landed yet, so
-    /// for v0.4 we ship a plain toolbar toggle that reaches the same
-    /// `OutputPanel` content. Advanced's embedded OutputPanel header
-    /// (P0.8.1) co-exists with this — the two paths reach identical UI.
-    pub output_panel_open: bool,
     /// P2.8.1 — floating preset library browser modal.
     pub preset_browser: crate::windows::preset_browser::PresetBrowserWindow,
-    /// P6.3.1 — which cue tile is selected for detail editing.
-    /// `None` when no cue has been clicked this session. Clicking a tile
-    /// (via `SceneRecall`) also sets this index so the detail panel
-    /// becomes visible immediately.
-    pub selected_cue: Option<usize>,
-    /// P6.10.2 — whether the audio bands strip is expanded (80 px) or
-    /// collapsed (36 px icon bar). Toggled by the chevron button. Session-only.
-    pub audio_bands_expanded: bool,
-    /// T1.9 — when true, the per-layer effect chain is skipped entirely
-    /// (all nodes bypass). Session-only; not in project snapshot, not undoable.
-    /// T1.29 adds the UI toggle; for now this defaults false and the render
-    /// path reads it so the wiring is complete.
-    pub ab_compare: bool,
-    /// Master-detail selection: which effect row is currently open in the
-    /// detail panel. `(layer_idx, effect_idx)`. Session-only, not undoable,
-    /// not persisted — same lifecycle as `ab_compare`.
-    pub effect_detail_open: Option<(usize, usize)>,
 }
 
-pub enum ControlPanelAction {
-    None,
-    /// Reload GPU layer runtime from `project.layers` paths.
-    // No UI surface emits this today (layer adds route through
-    // `advanced.rs` / `layer_strip`), but `app.rs` still dispatches it;
-    // 007-T1.2's browser re-emits it on add/remove.
-    #[allow(dead_code)]
-    RebuildLayers,
-    /// Operator clicked "recall" on a scene slot. App routes through the same
-    /// scheduling logic as the keyboard hotkey so crossfade
-    /// (`Project::crossfade_duration_s`) is honored from the UI too.
-    // Superseded by `EmitCommand(Command::SceneRecall)`, which the cue
-    // strip uses; kept because `app.rs` still dispatches the variant.
-    #[allow(dead_code)]
-    SceneRecall(usize),
-    /// 003-T3.4: toolbar Undo button clicked. App drains through `undo_stack.undo`.
-    RequestUndo,
-    /// 003-T3.4: toolbar Redo button clicked. App drains through `undo_stack.redo`.
-    RequestRedo,
-    /// 003-T3.23: show-day strip button clicked. App routes through
-    /// `apply_command` so telemetry sees one canonical event regardless
-    /// of whether the action came from the keyboard or this button.
-    EmitCommand(crate::controls::Command),
-    /// 003-T4.8: toolbar "Save" button clicked. App writes the project to
-    /// the current `project_file_path`, or falls back to a Save-as picker
-    /// if no path is known yet.
-    RequestSave,
-    /// 003-T4.8: toolbar "Save as…" button clicked. App opens the rfd Save
-    /// dialog via `Command::OpenSaveAsPicker`.
-    RequestSaveAs,
-    /// 003-T4.17: toolbar "Go live" button clicked while in `Editing`.
-    /// App transitions `Editing → GoLive` and calls `set_fullscreen(true)` on
-    /// the outputs named by the target. With a single output the toolbar
-    /// always sends `Both` (its only output goes fullscreen); with two
-    /// outputs the toolbar's split button picks either `Both` or `LeadOnly`.
-    RequestEnterGoLive(crate::controls::GoLiveTarget),
-    /// 003-T4.17: toolbar "Stop" button clicked while in `GoLive`.
-    /// App transitions `GoLive → Editing` and calls `set_fullscreen(false)`.
-    RequestExitGoLive,
-    /// 003-T4.16a: toolbar "Preview" button clicked while preview is closed.
-    /// App opens a `PreviewWindow` on the primary display.
-    RequestOpenPreview,
-    /// 003-T4.16a: toolbar "Close preview" button clicked while preview is open.
-    /// App drops `EditingState::preview_window`.
-    RequestClosePreview,
-    /// 004-V31.8.2: thumbnail in the control-window header was clicked while
-    /// the preview window is already open. App brings the preview window to
-    /// front via `Window::focus_window()`.
-    FocusPreview,
-    /// P4.4.1 — operator clicked "New scene from template" in the toolbar.
-    /// App transitions `Editing → SceneWizard` via `enter_scene_wizard`.
-    RequestEnterSceneWizard,
-    /// P6.6.2 — operator changed the global BPM-quantize override in the
-    /// transport HUD. App writes directly to `EditingState.transport`.
-    /// `None` = fall back to per-cue settings; `Some(q)` = override all cues.
-    SetGlobalQuantize(Option<crate::project::schema::BpmQuantize>),
-}
+// 007-T0.5 — the action enum moved to `crate::ui::action::UiAction`. This
+// alias keeps the pre-007 call sites (`toolbar.rs`, `output_panel.rs`)
+// compiling while Wave 1 renames them.
+pub use crate::ui::UiAction as ControlPanelAction;
 
 /// Per-frame inputs from the App into the control panel render. Bundled so the
 /// signature doesn't grow every time we add another piece of state the panel
@@ -461,333 +374,30 @@ pub struct ControlPanelInputs {
     pub transport: Option<crate::transport::TransportState>,
 }
 
-/// Render the control panel. Mutates `project` in place.
+/// 007-T0.5 — thin entry point. The control window's per-frame body is the
+/// workspace shell in [`crate::ui::shell`]; everything this function used to
+/// inline (the floating Controls window, the Selection-details window, the
+/// Output side panel, the layer strip, the canvas and its `Selected:` band)
+/// now lives behind one of the three registries.
+///
+/// Kept as a function rather than inlined at the `app.rs` call site so the
+/// binding between "the control window renders" and "the Build workspace" has
+/// exactly one place to change when 007-T4.1 adds the Perform layout.
 pub fn show(
     ui: &mut Ui,
     project: &mut Project,
+    ui_state: &mut crate::ui::UiState,
     st: &mut ControlPanelState,
     scene: &mut SceneEditorState,
     inputs: &ControlPanelInputs,
 ) -> ControlPanelAction {
-    let mut action = ControlPanelAction::None;
-
-    // 003-T3.1: Advanced side panel — collapsible right-edge container
-    // for the legacy tab content during the canvas-merge transition.
-    // Closed by default; T3.4's Advanced button + T3.11+ content
-    // reorganisation populate the proper UI. For now, stack the
-    // Effects/Layers/Mapping/Scenes editors so an operator can still
-    // reach those controls while the proper inspector (T3.3) and
-    // Advanced disclosure (T3.11) are in flight.
-
-    // 003-T3.3 + P1.UX: selection-driven inspector. The Layer-selection
-    // controls moved into the Controls window's "Selected layer"
-    // section; this surface stays around for **edit-mode selections**
-    // (warp corners + mask vertices), where the affordances are a
-    // small read-out + a Reset button.
-    //
-    // P1.UX (second pass): re-mounted as a small floating
-    // `egui::Window` instead of a right-edge `SidePanel`. When the
-    // operator clicked a mask vertex the old SidePanel would appear
-    // and squeeze the canvas left by 280 px on the next frame —
-    // visually the image *jumped* during selection. A floating window
-    // sits over the canvas without consuming layout width, so the
-    // canvas stays still.
-    {
-        let inspector_visible = matches!(
-            scene.selected,
-            Some(crate::windows::scene_editor::Selection::WarpCorner { .. })
-                | Some(crate::windows::scene_editor::Selection::MaskVertex { .. })
-                | Some(crate::windows::scene_editor::Selection::SourceRect { .. })
-        );
-        if inspector_visible {
-            let ctx = ui.ctx().clone();
-            egui::Window::new(
-                egui::RichText::new("Selection details").color(crate::windows::theme::ACCENT),
-            )
-            .id(egui::Id::new("rmap_inspector_window"))
-            .resizable(true)
-            .default_width(260.0)
-            .default_height(160.0)
-            .show(&ctx, |ui| {
-                crate::windows::inspector::show(ui, project, st, scene);
-            });
+    match ui_state.workspace {
+        // 007-T4.1 fills in the Perform layout; until then both spaces render
+        // Build, so the enum can be threaded through without a dead branch.
+        crate::ui::Workspace::Build | crate::ui::Workspace::Perform => {
+            crate::ui::shell::show(ui, project, ui_state, st, scene, inputs)
         }
     }
-
-    // 003-T3.11 + P1.UX: structured **Controls** window (was the
-    // "Advanced" SidePanel pre-P1.UX). Now floats over the canvas as
-    // an egui Window (glossary-style) so it doesn't steal a fixed
-    // right column from the scene preview when the operator wants
-    // more canvas room. Toggled by the toolbar button.
-    //
-    // Why a Window instead of a SidePanel:
-    //  • The panel grew to contain Master + Display output + every
-    //    per-layer control + Project + OSC bindings + Diagnostics,
-    //    so it's now the operator's primary work surface — not an
-    //    occasional "advanced" disclosure.
-    //  • Floating + resizable lets the operator size it to their
-    //    workflow (tall + narrow for quick tweaks; short + wide for
-    //    side-by-side with the canvas).
-    //  • Window's built-in close button + drag-to-move match what
-    //    the glossary already does, so the two floating surfaces
-    //    feel consistent.
-    if st.controls_open {
-        let ctx = ui.ctx().clone();
-        let mut still_open = true;
-        egui::Window::new(egui::RichText::new("Controls").color(crate::windows::theme::ACCENT))
-            .id(egui::Id::new("rmap_controls_window"))
-            .open(&mut still_open)
-            .resizable(true)
-            .default_width(380.0)
-            .default_height(640.0)
-            .show(&ctx, |ui| {
-                // Esc closes the window.
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    st.controls_open = false;
-                    return;
-                }
-                let act = crate::windows::controls::show(
-                    ui,
-                    project,
-                    st,
-                    scene,
-                    &inputs.monitor_names,
-                    inputs.texture_upload_dropped,
-                    #[cfg(feature = "lighting")]
-                    inputs.dmx_active,
-                    #[cfg(feature = "lighting")]
-                    inputs.dmx_packet_rate,
-                );
-                match act {
-                    ControlPanelAction::None => {}
-                    _ => action = act,
-                }
-            });
-        // Window's close button writes `still_open = false`; mirror
-        // that back into operator state. (We can't pass
-        // `&mut st.controls_open` directly because the closure also
-        // mutably borrows `st` via the inner `crate::windows::controls::show`
-        // call.)
-        if !still_open {
-            st.controls_open = false;
-        }
-    }
-
-    // P2.8.1 — Preset library browser modal. Rendered every frame (the
-    // modal itself gates on `st.preset_browser.open`). The browser
-    // pushes mutations / toasts into `st` via the shared state.
-    {
-        let ctx = ui.ctx().clone();
-        // Split the borrow: extract what we need from st.preset_browser
-        // before calling show, which mutably borrows st.
-        // We use a temporary pattern: move preset_browser out, call show,
-        // then put it back. This avoids a double-borrow.
-        let mut browser = std::mem::take(&mut st.preset_browser);
-        browser.show(&ctx, project, st);
-        st.preset_browser = browser;
-    }
-
-    // P0.7.5 — Output panel as a peer right-side SidePanel. Opens when
-    // the toolbar's "Output" toggle sets `st.output_panel_open`. Animated
-    // width mirrors the Advanced panel so the open/close feel matches.
-    // Mutual exclusion with Advanced's per-output sections is enforced
-    // inside `advanced::show` (it checks `st.output_panel_open` and
-    // skips the duplicate surfaces) — keeps egui Grid IDs unique.
-    {
-        const OUTPUT_PANEL_MAX_WIDTH: f32 = 360.0;
-        let out_anim_id = ui.id().with("output_panel_open");
-        let out_t =
-            anim::animate_bool_to(ui, out_anim_id, st.output_panel_open, anim::TRANSITION_MS);
-        let out_width = out_t * OUTPUT_PANEL_MAX_WIDTH;
-
-        if out_width >= 1.0 {
-            egui::SidePanel::right("rmap_output_panel")
-                .resizable(false)
-                .exact_width(out_width)
-                .show_inside(ui, |ui| {
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        st.output_panel_open = false;
-                        return;
-                    }
-                    ui.heading("Output");
-                    ui.separator();
-                    let act =
-                        crate::windows::output_panel::show(ui, project, st, &inputs.monitor_names);
-                    if !matches!(act, ControlPanelAction::None) {
-                        action = act;
-                    }
-                });
-        }
-    }
-
-    // 003-T3.2: layer thumbnail strip on the left edge. Rendered BEFORE
-    // the CentralPanel so egui's panel layout claims the left edge first.
-    egui::SidePanel::left("rmap_layer_strip")
-        .resizable(false)
-        // Width sized so the row's interior fits cleanly:
-        //   136 px panel - ~10 px scrollbar - 6 px thumb-left inset
-        //   - 64 px thumb - 4 px gap - 6 px controls-right inset
-        //   ≈ 46 px for the controls column. The 6 px right inset
-        //   gives the selection ring's 3 px Inside stroke clear space
-        //   so the M / ▼ buttons stop overlapping it. Earlier bumps
-        //   (88 → 108 → 120) under-corrected because they kept the
-        //   original 2 px right inset which the stroke ate.
-        .exact_width(136.0)
-        .frame(
-            egui::Frame::new()
-                .fill(ui.style().visuals.panel_fill)
-                .inner_margin(0.0)
-                .outer_margin(0.0),
-        )
-        .show_inside(ui, |ui| {
-            crate::windows::layer_strip::show(ui, project, st, scene);
-        });
-
-    // 003-T3.23–T3.25: show-day strip at the bottom of the canvas.
-    // Claimed before the CentralPanel so the panel layout reserves
-    // the bottom edge. Visible in both Editing and GoLive — both
-    // AppState arms hit this code path (see app.rs:3593).
-    //
-    // NOTE: egui claims bottom panels from outermost (first declared) to
-    // innermost (last declared). show_day_strip is declared FIRST so it
-    // occupies the outermost bottom edge. cue_strip is declared SECOND so
-    // it sits directly above show_day_strip, i.e. between it and the canvas.
-    egui::TopBottomPanel::bottom("rmap_show_day_strip")
-        .resizable(false)
-        .show_inside(ui, |ui| {
-            if let Some(cmd) =
-                crate::windows::show_day_strip::show(ui, &inputs.output_state_snapshot)
-            {
-                action = ControlPanelAction::EmitCommand(cmd);
-            }
-        });
-
-    // 004-V31.9.2: audio bands strip — 8 vertical FFT-magnitude bars visible
-    // only when an audio source is active.  Declared after show_day_strip
-    // (so it sits above show-day) and before cue_strip (so cue strip sits
-    // above it), per roadmap.md §8 ideal layout.
-    //
-    // The TopBottomPanel is only claimed when is_audio_active() is true so
-    // no vertical space is wasted when audio is inactive (choice A per spec).
-    // P6.10.2 — collapsed (36px) or expanded (80px) audio bands strip.
-    // The strip is visible when the audio feature is active and a provider
-    // is installed. A chevron button toggles collapse/expand.
-    #[cfg(feature = "audio")]
-    if crate::modulators::audio::is_audio_active() {
-        let panel_h: f32 = if st.audio_bands_expanded { 80.0 } else { 36.0 };
-        egui::TopBottomPanel::bottom("rmap_audio_bands_strip")
-            .resizable(false)
-            .exact_size(panel_h)
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Chevron toggle button.
-                    let chevron = if st.audio_bands_expanded {
-                        "▾"
-                    } else {
-                        "▸"
-                    };
-                    if ui
-                        .small_button(chevron)
-                        .on_hover_text(if st.audio_bands_expanded {
-                            "Collapse audio bands"
-                        } else {
-                            "Expand audio bands"
-                        })
-                        .clicked()
-                    {
-                        st.audio_bands_expanded = !st.audio_bands_expanded;
-                    }
-                    if st.audio_bands_expanded {
-                        if let Some(band_idx) = crate::windows::audio_bands_strip::show(ui) {
-                            tracing::info!(
-                                target: "rmap::ux",
-                                event = "audio_band_drag_started",
-                                band = band_idx,
-                            );
-                        }
-                    } else {
-                        // Collapsed: show just the "Audio" label.
-                        ui.label(
-                            egui::RichText::new("Audio ♫")
-                                .small()
-                                .color(crate::windows::theme::TEXT_SECONDARY),
-                        );
-                    }
-                });
-            });
-    }
-
-    // 003-T4.2–T4.5: cue strip — horizontal row of scene tiles above the
-    // show-day strip. Declared after show_day_strip so egui places it
-    // between show_day_strip and the canvas (inner panel).
-    egui::TopBottomPanel::bottom("rmap_cue_strip")
-        .resizable(false)
-        .exact_size(crate::windows::cue_strip::STRIP_HEIGHT)
-        .show_inside(ui, |ui| {
-            if let Some(cmd) = crate::windows::cue_strip::show(
-                ui,
-                project,
-                &mut st.thumbnail_cache,
-                inputs.crossfade_progress,
-                // V31.7.3: pending-quantize cue index for armed-tile visual.
-                inputs.pending_cue,
-                // P6.4.1: transport state for 3-state tile rendering.
-                inputs.transport.as_ref(),
-            ) {
-                // P6.3.1 — clicking a cue tile also selects it for the
-                // detail panel. The detail panel appears above the cue strip.
-                if let crate::controls::Command::SceneRecall(idx) = cmd {
-                    st.selected_cue = Some(idx);
-                }
-                action = ControlPanelAction::EmitCommand(cmd);
-            }
-        });
-
-    // P6.3.1-P6.3.4 — Cue detail panel: timing spinners, fire mode, BPM quantize,
-    // timecode trigger. Shown above the cue strip when a cue is selected.
-    //
-    // Sized for 8 rows of grid content (header + In/Hold/Out timing,
-    // fire mode, BPM quantize, timecode trigger) plus the close-button
-    // header. 110 px (the original value) cut everything below the Hold
-    // time row off. Wrapped in `ScrollArea::vertical` as a belt-and-
-    // braces so a tighter window that can't afford ~230 px still keeps
-    // every field reachable.
-    if let Some(cue_idx) = st.selected_cue {
-        if let Some(cue) = project.cues.get(cue_idx).cloned() {
-            let panel_height = 240.0_f32;
-            egui::TopBottomPanel::bottom("rmap_cue_detail_panel")
-                .resizable(true)
-                .default_height(panel_height)
-                .min_height(96.0)
-                .show_inside(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            show_cue_detail_panel(ui, project, st, cue_idx, &cue);
-                        });
-                });
-        }
-    }
-
-    egui::CentralPanel::default().show_inside(ui, |ui| {
-        // 003-T3.1: the canvas is always the central surface.
-        // T3.4 will replace this hard-coded scene render with toolbar +
-        // mode-aware drawing.
-        {
-            // 003-T3.4: real toolbar replacing the T3.1 temporary checkbox.
-            if let Some(req) = crate::windows::toolbar::show(ui, project, st, scene, inputs) {
-                action = req;
-            }
-            show_scene_tab(ui, project, st, scene, inputs);
-        }
-    });
-
-    // 003-T5.12 — in-app Glossary window. Rendered here (using the egui
-    // context, not `ui`) so it floats over the panel layout. Toggled by
-    // the "Glossary" button added to the toolbar's right section.
-    show_glossary_window(ui.ctx(), &mut st.glossary_open);
-
-    action
 }
 
 // ---------------------------------------------------------------------------
@@ -801,10 +411,11 @@ pub fn show(
 /// Called when a cue tile is selected. Dispatches `SetCueTiming` mutations
 /// through `st.pending_mutations` on drag-release (same pattern as
 /// `command_dragvalue_f32` — no undo-stack flood during drag).
-fn show_cue_detail_panel(
+pub(crate) fn show_cue_detail_panel(
     ui: &mut egui::Ui,
     project: &Project,
     st: &mut ControlPanelState,
+    ui_state: &mut crate::ui::UiState,
     cue_idx: usize,
     cue: &crate::project::schema::Cue,
 ) {
@@ -817,7 +428,7 @@ fn show_cue_detail_panel(
         ui.strong(format!("Cue {} — {}", cue_idx + 1, cue.name));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("✕").clicked() {
-                st.selected_cue = None;
+                ui_state.selected_cue = None;
             }
         });
     });
@@ -988,255 +599,6 @@ fn show_cue_detail_panel(
             });
             ui.end_row();
         });
-}
-
-/// Show the live scene preview + handle direct-manipulation input
-/// (T-M9-02 + T-M10-03). The preview is `warp_rt` registered as an egui
-/// native texture; click-and-drag inside it selects + moves layers.
-fn show_scene_tab(
-    ui: &mut Ui,
-    project: &mut Project,
-    st: &mut ControlPanelState,
-    scene: &mut SceneEditorState,
-    inputs: &ControlPanelInputs,
-) {
-    // 003-T3.8 — per-mode instruction banner.
-    scene_editor::mode_banner(ui, scene);
-    // P1.UX: the "selected: layer N (id)" label was a second
-    // conditional row above the canvas; appearing on selection
-    // pushed the canvas down a line → operator reported a visible
-    // canvas jump on every layer click. The layer is already
-    // surfaced redundantly through:
-    //   • the left rail (selected row gets the accent ring)
-    //   • the colored layer outline on the canvas
-    //   • the bold layer-id at the top of the Controls window's
-    //     "Selected layer" section
-    // — so removing this above-canvas row is a clean loss-of-noise.
-    ui.add_space(4.0);
-    let Some(tex_id) = inputs.scene_texture else {
-        // 003-T2.17 — friendly transition copy with animated dots while
-        // the output surface and scene-texture registration race the
-        // first paint. The egui repaint cadence drives the dot count
-        // off `session_age`, so the copy reads as breathing rather
-        // than spinning. The 5 s escalation toast lives in app.rs
-        // where the toast queue is owned (see `connecting_toast_emitted`).
-        {
-            let dots = match inputs.session_age.as_millis() / 400 % 4 {
-                0 => "",
-                1 => ".",
-                2 => "..",
-                _ => "...",
-            };
-            ui.label(format!("Connecting to projector{dots}"));
-            ui.ctx().request_repaint();
-        }
-        return;
-    };
-    let (out_w, out_h) = inputs.output_size;
-    let aspect = if out_w > 0 && out_h > 0 {
-        out_w as f32 / out_h as f32
-    } else {
-        16.0 / 9.0
-    };
-
-    let avail = ui.available_size();
-    let mut w = avail.x.max(160.0);
-    let mut h = w / aspect;
-    if h > avail.y.max(120.0) {
-        h = avail.y.max(120.0);
-        w = h * aspect;
-    }
-    // Sense click + drag + click for double-click detection.
-    let (resp, painter) = ui.allocate_painter(
-        egui::vec2(avail.x, h.max(120.0)),
-        egui::Sense::click_and_drag(),
-    );
-    let outer = resp.rect;
-    let inner = egui::Rect::from_center_size(outer.center(), egui::vec2(w, h));
-
-    // 003-T3.9 — mode-aware cursor: only set while the pointer is inside
-    // the scene preview rect so leaving the canvas restores the OS default.
-    if resp.hovered() {
-        ui.output_mut(|out| out.cursor_icon = scene_editor::cursor_for_mode(scene.mode));
-    }
-
-    // T-M11-03: double-click on a mask edge inserts a new vertex at the
-    // click point, between the two endpoints. T-M11-04: shift-click on a
-    // mask vertex deletes it (refused below 4 vertices to keep the SDF
-    // baker happy — `<3` collapses the mask to "no mask").
-    let pointer_now = ui.input(|i| i.pointer.hover_pos());
-    if let Some(pos) = pointer_now {
-        if resp.double_clicked() {
-            if let Some((w_idx, after, point)) = scene_editor::hit_mask_edge(project, pos, inner) {
-                let insert_at = project
-                    .layers
-                    .get(w_idx)
-                    .map(|l| (after + 1).min(l.warp.mask_polygon.len()));
-                if let Some(insert_at) = insert_at {
-                    {
-                        st.pending_mutations.push(
-                            crate::project::command::Mutation::AddLayerMaskVertex {
-                                layer_idx: w_idx,
-                                position: insert_at,
-                                point,
-                            },
-                        );
-                        scene.selected = Some(scene_editor::Selection::MaskVertex {
-                            warp: w_idx,
-                            idx: insert_at,
-                        });
-                    }
-                }
-            }
-        }
-        if resp.clicked() && ui.input(|i| i.modifiers.shift) {
-            if let Some((w_idx, v_idx)) = scene_editor::hit_mask_vertex(project, pos, inner) {
-                let len = project.layers.get(w_idx).map(|l| l.warp.mask_polygon.len());
-                if let Some(len) = len {
-                    if len > 3 {
-                        // ≥3 guard preserved on both code paths.
-                        {
-                            st.pending_mutations.push(
-                                crate::project::command::Mutation::RemoveLayerMaskVertex {
-                                    layer_idx: w_idx,
-                                    idx: v_idx,
-                                },
-                            );
-                            scene.selected = None;
-                            scene.drag = None;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    painter.rect_filled(outer, egui::CornerRadius::ZERO, theme::BG_BACKGROUND);
-    painter.image(
-        tex_id,
-        inner,
-        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        egui::Color32::WHITE,
-    );
-    painter.rect_stroke(
-        inner,
-        egui::CornerRadius::ZERO,
-        egui::Stroke::new(1.0, theme::BG_PANEL.linear_multiply(3.5)),
-        egui::StrokeKind::Outside,
-    );
-
-    // 003-T2.16 + T2.12 — empty-state and active-drag hints. When the
-    // project carries no layers the scene texture renders solid black,
-    // so we overlay a pulsing dashed drop zone with the "drop a photo
-    // or SVG" copy. When the OS reports a file dragged over the rmap
-    // window (`hovered_files` non-empty) we paint the same overlay
-    // even if layers are present — that way the operator gets visual
-    // confirmation that the canvas is the drop target before they
-    // release.
-    //
-    // The hint dismisses naturally the moment a layer is added or the
-    // drag ends: the next frame finds the predicate false and skips
-    // the overlay.
-    {
-        let hovered_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-        if project.layers.is_empty() || hovered_files {
-            crate::windows::primitives::paint_drop_target(
-                &painter,
-                ui.ctx(),
-                inner,
-                "Drop a photo or SVG here to begin.",
-            );
-        }
-    }
-
-    // Per-layer colored outlines for every enabled layer (selected gets a
-    // thicker stroke, same color). Painted before mask overlays so the
-    // mask handles sit on top.
-    scene_editor::paint_layer_outlines(project, scene, &painter, inner);
-    scene_editor::paint_mask_overlays(project, scene, &painter, inner);
-    // 003-T3.5 — paint the selected layer's warp grid only when the
-    // operator is in Warp mode. Other layers' grids stay hidden so the
-    // canvas tracks the operator's per-layer focus.
-    if scene.mode == scene_editor::EditMode::Warp {
-        let warp_layer = match scene.selected {
-            Some(scene_editor::Selection::Layer(idx)) => Some(idx),
-            Some(scene_editor::Selection::WarpCorner { warp, .. }) => Some(warp),
-            _ => None,
-        };
-        if let Some(idx) = warp_layer {
-            scene_editor::paint_warp_grid_overlay(project, idx, scene, &painter, inner);
-        }
-        // 003-T3.10 — show a faint magnetic-zone indicator while a
-        // corner is being dragged near a framebuffer edge.
-        scene_editor::paint_warp_snap_indicator(project, scene, &painter, inner);
-    }
-
-    // Route click + drag through the scene editor. Pointer pos is in
-    // egui screen space; the editor converts to inner-rect-relative
-    // normalized coords before mutating the project.
-    let (pointer, modifiers, esc) = ui.input(|i| {
-        (
-            i.pointer.hover_pos(),
-            i.modifiers,
-            i.key_pressed(egui::Key::Escape),
-        )
-    });
-    let emitted =
-        scene_editor::handle_scene_input(&resp, project, scene, inner, pointer, modifiers);
-    if let Some(m) = emitted {
-        st.pending_mutations.push(m);
-    }
-    if esc {
-        scene.selected = None;
-        scene.drag = None;
-    }
-
-    // Sidebar properties for the selected layer (T-M10-05). Lives below the
-    // preview canvas so it doesn't compete for horizontal space when the
-    // window is narrow.
-    if let Some(scene_editor::Selection::Layer(idx)) = scene.selected {
-        if let Some(layer) = project.layers.get_mut(idx) {
-            ui.add_space(6.0);
-            let header = format!("Selected: {}", layer.id);
-            egui::CollapsingHeader::new(header)
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.label(
-                        "Drag in the preview to move; Shift-drag to scale; Alt-drag to rotate; Esc to deselect.",
-                    );
-                    let (mut t, mut s, mut r) = scene_editor::effective_static_transform(layer);
-                    let mut changed = false;
-                    changed |= ui
-                        .add(egui::Slider::new(&mut t[0], -1.0..=1.0).text("translate x"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut t[1], -1.0..=1.0).text("translate y"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut s[0], 0.05..=4.0).text("scale x"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut s[1], 0.05..=4.0).text("scale y"))
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut r, -180.0..=180.0).text("rotate (deg)"))
-                        .changed();
-                    if changed {
-                        scene_editor::mutate_transform_effect(
-                            layer,
-                            |trans, rot, sx, sy| {
-                                *trans = t;
-                                *sx = Modulator::Static(s[0]);
-                                *sy = Modulator::Static(s[1]);
-                                *rot = Modulator::Static(r);
-                            },
-                        );
-                    }
-                    ui.add(
-                        egui::Slider::new(&mut layer.opacity, 0.0..=1.0).text("opacity"),
-                    );
-                });
-        }
-    }
 }
 
 // 003-T3.6: show_mapping_tab deleted. Mapping content has fully migrated to
@@ -1853,7 +1215,7 @@ fn modulator_slider_params(
 /// Render a floating egui `Window` listing every [`GlossaryTerm`] with its
 /// headline and body text. Toggled by `open`; the window's own close button
 /// also clears the flag so the operator has two ways to dismiss it.
-fn show_glossary_window(ctx: &egui::Context, open: &mut bool) {
+pub(crate) fn show_glossary_window(ctx: &egui::Context, open: &mut bool) {
     use crate::windows::glossary::{all_terms, entry};
 
     egui::Window::new("Glossary")

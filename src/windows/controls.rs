@@ -1,63 +1,46 @@
-//! 003-T3.11–T3.18 + P1.UX — **Controls** window.
+//! 003-T3.11–T3.18 + P1.UX + 007-T0.5 — per-layer and show-level **section
+//! bodies**.
 //!
-//! Floats over the canvas as an `egui::Window` (glossary-style); was a
-//! right-edge SidePanel called "Advanced" pre-P1.UX. The rename + layout
-//! change happened because the panel grew to contain Master, Display
-//! output, every per-layer control, Project, OSC bindings, and
-//! Diagnostics — i.e. the operator's primary work surface, not an
-//! occasional "advanced disclosure". Toggled by the toolbar's
-//! "Controls" button; Esc-inside or the window's close-X dismisses it.
+//! Until 007-T0.5 this file rendered a floating "Controls" window that owned
+//! Master, Display output, every per-layer control, Project, OSC bindings and
+//! Diagnostics. 006 §B4 found the obvious problem: the app's primary work
+//! surface sat behind a toolbar toggle, floating over the layer strip you
+//! needed to click to make it useful.
 //!
-//! Section order:
-//!   1. Master — gamma / brightness / contrast
-//!   2. Display output — per-output overrides (1 output) or Output panel (≥2 outputs)
-//!   3. Selected layer — Transform / Blend / Treatment / Source fit / Video / Effect chain / Placement / Mapping
-//!   4. Project — windowed flag + save/load
-//!   5. OSC bindings — read-only summary
-//!   6. Diagnostics — fps + dropped-frame counters
+//! The window is gone. What survives is its *content*, cut into section
+//! bodies that `src/ui/inspector/legacy.rs` mounts as placeholder
+//! [`crate::ui::inspector::InspectorSection`]s in the docked inspector:
 //!
-//! T3.18: sub-section open/closed state persists across window
-//! close/reopen because egui's CollapsingHeader keyed by a stable
-//! id_source stores its toggle in egui's per-frame memory, which
-//! survives widget re-creation on the same widget tree. ScrollArea
-//! scroll position persists the same way via `id_salt(SCROLL_ID)`.
+//! | body | mounted as | replaced by |
+//! |---|---|---|
+//! | [`show_master_section`] | `LegacyShow` | `ui/inspector/show.rs` (T1.3) |
+//! | [`show_display_output_section`] | `LegacyShow` | ditto |
+//! | [`show_project_section`] | `LegacyShow` | ditto |
+//! | [`show_osc_bindings_summary`] | `LegacyShow` | `ui/inspector/bindings.rs` (T1.3) |
+//! | [`show_diagnostics_section`] | `LegacyShow` | `ui/inspector/show.rs` (T1.3) |
+//! | [`show_selected_layer_body`] | `LegacyLayerControls` | `source/look/geometry/mask` (T1.3) |
 //!
-//! ## Section-header styling
-//!
-//! Top-level section headers (Master / Display output / Selected
-//! layer / Project / OSC bindings / Diagnostics) and the
-//! Selected-layer sub-section headers use the warm `ACCENT` colour
-//! via [`section_header`] so they pop against the body text. Mirrors
-//! the glossary's "headline" colour treatment so the two surfaces
-//! feel like one design system.
+//! The `HDR_*` id-salt constants below are still pinned: they key each
+//! sub-section's open/closed state in egui memory, and renaming one silently
+//! collapses whatever the operator had open.
 
 use egui::Ui;
 
 use crate::project::schema::{BlendMode, LayerKind, Project, ZoneRole};
 use crate::windows::control_panel::{
-    ControlPanelAction, ControlPanelState, EffectChange, command_checkbox, command_dragvalue_f32,
+    ControlPanelState, EffectChange, command_checkbox, command_dragvalue_f32,
     command_dragvalue_u32, command_slider, effect_label, show_effect,
 };
 use crate::windows::glossary::{GlossaryTerm, glossary_label};
-use crate::windows::scene_editor::{
-    SceneEditorState, Selection, effective_static_transform, mutate_transform_effect,
-};
+use crate::windows::scene_editor::{effective_static_transform, mutate_transform_effect};
 
 // ---------------------------------------------------------------------------
 // T3.18 — stable id_source strings for CollapsingHeader / ScrollArea.
 // These constants are pinned so persistence survives renaming the label text.
 // ---------------------------------------------------------------------------
-const SCROLL_ID: &str = "adv_scroll";
-const HDR_MASTER: &str = "adv_master";
-const HDR_SELECTED_LAYER: &str = "adv_selected_layer";
 const HDR_EFFECT_CHAIN: &str = "adv_effect_chain";
 const HDR_BLEND_MODE: &str = "adv_blend_mode";
 const HDR_MAPPING: &str = "adv_mapping";
-const HDR_PROJECT: &str = "adv_project";
-const HDR_DIAGNOSTICS: &str = "adv_diagnostics";
-// 003-T3.28 — per-display tone override section. Sits between Master and the
-// per-layer block so the operator's mental model is "global → display → layer".
-const HDR_DISPLAY_OUTPUT: &str = "adv_display_output";
 // P0.4.3 — video-specific sub-section inside "Selected layer".
 const HDR_VIDEO: &str = "adv_video";
 // P1.2.3 — treatment picker sub-section inside "Selected layer".
@@ -70,670 +53,541 @@ const HDR_SOURCE_FIT: &str = "adv_source_fit";
 const HDR_TRANSFORM: &str = "adv_transform";
 const HDR_PLACEMENT: &str = "adv_placement";
 
-/// Build a section-header `RichText` — accent-coloured + strong.
-/// Mirrors the glossary's `headline` styling so the two surfaces share
-/// a visual vocabulary.
-fn section_header(label: &str) -> egui::RichText {
-    egui::RichText::new(label)
-        .color(crate::windows::theme::ACCENT)
-        .strong()
+// 007-T0.5 — the top-level section headers (`section_header`, `SCROLL_ID`,
+// `HDR_MASTER`, `HDR_SELECTED_LAYER`, `HDR_PROJECT`, `HDR_DIAGNOSTICS`,
+// `HDR_DISPLAY_OUTPUT`) went with the window: the inspector supplies the card
+// chrome now. The `HDR_*` constants that remain key *sub*-sections inside
+// `show_selected_layer_body`, and are still pinned — renaming one silently
+// collapses whatever the operator had open.
+
+/// 007-T0.5 — **Master** section body: gamma / brightness / contrast.
+///
+/// Extracted from the old floating Controls window so the inspector's
+/// `LegacyShow` placeholder section can mount it unchanged (007-T1.3 replaces
+/// it with `ui/inspector/show.rs`).
+pub(crate) fn show_master_section(ui: &mut Ui, project: &mut Project, st: &mut ControlPanelState) {
+    // T3.21 — glossary labels replace plain text in slider labels.
+    glossary_label(ui, GlossaryTerm::Gamma);
+    if let Some(new) = command_slider(ui, "gamma", "", project.gamma, 0.2..=4.0) {
+        st.pending_mutations.push(project.set_gamma_mutation(new));
+    }
+    glossary_label(ui, GlossaryTerm::Brightness);
+    if let Some(new) = command_slider(ui, "brightness", "", project.brightness, -1.0..=1.0) {
+        st.pending_mutations
+            .push(project.set_brightness_mutation(new));
+    }
+    glossary_label(ui, GlossaryTerm::Contrast);
+    if let Some(new) = command_slider(ui, "contrast", "", project.contrast, 0.0..=4.0) {
+        st.pending_mutations
+            .push(project.set_contrast_mutation(new));
+    }
 }
 
-/// Render the Controls window body. Called from `control_panel::show`
-/// when `st.controls_open` is `true`, inside an
-/// `egui::Window::new("Controls")`.
+/// 007-T0.5 — **Display output** section body: per-display tone overrides.
 ///
-/// Returns a `ControlPanelAction` (usually `None`; `RebuildLayers` if a
-/// layer add/remove happens, which currently can't originate here but the
-/// return type is kept consistent with the rest of the panel API).
-#[allow(clippy::too_many_arguments)]
-pub fn show(
+/// Single-projector shows edit their override here. With two projectors the
+/// per-output surface (trims, RGB matrix, edge blend) lives in the inspector's
+/// Output section instead — selecting an output is how you get there — so this
+/// body deliberately renders nothing but a pointer. Rendering `output_panel`
+/// in both places at once collides egui grid ids (`rmap_rgb_matrix_grid_0`).
+pub(crate) fn show_display_output_section(
     ui: &mut Ui,
     project: &mut Project,
     st: &mut ControlPanelState,
-    scene: &SceneEditorState,
-    monitor_names: &[String],
+) {
+    match project.output_targets.len() {
+        // Schema invariant says this can't happen; render nothing rather
+        // than panic.
+        0 => {}
+        1 => {
+            glossary_label(ui, GlossaryTerm::DisplayOverride);
+            ui.label(
+                "Override the master tone for the projector only. The \
+                 control-window preview always shows the pre-gamma image.",
+            );
+            show_display_overrides(ui, project, st);
+        }
+        n => {
+            ui.label(format!(
+                "{n} projectors. Pick an output in the top bar to edit its \
+                 trims, RGB matrix and edge blend.",
+            ));
+        }
+    }
+}
+
+/// 007-T0.5 — **Selected layer** body: every per-layer control the pre-007
+/// Controls window carried (FX params, Transform, Blend, Look chain, Source
+/// fit, Video, Effect chain, Advanced → Placement / Mapping).
+///
+/// Mounted verbatim as the inspector's `LegacyLayerControls` placeholder
+/// section so nothing is lost while Wave 1 breaks it into the real Source /
+/// Look / Geometry / Mask / Bindings sections (007-T1.3). `layer_idx` is
+/// guaranteed in range by the caller.
+pub(crate) fn show_selected_layer_body(
+    ui: &mut Ui,
+    project: &mut Project,
+    st: &mut ControlPanelState,
+    ui_state: &mut crate::ui::UiState,
+    layer_idx: usize,
+) {
+    if layer_idx >= project.layers.len() {
+        return;
+    }
+    if layer_idx >= project.layers.len() {
+        ui.label("Layer index out of range.");
+        return;
+    }
+
+    // Header strip: layer id + tiny separator. Mirrors
+    // the cue the right-edge inspector used to give
+    // ("you're editing this layer").
+    ui.strong(project.layers[layer_idx].id.clone());
+    ui.add_space(2.0);
+
+    // --------------------------------------------------------
+    // P4.6.1 — Scene-aware header: FX preset params above the
+    // fold for FxLayer layers.
+    //
+    // For FxLayer, the operator's first question is "which
+    // preset parameters tune this effect?" — not "where is it
+    // placed?". We render the FX params section first for
+    // FxLayer and fall through to the standard order for all
+    // other layer kinds.
+    // --------------------------------------------------------
+    if matches!(project.layers[layer_idx].kind, LayerKind::FxLayer { .. }) {
+        // P2.8.1 / P2.8.4 — preset browser trigger buttons.
+        ui.horizontal(|ui| {
+            if ui.button("Browse presets…").clicked() {
+                st.preset_browser.open_for_layer(layer_idx);
+            }
+            if ui.button("Save as preset…").clicked() {
+                st.preset_browser.open_save_dialog(layer_idx);
+            }
+        });
+        ui.add_space(2.0);
+
+        egui::CollapsingHeader::new("FX params")
+            .id_salt("p461_fx_params_above_fold")
+            .default_open(true)
+            .show(ui, |ui| {
+                show_fx_params_section(ui, project, st, layer_idx);
+            });
+        ui.add_space(4.0);
+    }
+
+    // --------------------------------------------------------
+    // P1.UX — Transform (position / scale / rotate / opacity)
+    // moved from the right-edge Inspector. Lives at the top
+    // for non-FxLayer layers; below FX params for FxLayer.
+    // --------------------------------------------------------
+    egui::CollapsingHeader::new("Transform")
+        .id_salt(HDR_TRANSFORM)
+        .default_open(true)
+        .show(ui, |ui| {
+            show_transform_section(ui, project, st, layer_idx);
+        });
+
+    ui.add_space(4.0);
+
+    // --------------------------------------------------------
+    // T3.16 — Blend mode picker
+    // --------------------------------------------------------
+    egui::CollapsingHeader::new("Blend mode")
+        .id_salt(HDR_BLEND_MODE)
+        .default_open(true)
+        .show(ui, |ui| {
+            // T3.21 — glossary_label for the section's domain term.
+            glossary_label(ui, GlossaryTerm::BlendMode);
+            let current_mode = project.layers[layer_idx].blend_mode;
+            let mut staged: Option<BlendMode> = None;
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("adv_blend", layer_idx))
+                    .selected_text(blend_label(current_mode))
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            BlendMode::Normal,
+                            BlendMode::Add,
+                            BlendMode::Multiply,
+                            BlendMode::Screen,
+                        ] {
+                            if ui
+                                .selectable_label(current_mode == mode, blend_label(mode))
+                                .clicked()
+                            {
+                                staged = Some(mode);
+                            }
+                        }
+                    });
+            });
+            if let Some(new) = staged {
+                if new != current_mode {
+                    st.pending_mutations
+                        .push(project.set_layer_blend_mode_mutation(layer_idx, new));
+                }
+            }
+        });
+
+    ui.add_space(4.0);
+
+    // --------------------------------------------------------
+    // T1.30 — Look chain. Replaces the Treatment picker;
+    // show_look_chain_section is the T1.25-T1.32 body.
+    // --------------------------------------------------------
+    egui::CollapsingHeader::new("Look chain")
+        .id_salt(HDR_TREATMENT)
+        .default_open(true)
+        .show(ui, |ui| {
+            crate::windows::look_chain::show_look_chain_section(
+                ui, project, st, ui_state, layer_idx,
+            );
+        });
+
+    ui.add_space(4.0);
+
+    // --------------------------------------------------------
+    // P1.2.4 — Source fit (cover/contain/stretch) + focal
+    // point. Shown for Image and Video layers; both carry
+    // the same fit + focal fields. SVG / FxLayer / NDI
+    // hide this section since they don't have a
+    // resampled raster source.
+    // --------------------------------------------------------
+    let kind_has_fit = matches!(
+        project.layers[layer_idx].kind,
+        LayerKind::Image { .. } | LayerKind::Video { .. }
+    );
+    if kind_has_fit {
+        egui::CollapsingHeader::new("Source fit")
+            .id_salt(HDR_SOURCE_FIT)
+            .default_open(false)
+            .show(ui, |ui| {
+                show_source_fit_section(ui, project, st, layer_idx);
+            });
+        ui.add_space(4.0);
+    }
+
+    // --------------------------------------------------------
+    // P0.4.3 — Video-specific controls. Only rendered when the
+    // selected layer is a LayerKind::Video.
+    // --------------------------------------------------------
+    if matches!(project.layers[layer_idx].kind, LayerKind::Video { .. }) {
+        egui::CollapsingHeader::new("Video")
+            .id_salt(HDR_VIDEO)
+            .default_open(true)
+            .show(ui, |ui| {
+                let (cur_speed, cur_loop_mode, cur_clip_in, cur_clip_out, cur_bpm_lock) =
+                    match &project.layers[layer_idx].kind {
+                        LayerKind::Video {
+                            speed,
+                            loop_mode,
+                            clip_in,
+                            clip_out,
+                            bpm_lock,
+                            ..
+                        } => (*speed, *loop_mode, *clip_in, *clip_out, *bpm_lock),
+                        _ => unreachable!(),
+                    };
+
+                // Speed slider — 0.25× to 4.0× covers the
+                // useful operator range. Log scale so 1.0
+                // sits near the midpoint.
+                ui.label("Playback speed");
+                let mut speed_edit = cur_speed;
+                let resp = ui.add(
+                    egui::Slider::new(&mut speed_edit, 0.25_f32..=4.0_f32)
+                        .suffix("×")
+                        .logarithmic(true),
+                );
+                // Dispatch only on drag-release / focus-loss
+                // so the worker is not slammed with mid-drag
+                // control messages.
+                if (resp.drag_stopped() || resp.lost_focus())
+                    && (speed_edit - cur_speed).abs() > 1e-6
+                {
+                    st.pending_mutations
+                        .push(project.set_video_speed_mutation(layer_idx, speed_edit));
+                    st.pending_video_controls.push((
+                        layer_idx,
+                        crate::video_layer::VideoControl::SetSpeed(speed_edit),
+                    ));
+                }
+
+                // P1.4.2 — loop mode combobox (replaces the
+                // P0.4.3 seamless-loop checkbox).
+                ui.horizontal(|ui| {
+                    ui.label("Loop mode");
+                    let mut staged: Option<crate::project::schema::LoopMode> = None;
+                    egui::ComboBox::from_id_salt(("adv_video_loop_mode", layer_idx))
+                        .selected_text(loop_mode_label(cur_loop_mode))
+                        .show_ui(ui, |ui| {
+                            for mode in [
+                                crate::project::schema::LoopMode::Loop,
+                                crate::project::schema::LoopMode::Once,
+                                crate::project::schema::LoopMode::PingPong,
+                            ] {
+                                let resp = ui
+                                    .selectable_label(cur_loop_mode == mode, loop_mode_label(mode));
+                                // PCleanup.5.2 — PingPong currently
+                                // falls back to forward Loop because
+                                // reverse H.264 decode needs the
+                                // I-frame cache that Phase 7 will
+                                // add. Hover-tip the picker entry
+                                // so an operator doesn't have to
+                                // dig through specs to understand
+                                // why selecting it produced a
+                                // plain Loop.
+                                let resp =
+                                    if matches!(mode, crate::project::schema::LoopMode::PingPong) {
+                                        resp.on_hover_text(
+                                            "Reverse playback isn't \
+                                     implemented yet — selecting \
+                                     PingPong currently plays \
+                                     forward at the configured \
+                                     speed, then loops. Real \
+                                     ping-pong needs the I-frame \
+                                     cache landing in Phase 7.",
+                                        )
+                                    } else {
+                                        resp
+                                    };
+                                if resp.clicked() {
+                                    staged = Some(mode);
+                                }
+                            }
+                        });
+                    if let Some(new_mode) = staged {
+                        if new_mode != cur_loop_mode {
+                            st.pending_mutations
+                                .push(project.set_video_loop_mode_mutation(layer_idx, new_mode));
+                            st.pending_video_controls.push((
+                                layer_idx,
+                                crate::video_layer::VideoControl::SetLoopMode(new_mode),
+                            ));
+                        }
+                    }
+                });
+
+                // P1.4.1 — In / Out points. Two number
+                // inputs with `f32::INFINITY` displayed as
+                // an empty / sentinel value for "no trim".
+                // Edits are clamped (clip_in < clip_out,
+                // clip_in >= 0) before dispatch; invalid
+                // ranges are silently rejected without a
+                // mutation so undo doesn't carry a bad
+                // value forward.
+                ui.add_space(2.0);
+                ui.label("In / Out points (s)");
+                let mut in_edit = cur_clip_in;
+                let mut out_edit_display = if cur_clip_out.is_finite() {
+                    cur_clip_out
+                } else {
+                    0.0
+                };
+                let out_is_sentinel = !cur_clip_out.is_finite();
+                let mut dispatched = false;
+                ui.horizontal(|ui| {
+                    ui.label("In");
+                    let in_resp = ui.add(
+                        egui::DragValue::new(&mut in_edit)
+                            .range(0.0_f32..=3600.0_f32)
+                            .speed(0.05)
+                            .max_decimals(2),
+                    );
+                    ui.label("Out");
+                    let mut out_drag_val = if out_is_sentinel {
+                        f32::INFINITY
+                    } else {
+                        out_edit_display
+                    };
+                    let out_resp = ui.add(
+                        egui::DragValue::new(&mut out_drag_val)
+                            .range(0.0_f32..=3600.0_f32)
+                            .speed(0.05)
+                            .max_decimals(2)
+                            .custom_formatter(|v, _| {
+                                if v.is_infinite() {
+                                    "end".to_string()
+                                } else {
+                                    format!("{v:.2}")
+                                }
+                            }),
+                    );
+                    out_edit_display = out_drag_val;
+                    if (in_resp.drag_stopped() || in_resp.lost_focus())
+                        || (out_resp.drag_stopped() || out_resp.lost_focus())
+                    {
+                        let new_in = in_edit.max(0.0);
+                        let new_out = if out_drag_val.is_finite() {
+                            out_drag_val
+                        } else {
+                            f32::INFINITY
+                        };
+                        let in_changed = (new_in - cur_clip_in).abs() > 1e-4;
+                        let out_changed = !((new_out.is_infinite() && cur_clip_out.is_infinite())
+                            || (new_out - cur_clip_out).abs() < 1e-4);
+                        let valid = new_in >= 0.0 && new_out > new_in;
+                        if (in_changed || out_changed) && valid {
+                            st.pending_mutations.push(
+                                project.set_video_clip_range_mutation(layer_idx, new_in, new_out),
+                            );
+                            st.pending_video_controls.push((
+                                layer_idx,
+                                crate::video_layer::VideoControl::SetClipRange {
+                                    clip_in: new_in,
+                                    clip_out: new_out,
+                                },
+                            ));
+                            dispatched = true;
+                        }
+                    }
+                });
+                let _ = dispatched;
+
+                // P1.4.4 — BPM-lock toggle. When on, the
+                // per-frame dispatch loop in `app.rs`
+                // computes effective speed as
+                // `manual_speed × (current_bpm / 120)`
+                // and sends `VideoControl::SetSpeed` on
+                // BPM change. The schema field is
+                // toggled here; the dispatch lives in
+                // `app.rs`.
+                ui.add_space(2.0);
+                let mut bpm_edit = cur_bpm_lock;
+                if ui
+                    .checkbox(
+                        &mut bpm_edit,
+                        "BPM-lock (scale speed with clock BPM, 120 = identity)",
+                    )
+                    .changed()
+                {
+                    st.pending_mutations
+                        .push(project.set_video_bpm_lock_mutation(layer_idx, bpm_edit));
+                    // No VideoControl on toggle — the
+                    // per-frame loop dispatches SetSpeed
+                    // on next BPM tick.
+                }
+            });
+
+        ui.add_space(4.0);
+    }
+
+    // --------------------------------------------------------
+    // T3.13 + T3.14 — Effect chain editor (includes modulator picker)
+    // (P4.6.1: FX params moved above Transform for FxLayer layers)
+    // --------------------------------------------------------
+    egui::CollapsingHeader::new("Effect chain")
+        .id_salt(HDR_EFFECT_CHAIN)
+        .default_open(true)
+        .show(ui, |ui| {
+            // T3.21 — domain-term glossary label at the section top.
+            glossary_label(ui, GlossaryTerm::Effect);
+            ui.add_space(4.0);
+            show_effect_chain(ui, project, st, layer_idx);
+        });
+
+    ui.add_space(4.0);
+
+    // --------------------------------------------------------
+    // P4.6.2 — "Advanced" disclosure for raw layer params
+    // (warp mesh, mask polygon controls, placement).
+    //
+    // Collapsed by default for FxLayer (the operator arrived
+    // via the wizard and the FX params card is the primary
+    // surface). Expanded by default for all other layer kinds
+    // (Image, Video, SVG) to preserve pre-P4.6 UX.
+    // --------------------------------------------------------
+    {
+        let is_fx_layer = matches!(project.layers[layer_idx].kind, LayerKind::FxLayer { .. });
+        egui::CollapsingHeader::new("Advanced")
+            .id_salt("p462_advanced")
+            .default_open(!is_fx_layer)
+            .show(ui, |ui| {
+                // Placement / Warp summary (P1.UX).
+                egui::CollapsingHeader::new("Placement")
+                    .id_salt(HDR_PLACEMENT)
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        show_placement_section(ui, project, layer_idx);
+                    });
+
+                ui.add_space(4.0);
+
+                // Mapping: mesh rows/cols + mask feather (T3.15).
+                egui::CollapsingHeader::new("Mapping")
+                    .id_salt(HDR_MAPPING)
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        glossary_label(ui, GlossaryTerm::Warp);
+                        ui.add_space(4.0);
+                        show_layer_mapping(ui, project, st, layer_idx);
+                    });
+            });
+    }
+}
+
+/// 007-T0.5 — **Diagnostics** section body: dropped-frame counters + DMX LED.
+#[allow(clippy::needless_pass_by_ref_mut)]
+pub(crate) fn show_diagnostics_section(
+    ui: &mut Ui,
     texture_upload_dropped: u64,
     #[cfg(feature = "lighting")] dmx_active: bool,
     #[cfg(feature = "lighting")] dmx_packet_rate: u64,
-) -> ControlPanelAction {
-    // Sync st.selected_layer from scene.selected so the migrated
-    // effects-tab code that reads st.selected_layer stays correct.
-    // Both `Layer(idx)` and `WarpCorner { warp: idx, .. }` imply a layer.
-    let selected_layer_idx: Option<usize> = match scene.selected {
-        Some(Selection::Layer(idx)) => Some(idx),
-        Some(Selection::WarpCorner { warp, .. }) => Some(warp),
-        _ => None,
-    };
-    if let Some(idx) = selected_layer_idx {
-        if idx < project.layers.len() {
-            st.selected_layer = idx;
+) {
+    ui.label("Audit findings and re-runnable checks will appear here.");
+    // P0.3.2 + P1.6.1 — aggregate dropped-frame counter
+    // combining audio (cpal callback overflow) and texture-
+    // upload (video / NDI producer overflow). P0.3.2 wired
+    // audio; P1.6.1 closes the deferred texture-upload half
+    // now that the video worker produces frames.
+    //
+    // The two counters are summed because the operator's
+    // concern is "is the renderer dropping work?", not which
+    // producer. A breakdown is logged via `tracing` already;
+    // showing the split inline would compete for visual
+    // weight in the diagnostics row.
+    let audio_dropped = crate::modulators::audio::dropped_count();
+    let total_dropped = audio_dropped.saturating_add(texture_upload_dropped);
+    ui.horizontal(|ui| {
+        crate::windows::glossary::glossary_label(
+            ui,
+            crate::windows::glossary::GlossaryTerm::DroppedFrames,
+        );
+        if total_dropped == 0 {
+            ui.weak("0");
+        } else {
+            ui.colored_label(
+                egui::Color32::from_rgb(0xc0, 0x80, 0x40),
+                format!("{total_dropped}"),
+            )
+            .on_hover_text(format!(
+                "audio: {audio_dropped} · texture-upload: \
+                 {texture_upload_dropped}",
+            ));
         }
-    }
+    });
 
-    egui::ScrollArea::vertical()
-        .id_salt(SCROLL_ID)
-        .show(ui, |ui| {
-            // ----------------------------------------------------------------
-            // 1. Master (T3.12) — gamma / brightness / contrast
-            // ----------------------------------------------------------------
-            egui::CollapsingHeader::new(section_header("Master"))
-                .id_salt(HDR_MASTER)
-                .default_open(false)
-                .show(ui, |ui| {
-                    // T3.21 — glossary labels replace plain text in slider labels.
-                    glossary_label(ui, GlossaryTerm::Gamma);
-                    if let Some(new) = command_slider(ui, "gamma", "", project.gamma, 0.2..=4.0) {
-                        st.pending_mutations.push(project.set_gamma_mutation(new));
-                    }
-                    glossary_label(ui, GlossaryTerm::Brightness);
-                    if let Some(new) =
-                        command_slider(ui, "brightness", "", project.brightness, -1.0..=1.0)
-                    {
-                        st.pending_mutations
-                            .push(project.set_brightness_mutation(new));
-                    }
-                    glossary_label(ui, GlossaryTerm::Contrast);
-                    if let Some(new) =
-                        command_slider(ui, "contrast", "", project.contrast, 0.0..=4.0)
-                    {
-                        st.pending_mutations
-                            .push(project.set_contrast_mutation(new));
-                    }
-                });
-
-            ui.add_space(4.0);
-
-            // ----------------------------------------------------------------
-            // 1b. Display output / Output panel — branch on projector count.
-            //
-            // P0.8.1: with ≥2 output targets, the "Display output" section
-            // (project-level overrides + primary-output RGB matrix) is
-            // replaced by the OutputPanel, which hosts per-output sub-cards
-            // (edge-blend, RGB matrix per output). The project-level override
-            // sliders are intentionally not rendered in the ≥2 case: the
-            // operator's mental model switches to "per-output controls", and
-            // the schema doesn't yet carry per-output gamma/brightness/contrast
-            // — rendering the project-level sliders here would be confusing.
-            // A written TODO in `output_panel::show_display_overrides` covers
-            // the schema gap for Phase 7.
-            //
-            // With exactly 1 output target, the pre-existing "Display output"
-            // CollapsingHeader renders unchanged (edge_blend only makes sense
-            // with ≥2 outputs, so the edge-blend section is absent here).
-            //
-            // 0 output targets should not happen (schema invariant), but we
-            // defensively render nothing rather than panic or log.
-            // ----------------------------------------------------------------
-            // P0.7.5: when the toolbar's "Output" toggle is on, the peer
-            // OutputPanel SidePanel owns the per-output surface and the
-            // Advanced panel skips its duplicate. Avoids egui Grid-ID
-            // collisions (`rmap_rgb_matrix_grid_0` would appear in both
-            // surfaces simultaneously otherwise).
-            let suppress_per_output = st.output_panel_open;
-
-            if !suppress_per_output {
-                match project.output_targets.len() {
-                    0 => {
-                        // Schema invariant violated — skip both surfaces silently.
-                    }
-                    1 => {
-                        // Single projector: existing "Display output" unchanged.
-                        egui::CollapsingHeader::new(section_header("Display output"))
-                            .id_salt(HDR_DISPLAY_OUTPUT)
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                glossary_label(ui, GlossaryTerm::DisplayOverride);
-                                ui.label(
-                                    "Override the master tone for the projector only. The \
-                                     control-window preview always shows the pre-gamma image.",
-                                );
-                                show_display_overrides(ui, project, st);
-                            });
-                    }
-                    _ => {
-                        // ≥2 projectors: output panel replaces the single-output
-                        // "Display output" CollapsingHeader entirely.
-                        egui::CollapsingHeader::new(section_header("Output panel"))
-                            .id_salt("adv_output_panel")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                crate::windows::output_panel::show(ui, project, st, monitor_names);
-                            });
-                    }
-                }
-            }
-
-            ui.add_space(4.0);
-
-            // ----------------------------------------------------------------
-            // 2. Selected layer (T3.13 + T3.14 + T3.15 + T3.16) — only
-            //    visible when a layer is selected.
-            // ----------------------------------------------------------------
-            egui::CollapsingHeader::new(section_header("Selected layer"))
-                .id_salt(HDR_SELECTED_LAYER)
-                .default_open(true)
-                .show(ui, |ui| {
-                    let Some(layer_idx) = selected_layer_idx else {
-                        ui.label("Select a layer to see per-layer controls.");
-                        return;
-                    };
-                    if layer_idx >= project.layers.len() {
-                        ui.label("Layer index out of range.");
-                        return;
-                    }
-
-                    // Header strip: layer id + tiny separator. Mirrors
-                    // the cue the right-edge inspector used to give
-                    // ("you're editing this layer").
-                    ui.strong(project.layers[layer_idx].id.clone());
-                    ui.add_space(2.0);
-
-                    // --------------------------------------------------------
-                    // P4.6.1 — Scene-aware header: FX preset params above the
-                    // fold for FxLayer layers.
-                    //
-                    // For FxLayer, the operator's first question is "which
-                    // preset parameters tune this effect?" — not "where is it
-                    // placed?". We render the FX params section first for
-                    // FxLayer and fall through to the standard order for all
-                    // other layer kinds.
-                    // --------------------------------------------------------
-                    if matches!(project.layers[layer_idx].kind, LayerKind::FxLayer { .. }) {
-                        // P2.8.1 / P2.8.4 — preset browser trigger buttons.
-                        ui.horizontal(|ui| {
-                            if ui.button("Browse presets…").clicked() {
-                                st.preset_browser.open_for_layer(layer_idx);
-                            }
-                            if ui.button("Save as preset…").clicked() {
-                                st.preset_browser.open_save_dialog(layer_idx);
-                            }
-                        });
-                        ui.add_space(2.0);
-
-                        egui::CollapsingHeader::new("FX params")
-                            .id_salt("p461_fx_params_above_fold")
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                show_fx_params_section(ui, project, st, layer_idx);
-                            });
-                        ui.add_space(4.0);
-                    }
-
-                    // --------------------------------------------------------
-                    // P1.UX — Transform (position / scale / rotate / opacity)
-                    // moved from the right-edge Inspector. Lives at the top
-                    // for non-FxLayer layers; below FX params for FxLayer.
-                    // --------------------------------------------------------
-                    egui::CollapsingHeader::new("Transform")
-                        .id_salt(HDR_TRANSFORM)
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            show_transform_section(ui, project, st, layer_idx);
-                        });
-
-                    ui.add_space(4.0);
-
-                    // --------------------------------------------------------
-                    // T3.16 — Blend mode picker
-                    // --------------------------------------------------------
-                    egui::CollapsingHeader::new("Blend mode")
-                        .id_salt(HDR_BLEND_MODE)
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            // T3.21 — glossary_label for the section's domain term.
-                            glossary_label(ui, GlossaryTerm::BlendMode);
-                            let current_mode = project.layers[layer_idx].blend_mode;
-                            let mut staged: Option<BlendMode> = None;
-                            ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt(("adv_blend", layer_idx))
-                                    .selected_text(blend_label(current_mode))
-                                    .show_ui(ui, |ui| {
-                                        for mode in [
-                                            BlendMode::Normal,
-                                            BlendMode::Add,
-                                            BlendMode::Multiply,
-                                            BlendMode::Screen,
-                                        ] {
-                                            if ui
-                                                .selectable_label(
-                                                    current_mode == mode,
-                                                    blend_label(mode),
-                                                )
-                                                .clicked()
-                                            {
-                                                staged = Some(mode);
-                                            }
-                                        }
-                                    });
-                            });
-                            if let Some(new) = staged {
-                                if new != current_mode {
-                                    st.pending_mutations.push(
-                                        project.set_layer_blend_mode_mutation(layer_idx, new),
-                                    );
-                                }
-                            }
-                        });
-
-                    ui.add_space(4.0);
-
-                    // --------------------------------------------------------
-                    // T1.30 — Look chain. Replaces the Treatment picker;
-                    // show_look_chain_section is the T1.25-T1.32 body.
-                    // --------------------------------------------------------
-                    egui::CollapsingHeader::new("Look chain")
-                        .id_salt(HDR_TREATMENT)
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            crate::windows::look_chain::show_look_chain_section(
-                                ui, project, st, layer_idx,
-                            );
-                        });
-
-                    ui.add_space(4.0);
-
-                    // --------------------------------------------------------
-                    // P1.2.4 — Source fit (cover/contain/stretch) + focal
-                    // point. Shown for Image and Video layers; both carry
-                    // the same fit + focal fields. SVG / FxLayer / NDI
-                    // hide this section since they don't have a
-                    // resampled raster source.
-                    // --------------------------------------------------------
-                    let kind_has_fit = matches!(
-                        project.layers[layer_idx].kind,
-                        LayerKind::Image { .. } | LayerKind::Video { .. }
-                    );
-                    if kind_has_fit {
-                        egui::CollapsingHeader::new("Source fit")
-                            .id_salt(HDR_SOURCE_FIT)
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                show_source_fit_section(ui, project, st, layer_idx);
-                            });
-                        ui.add_space(4.0);
-                    }
-
-                    // --------------------------------------------------------
-                    // P0.4.3 — Video-specific controls. Only rendered when the
-                    // selected layer is a LayerKind::Video.
-                    // --------------------------------------------------------
-                    if matches!(project.layers[layer_idx].kind, LayerKind::Video { .. }) {
-                        egui::CollapsingHeader::new("Video")
-                            .id_salt(HDR_VIDEO)
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                let (
-                                    cur_speed,
-                                    cur_loop_mode,
-                                    cur_clip_in,
-                                    cur_clip_out,
-                                    cur_bpm_lock,
-                                ) = match &project.layers[layer_idx].kind {
-                                    LayerKind::Video {
-                                        speed,
-                                        loop_mode,
-                                        clip_in,
-                                        clip_out,
-                                        bpm_lock,
-                                        ..
-                                    } => (*speed, *loop_mode, *clip_in, *clip_out, *bpm_lock),
-                                    _ => unreachable!(),
-                                };
-
-                                // Speed slider — 0.25× to 4.0× covers the
-                                // useful operator range. Log scale so 1.0
-                                // sits near the midpoint.
-                                ui.label("Playback speed");
-                                let mut speed_edit = cur_speed;
-                                let resp = ui.add(
-                                    egui::Slider::new(&mut speed_edit, 0.25_f32..=4.0_f32)
-                                        .suffix("×")
-                                        .logarithmic(true),
-                                );
-                                // Dispatch only on drag-release / focus-loss
-                                // so the worker is not slammed with mid-drag
-                                // control messages.
-                                if (resp.drag_stopped() || resp.lost_focus())
-                                    && (speed_edit - cur_speed).abs() > 1e-6
-                                {
-                                    st.pending_mutations.push(
-                                        project.set_video_speed_mutation(layer_idx, speed_edit),
-                                    );
-                                    st.pending_video_controls.push((
-                                        layer_idx,
-                                        crate::video_layer::VideoControl::SetSpeed(speed_edit),
-                                    ));
-                                }
-
-                                // P1.4.2 — loop mode combobox (replaces the
-                                // P0.4.3 seamless-loop checkbox).
-                                ui.horizontal(|ui| {
-                                    ui.label("Loop mode");
-                                    let mut staged: Option<crate::project::schema::LoopMode> = None;
-                                    egui::ComboBox::from_id_salt((
-                                        "adv_video_loop_mode",
-                                        layer_idx,
-                                    ))
-                                    .selected_text(loop_mode_label(cur_loop_mode))
-                                    .show_ui(ui, |ui| {
-                                        for mode in [
-                                            crate::project::schema::LoopMode::Loop,
-                                            crate::project::schema::LoopMode::Once,
-                                            crate::project::schema::LoopMode::PingPong,
-                                        ] {
-                                            let resp = ui.selectable_label(
-                                                cur_loop_mode == mode,
-                                                loop_mode_label(mode),
-                                            );
-                                            // PCleanup.5.2 — PingPong currently
-                                            // falls back to forward Loop because
-                                            // reverse H.264 decode needs the
-                                            // I-frame cache that Phase 7 will
-                                            // add. Hover-tip the picker entry
-                                            // so an operator doesn't have to
-                                            // dig through specs to understand
-                                            // why selecting it produced a
-                                            // plain Loop.
-                                            let resp = if matches!(
-                                                mode,
-                                                crate::project::schema::LoopMode::PingPong
-                                            ) {
-                                                resp.on_hover_text(
-                                                    "Reverse playback isn't \
-                                                     implemented yet — selecting \
-                                                     PingPong currently plays \
-                                                     forward at the configured \
-                                                     speed, then loops. Real \
-                                                     ping-pong needs the I-frame \
-                                                     cache landing in Phase 7.",
-                                                )
-                                            } else {
-                                                resp
-                                            };
-                                            if resp.clicked() {
-                                                staged = Some(mode);
-                                            }
-                                        }
-                                    });
-                                    if let Some(new_mode) = staged {
-                                        if new_mode != cur_loop_mode {
-                                            st.pending_mutations.push(
-                                                project.set_video_loop_mode_mutation(
-                                                    layer_idx, new_mode,
-                                                ),
-                                            );
-                                            st.pending_video_controls.push((
-                                                layer_idx,
-                                                crate::video_layer::VideoControl::SetLoopMode(
-                                                    new_mode,
-                                                ),
-                                            ));
-                                        }
-                                    }
-                                });
-
-                                // P1.4.1 — In / Out points. Two number
-                                // inputs with `f32::INFINITY` displayed as
-                                // an empty / sentinel value for "no trim".
-                                // Edits are clamped (clip_in < clip_out,
-                                // clip_in >= 0) before dispatch; invalid
-                                // ranges are silently rejected without a
-                                // mutation so undo doesn't carry a bad
-                                // value forward.
-                                ui.add_space(2.0);
-                                ui.label("In / Out points (s)");
-                                let mut in_edit = cur_clip_in;
-                                let mut out_edit_display = if cur_clip_out.is_finite() {
-                                    cur_clip_out
-                                } else {
-                                    0.0
-                                };
-                                let out_is_sentinel = !cur_clip_out.is_finite();
-                                let mut dispatched = false;
-                                ui.horizontal(|ui| {
-                                    ui.label("In");
-                                    let in_resp = ui.add(
-                                        egui::DragValue::new(&mut in_edit)
-                                            .range(0.0_f32..=3600.0_f32)
-                                            .speed(0.05)
-                                            .max_decimals(2),
-                                    );
-                                    ui.label("Out");
-                                    let mut out_drag_val = if out_is_sentinel {
-                                        f32::INFINITY
-                                    } else {
-                                        out_edit_display
-                                    };
-                                    let out_resp = ui.add(
-                                        egui::DragValue::new(&mut out_drag_val)
-                                            .range(0.0_f32..=3600.0_f32)
-                                            .speed(0.05)
-                                            .max_decimals(2)
-                                            .custom_formatter(|v, _| {
-                                                if v.is_infinite() {
-                                                    "end".to_string()
-                                                } else {
-                                                    format!("{v:.2}")
-                                                }
-                                            }),
-                                    );
-                                    out_edit_display = out_drag_val;
-                                    if (in_resp.drag_stopped() || in_resp.lost_focus())
-                                        || (out_resp.drag_stopped() || out_resp.lost_focus())
-                                    {
-                                        let new_in = in_edit.max(0.0);
-                                        let new_out = if out_drag_val.is_finite() {
-                                            out_drag_val
-                                        } else {
-                                            f32::INFINITY
-                                        };
-                                        let in_changed = (new_in - cur_clip_in).abs() > 1e-4;
-                                        let out_changed = !((new_out.is_infinite()
-                                            && cur_clip_out.is_infinite())
-                                            || (new_out - cur_clip_out).abs() < 1e-4);
-                                        let valid = new_in >= 0.0 && new_out > new_in;
-                                        if (in_changed || out_changed) && valid {
-                                            st.pending_mutations.push(
-                                                project.set_video_clip_range_mutation(
-                                                    layer_idx, new_in, new_out,
-                                                ),
-                                            );
-                                            st.pending_video_controls.push((
-                                                layer_idx,
-                                                crate::video_layer::VideoControl::SetClipRange {
-                                                    clip_in: new_in,
-                                                    clip_out: new_out,
-                                                },
-                                            ));
-                                            dispatched = true;
-                                        }
-                                    }
-                                });
-                                let _ = dispatched;
-
-                                // P1.4.4 — BPM-lock toggle. When on, the
-                                // per-frame dispatch loop in `app.rs`
-                                // computes effective speed as
-                                // `manual_speed × (current_bpm / 120)`
-                                // and sends `VideoControl::SetSpeed` on
-                                // BPM change. The schema field is
-                                // toggled here; the dispatch lives in
-                                // `app.rs`.
-                                ui.add_space(2.0);
-                                let mut bpm_edit = cur_bpm_lock;
-                                if ui
-                                    .checkbox(
-                                        &mut bpm_edit,
-                                        "BPM-lock (scale speed with clock BPM, 120 = identity)",
-                                    )
-                                    .changed()
-                                {
-                                    st.pending_mutations.push(
-                                        project.set_video_bpm_lock_mutation(layer_idx, bpm_edit),
-                                    );
-                                    // No VideoControl on toggle — the
-                                    // per-frame loop dispatches SetSpeed
-                                    // on next BPM tick.
-                                }
-                            });
-
-                        ui.add_space(4.0);
-                    }
-
-                    // --------------------------------------------------------
-                    // T3.13 + T3.14 — Effect chain editor (includes modulator picker)
-                    // (P4.6.1: FX params moved above Transform for FxLayer layers)
-                    // --------------------------------------------------------
-                    egui::CollapsingHeader::new("Effect chain")
-                        .id_salt(HDR_EFFECT_CHAIN)
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            // T3.21 — domain-term glossary label at the section top.
-                            glossary_label(ui, GlossaryTerm::Effect);
-                            ui.add_space(4.0);
-                            show_effect_chain(ui, project, st, layer_idx);
-                        });
-
-                    ui.add_space(4.0);
-
-                    // --------------------------------------------------------
-                    // P4.6.2 — "Advanced" disclosure for raw layer params
-                    // (warp mesh, mask polygon controls, placement).
-                    //
-                    // Collapsed by default for FxLayer (the operator arrived
-                    // via the wizard and the FX params card is the primary
-                    // surface). Expanded by default for all other layer kinds
-                    // (Image, Video, SVG) to preserve pre-P4.6 UX.
-                    // --------------------------------------------------------
-                    {
-                        let is_fx_layer =
-                            matches!(project.layers[layer_idx].kind, LayerKind::FxLayer { .. });
-                        egui::CollapsingHeader::new("Advanced")
-                            .id_salt("p462_advanced")
-                            .default_open(!is_fx_layer)
-                            .show(ui, |ui| {
-                                // Placement / Warp summary (P1.UX).
-                                egui::CollapsingHeader::new("Placement")
-                                    .id_salt(HDR_PLACEMENT)
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        show_placement_section(ui, project, layer_idx);
-                                    });
-
-                                ui.add_space(4.0);
-
-                                // Mapping: mesh rows/cols + mask feather (T3.15).
-                                egui::CollapsingHeader::new("Mapping")
-                                    .id_salt(HDR_MAPPING)
-                                    .default_open(false)
-                                    .show(ui, |ui| {
-                                        glossary_label(ui, GlossaryTerm::Warp);
-                                        ui.add_space(4.0);
-                                        show_layer_mapping(ui, project, st, layer_idx);
-                                    });
-                            });
-                    }
-                });
-
-            ui.add_space(4.0);
-
-            // ----------------------------------------------------------------
-            // 3. Project — output_windowed + project file save/load (T3.11)
-            // ----------------------------------------------------------------
-            egui::CollapsingHeader::new(section_header("Project"))
-                .id_salt(HDR_PROJECT)
-                .default_open(false)
-                .show(ui, |ui| {
-                    show_project_section(ui, project, st, monitor_names);
-                });
-
-            ui.add_space(4.0);
-
-            // ----------------------------------------------------------------
-            // 4. OSC bindings summary (P0.2.4, W2.4)
-            //
-            // Read-only walk of every `Modulator::OscBound` in the
-            // project. Add / unbind happens through the parameter-row
-            // picker (P0.2.3a-c); this surface is the operator's
-            // single-page overview of "what's wired to OSC right now".
-            // ----------------------------------------------------------------
-            egui::CollapsingHeader::new(section_header("OSC bindings"))
-                .id_salt("rmap_osc_bindings_summary")
-                .default_open(false)
-                .show(ui, |ui| {
-                    show_osc_bindings_summary(ui, project);
-                });
-
-            ui.add_space(4.0);
-
-            // ----------------------------------------------------------------
-            // 5. Diagnostics stub (T3.11) + P0.3.2 dropped-frames counter
-            // ----------------------------------------------------------------
-            egui::CollapsingHeader::new(section_header("Diagnostics"))
-                .id_salt(HDR_DIAGNOSTICS)
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.label("Audit findings and re-runnable checks will appear here.");
-                    // P0.3.2 + P1.6.1 — aggregate dropped-frame counter
-                    // combining audio (cpal callback overflow) and texture-
-                    // upload (video / NDI producer overflow). P0.3.2 wired
-                    // audio; P1.6.1 closes the deferred texture-upload half
-                    // now that the video worker produces frames.
-                    //
-                    // The two counters are summed because the operator's
-                    // concern is "is the renderer dropping work?", not which
-                    // producer. A breakdown is logged via `tracing` already;
-                    // showing the split inline would compete for visual
-                    // weight in the diagnostics row.
-                    let audio_dropped = crate::modulators::audio::dropped_count();
-                    let total_dropped = audio_dropped.saturating_add(texture_upload_dropped);
-                    ui.horizontal(|ui| {
-                        crate::windows::glossary::glossary_label(
-                            ui,
-                            crate::windows::glossary::GlossaryTerm::DroppedFrames,
-                        );
-                        if total_dropped == 0 {
-                            ui.weak("0");
-                        } else {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(0xc0, 0x80, 0x40),
-                                format!("{total_dropped}"),
-                            )
-                            .on_hover_text(format!(
-                                "audio: {audio_dropped} · texture-upload: \
-                                 {texture_upload_dropped}",
-                            ));
-                        }
-                    });
-
-                    // P5.9.1 — DMX activity LED.
-                    // P5.9.2 — Art-Net packet-rate badge.
-                    #[cfg(feature = "lighting")]
-                    {
-                        ui.horizontal(|ui| {
-                            // Activity LED: green when active, grey otherwise.
-                            let led_color = if dmx_active {
-                                egui::Color32::from_rgb(0x40, 0xc0, 0x40) // green
-                            } else {
-                                egui::Color32::from_rgb(0x60, 0x60, 0x60) // grey
-                            };
-                            // Small circle LED.
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 4.0, led_color);
-                            let rate_text = format!("DMX: {} pkt/s", dmx_packet_rate);
-                            ui.label(&rate_text).on_hover_text(if dmx_active {
-                                "DMX Art-Net output active"
-                            } else {
-                                "DMX Art-Net output inactive"
-                            });
-                        });
-                    }
-                });
+    // P5.9.1 — DMX activity LED.
+    // P5.9.2 — Art-Net packet-rate badge.
+    #[cfg(feature = "lighting")]
+    {
+        ui.horizontal(|ui| {
+            // Activity LED: green when active, grey otherwise.
+            let led_color = if dmx_active {
+                egui::Color32::from_rgb(0x40, 0xc0, 0x40) // green
+            } else {
+                egui::Color32::from_rgb(0x60, 0x60, 0x60) // grey
+            };
+            // Small circle LED.
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().circle_filled(rect.center(), 4.0, led_color);
+            let rate_text = format!("DMX: {} pkt/s", dmx_packet_rate);
+            ui.label(&rate_text).on_hover_text(if dmx_active {
+                "DMX Art-Net output active"
+            } else {
+                "DMX Art-Net output inactive"
+            });
         });
-
-    ControlPanelAction::None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,7 +1273,7 @@ fn override_row(
 // ---------------------------------------------------------------------------
 // Project sub-section body (T3.11)
 // ---------------------------------------------------------------------------
-fn show_project_section(
+pub(crate) fn show_project_section(
     ui: &mut Ui,
     project: &mut Project,
     st: &mut ControlPanelState,
@@ -1545,7 +1399,7 @@ fn blend_label(m: BlendMode) -> &'static str {
 /// Read-only for v0.4. Operators add / unbind via the parameter-row
 /// picker (P0.2.3a-c). Inline editing of the address + a port-config
 /// row + a "+ Add binding" button can land in a follow-up commit.
-fn show_osc_bindings_summary(ui: &mut Ui, project: &Project) {
+pub(crate) fn show_osc_bindings_summary(ui: &mut Ui, project: &Project) {
     let mut any_binding = false;
 
     for (layer_idx, layer) in project.layers.iter().enumerate() {
@@ -1686,16 +1540,19 @@ mod tests {
     /// T3.18 — pin the id_source constants so a rename of the label text
     /// doesn't silently break egui's open/closed persistence (which is keyed
     /// off the id, not the display string).
+    ///
+    /// 007-T0.5 dropped the six top-level ids along with the window they
+    /// titled; the per-layer sub-section ids below are the ones an operator
+    /// still has open/closed state for.
     #[test]
     fn section_id_sources_are_stable() {
-        assert_eq!(SCROLL_ID, "adv_scroll");
-        assert_eq!(HDR_MASTER, "adv_master");
-        assert_eq!(HDR_SELECTED_LAYER, "adv_selected_layer");
         assert_eq!(HDR_EFFECT_CHAIN, "adv_effect_chain");
         assert_eq!(HDR_BLEND_MODE, "adv_blend_mode");
         assert_eq!(HDR_MAPPING, "adv_mapping");
-        assert_eq!(HDR_PROJECT, "adv_project");
-        assert_eq!(HDR_DIAGNOSTICS, "adv_diagnostics");
-        assert_eq!(HDR_DISPLAY_OUTPUT, "adv_display_output");
+        assert_eq!(HDR_TRANSFORM, "adv_transform");
+        assert_eq!(HDR_PLACEMENT, "adv_placement");
+        assert_eq!(HDR_VIDEO, "adv_video");
+        assert_eq!(HDR_TREATMENT, "adv_treatment");
+        assert_eq!(HDR_SOURCE_FIT, "adv_source_fit");
     }
 }

@@ -1,0 +1,151 @@
+//! 007-T0.5 — [`StageOverlay`]: everything drawn on, or grabbed inside, the
+//! output frame.
+//!
+//! An overlay is the stage's plug-in point. It gets the frame rect and the
+//! read-only [`StageCx`] for painting, and the full [`SectionCx`] for input so
+//! it can push mutations and change the selection. Two rules make them
+//! composable:
+//!
+//! * **Paint is read-only.** `paint` takes `&self` and `&StageCx`; an overlay
+//!   that needs to change something does it in `input`, next frame's paint
+//!   reflects it. Painting and mutating in one pass is how the v3 canvas ended
+//!   up drawing every layer's mask every frame regardless of mode (006 §B3).
+//! * **Input is first-come.** Overlays are offered input in reverse
+//!   registration order and the first one returning `true` consumes the
+//!   gesture. Register specific grabs (a warp handle, a fixture corner) after
+//!   general ones (layer body drag).
+
+use egui::{Painter, Rect, Response};
+
+use crate::project::schema::Project;
+use crate::ui::{SectionCx, Selection};
+use crate::windows::scene_editor::{self, EditMode, SceneEditorState};
+
+/// Read-only view of the stage, for the paint pass.
+pub struct StageCx<'a> {
+    pub project: &'a Project,
+    /// Session state the pre-007 painters read (drag in flight, previous mode).
+    pub scene: &'a SceneEditorState,
+    pub selection: Selection,
+    pub mode: EditMode,
+    /// Stage zoom / pan, for overlays that need to scale their hit radius or
+    /// handle size with the view (007-T3.3's zoom-aware warp handles).
+    #[allow(dead_code)]
+    pub zoom: f32,
+    #[allow(dead_code)]
+    pub pan: egui::Vec2,
+}
+
+/// One drawable / grabbable layer of the stage.
+pub trait StageOverlay {
+    /// Stable identifier (egui id-salts, logs).
+    #[allow(dead_code)] // read once overlays own egui widgets / get logged (T1.4+)
+    fn id(&self) -> &'static str;
+
+    /// Whether this overlay participates at all, given the mode and selection.
+    /// Returning `false` skips both paint and input.
+    fn active(&self, mode: EditMode, sel: &Selection) -> bool;
+
+    /// Draw. Must not mutate anything.
+    fn paint(&self, painter: &Painter, frame: Rect, cx: &StageCx);
+
+    /// Handle pointer input. Return `true` to consume the gesture and stop
+    /// overlays below from seeing it.
+    fn input(&mut self, resp: &Response, frame: Rect, cx: &mut SectionCx) -> bool;
+}
+
+// ---------------------------------------------------------------------------
+// Placeholder overlays — thin wrappers over the pre-007 painters.
+// ---------------------------------------------------------------------------
+
+/// Per-layer coloured bounding boxes; the selected layer gets a thicker
+/// stroke. 007-T1.4 replaces the palette with "selected in accent, everything
+/// else ghosted at 25 %" per spec §3.2.
+pub struct LayerOutlines;
+
+impl StageOverlay for LayerOutlines {
+    fn id(&self) -> &'static str {
+        "layer_outlines"
+    }
+    fn active(&self, _mode: EditMode, _sel: &Selection) -> bool {
+        true
+    }
+    fn paint(&self, painter: &Painter, frame: Rect, cx: &StageCx) {
+        scene_editor::paint_layer_outlines(cx.project, cx.scene, painter, frame);
+    }
+    fn input(&mut self, _resp: &Response, _frame: Rect, _cx: &mut SectionCx) -> bool {
+        false
+    }
+}
+
+/// Mask polygons + vertices. Today this paints **every** layer's mask every
+/// frame — 006 §B3's "polygon soup". Preserved verbatim here so T0.5 changes
+/// no pixels; 007-T1.4 gates it on selection / Mask mode.
+pub struct MaskOverlay;
+
+impl StageOverlay for MaskOverlay {
+    fn id(&self) -> &'static str {
+        "mask"
+    }
+    fn active(&self, _mode: EditMode, _sel: &Selection) -> bool {
+        true
+    }
+    fn paint(&self, painter: &Painter, frame: Rect, cx: &StageCx) {
+        scene_editor::paint_mask_overlays(cx.project, cx.scene, painter, frame);
+    }
+    fn input(&mut self, _resp: &Response, _frame: Rect, _cx: &mut SectionCx) -> bool {
+        false
+    }
+}
+
+/// Warp grid + corner handles + the magnetic-snap indicator, for the selected
+/// layer. Warp mode only, so other layers' grids never clutter the frame.
+pub struct WarpGrid;
+
+impl StageOverlay for WarpGrid {
+    fn id(&self) -> &'static str {
+        "warp_grid"
+    }
+    fn active(&self, mode: EditMode, _sel: &Selection) -> bool {
+        mode == EditMode::Warp
+    }
+    fn paint(&self, painter: &Painter, frame: Rect, cx: &StageCx) {
+        if let Some(idx) = cx.selection.layer_index() {
+            scene_editor::paint_warp_grid_overlay(cx.project, idx, cx.scene, painter, frame);
+        }
+        scene_editor::paint_warp_snap_indicator(cx.project, cx.scene, painter, frame);
+    }
+    fn input(&mut self, _resp: &Response, _frame: Rect, _cx: &mut SectionCx) -> bool {
+        false
+    }
+}
+
+/// Direct manipulation: click to select, drag to move / scale / rotate, drag a
+/// warp corner or mask vertex. Wraps `scene_editor::handle_scene_input`, which
+/// owns the drag-session state machine and emits a mutation on drag-stop.
+///
+/// Registered last so it is offered input *first* — it is the overlay that
+/// knows which sub-object the pointer is over.
+pub struct SceneInput;
+
+impl StageOverlay for SceneInput {
+    fn id(&self) -> &'static str {
+        "scene_input"
+    }
+    fn active(&self, _mode: EditMode, _sel: &Selection) -> bool {
+        true
+    }
+    fn paint(&self, _painter: &Painter, _frame: Rect, _cx: &StageCx) {}
+    fn input(&mut self, resp: &Response, frame: Rect, cx: &mut SectionCx) -> bool {
+        let (pointer, modifiers) = resp.ctx.input(|i| (i.pointer.hover_pos(), i.modifiers));
+        let emitted =
+            scene_editor::handle_scene_input(resp, cx.project, cx.scene, frame, pointer, modifiers);
+        // Keep the frame-local snapshot in step with what the drag just did,
+        // so the inspector rendered later this frame sees the same selection.
+        cx.selection = cx.scene.selected;
+        if let Some(m) = emitted {
+            cx.push_mutation(m);
+        }
+        false
+    }
+}

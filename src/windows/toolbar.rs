@@ -2,7 +2,7 @@
 //!
 //! Left side: project-name placeholder + Undo / Redo buttons (disabled when
 //! stacks are empty). Right side: Warp toggle (flips `EditMode` between Layer
-//! and Warp), Controls window toggle (binds to `st.controls_open`), and a
+//! and Warp), the output chip (selects `Selection::Output(0)`), and a
 //! Go-live stub (Phase 4 wires the fullscreen transition).
 //!
 //! Returns `Some(ControlPanelAction)` when the operator triggers Undo or Redo;
@@ -46,10 +46,12 @@ pub fn flip_warp(mode: EditMode) -> EditMode {
 /// Render the top-of-canvas toolbar and return any undo/redo action that was
 /// requested. Warp / Advanced / Go-live interactions write directly into `scene`
 /// and `st` rather than going through `ControlPanelAction`.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     project: &Project,
     st: &mut ControlPanelState,
+    ui_state: &mut crate::ui::UiState,
     scene: &mut SceneEditorState,
     inputs: &ControlPanelInputs,
 ) -> Option<ControlPanelAction> {
@@ -372,21 +374,26 @@ pub fn show(
             }
             ui.add_space(8.0);
 
-            // P1.UX — renamed from "Advanced". The window now floats
-            // over the canvas (glossary-style) and contains every
-            // per-layer + project-level control, so "Advanced"
-            // (which read as "expert-only") no longer fit.
-            ui.toggle_value(&mut st.controls_open, "Controls");
-            ui.add_space(8.0);
-
-            // P0.7.5 — Output panel toggle. The minimum-viable "Output
-            // mode pill": opens `OutputPanel` (P0.8.1) as a peer right-side
-            // SidePanel. Advanced's per-output sections are skipped while
-            // this is open (mutual exclusion avoids duplicate egui IDs and
-            // matches the spec's mode-pill semantic). Always shown — the
-            // schema invariant guarantees `output_targets.len() >= 1`.
+            // 007-T0.5 — the "Controls" toggle is gone: the inspector is
+            // the Controls window, docked and always present. The "Output"
+            // toggle is gone too — output settings are what the inspector
+            // shows when an output is selected, so this is a *selection*
+            // chip, not a panel toggle (spec §3.2: the top bar contains no
+            // panel toggles). 007-T1.1 turns it into one chip per output
+            // with a live-state dot.
             {
-                ui.toggle_value(&mut st.output_panel_open, "Output");
+                let is_output_selected = matches!(scene.selected, crate::ui::Selection::Output(_));
+                if ui
+                    .selectable_label(is_output_selected, "Output")
+                    .on_hover_text("Show output settings in the inspector")
+                    .clicked()
+                {
+                    scene.selected = if is_output_selected {
+                        crate::ui::Selection::None
+                    } else {
+                        crate::ui::Selection::Output(0)
+                    };
+                }
                 ui.add_space(8.0);
             }
 
@@ -401,7 +408,7 @@ pub fn show(
             // in the default browser via `std::process::Command`.
             {
                 ui.add_space(4.0);
-                ui.toggle_value(&mut st.glossary_open, "Glossary");
+                ui.toggle_value(&mut ui_state.glossary_open, "Glossary");
                 if ui
                     .button("?")
                     .on_hover_text("Open rmap help in browser")

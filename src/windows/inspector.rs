@@ -1,53 +1,35 @@
-//! 003-T3.3 — Selection-driven right-edge inspector panel.
+//! 003-T3.3 + 007-T0.5 — sub-object read-outs for the selected warp corner
+//! or mask vertex.
 //!
-//! Appears when `scene_editor.selected.is_some()`. Branch on
-//! `Selection` variant to show context-appropriate controls:
+//! Pre-007 this was a floating "Selection details" `egui::Window` that popped
+//! over the canvas the moment you clicked a vertex. It is now a *body*,
+//! mounted by `ui::inspector::legacy::LegacySelectionDetails` at the top of
+//! the docked inspector — same content, no window, no canvas jump. 007-T1.3
+//! folds it into the real `geometry.rs` / `mask.rs` sections and deletes this
+//! file.
 //!
-//! - `Layer(idx)` — translate / scale / rotate / opacity + mapping sub-section.
-//! - `WarpCorner { warp, r, c }` — read-only coords + "Reset this corner" button.
-//! - `MaskVertex { warp, idx }` — read-only coords (editing is via canvas drag).
-//! - `SourceRect { .. }` — tombstone label (schema v4 removed this variant).
+//! - `WarpCorner` — read-only coords + **Reset this corner**.
+//! - `MaskVertex` — read-only coords (editing is a canvas drag).
 //!
-//! Esc anywhere inside the panel clears the selection.
+//! Every other `Selection` variant renders nothing: the caller filters, and a
+//! catch-all early return keeps a future re-routing from duplicating controls
+//! that live in a different section.
 
 use egui::Ui;
 
 use crate::project::schema::Project;
+use crate::ui::Selection;
 use crate::windows::control_panel::ControlPanelState;
-use crate::windows::scene_editor::{SceneEditorState, Selection};
 
-/// Render the right-edge inspector panel.
-/// Called from `control_panel::show` when `scene.selected.is_some()`.
-pub fn show(
-    ui: &mut Ui,
-    project: &mut Project,
-    st: &mut ControlPanelState,
-    scene: &mut SceneEditorState,
-) {
-    // Esc clears selection and returns early — nothing else should render.
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        scene.selected = None;
-        return;
-    }
-
-    let Some(selection) = scene.selected else {
-        return;
-    };
-
+/// Render the sub-object read-out for `selection`.
+pub fn show(ui: &mut Ui, project: &mut Project, st: &mut ControlPanelState, selection: Selection) {
     match selection {
-        // P1.UX: Layer-selection controls (Position / Scale / Rotate /
-        // Opacity / Placement) moved to the Advanced panel's
-        // "Selected layer" section to eliminate the double-column
-        // right rail. The mount site in `control_panel` no longer
-        // creates this inspector for Layer selections; we early-
-        // return defensively so a future re-routing can't accidentally
-        // duplicate the controls.
-        Selection::Layer(_) => {}
-        Selection::WarpCorner { warp, r, c } => show_warp_corner(ui, project, st, warp, r, c),
-        Selection::MaskVertex { warp, idx } => show_mask_vertex(ui, project, warp, idx),
-        Selection::SourceRect { .. } => {
-            ui.label("source_rect was removed in schema v4");
-        }
+        Selection::WarpCorner {
+            layer,
+            corner: (r, c),
+        } => show_warp_corner(ui, project, st, layer, r, c),
+        Selection::MaskVertex { layer, vertex } => show_mask_vertex(ui, project, layer, vertex),
+        _ => {}
     }
 }
 
@@ -150,17 +132,19 @@ mod tests {
         }
     }
 
-    /// The `Selection::WarpCorner` variant carries the expected warp/r/c.
+    /// The `Selection::WarpCorner` variant carries the expected layer + (r, c).
     #[test]
     fn selection_warp_corner_variant() {
         let sel = Selection::WarpCorner {
-            warp: 2,
-            r: 1,
-            c: 0,
+            layer: 2,
+            corner: (1, 0),
         };
         match sel {
-            Selection::WarpCorner { warp, r, c } => {
-                assert_eq!(warp, 2);
+            Selection::WarpCorner {
+                layer,
+                corner: (r, c),
+            } => {
+                assert_eq!(layer, 2);
                 assert_eq!(r, 1);
                 assert_eq!(c, 0);
             }
@@ -171,11 +155,14 @@ mod tests {
     /// `Selection::MaskVertex` round-trips.
     #[test]
     fn selection_mask_vertex_variant() {
-        let sel = Selection::MaskVertex { warp: 1, idx: 3 };
+        let sel = Selection::MaskVertex {
+            layer: 1,
+            vertex: 3,
+        };
         match sel {
-            Selection::MaskVertex { warp, idx } => {
-                assert_eq!(warp, 1);
-                assert_eq!(idx, 3);
+            Selection::MaskVertex { layer, vertex } => {
+                assert_eq!(layer, 1);
+                assert_eq!(vertex, 3);
             }
             _ => panic!("expected Selection::MaskVertex"),
         }

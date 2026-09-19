@@ -1,0 +1,228 @@
+//! 007-T0.5 — the workspace shell: regions, registries, one selection.
+//!
+//! This module is the *frame*; the things you see in it are **sections** and
+//! **overlays** that register themselves. The point of the split is the
+//! extensibility contract in `specs/007-ui-overhaul.md` §10: a new capability
+//! must be reachable without editing the shell.
+//!
+//! # How to add a surface (≤ 2 files, every time)
+//!
+//! | You want | File 1 (new) | File 2 (one line) |
+//! |---|---|---|
+//! | An inspector section | `ui/inspector/<name>.rs` — `impl InspectorSection` | `ui/inspector/registry.rs` |
+//! | A browser section | `ui/browser/<name>.rs` — `impl BrowserSection` | `ui/browser/registry.rs` |
+//! | A stage overlay | `ui/stage/<name>.rs` — `impl StageOverlay` | `ui/stage/mod.rs`'s `overlays()` |
+//!
+//! Nothing else moves. You do not touch `shell.rs`, `app.rs`, `UiState` or
+//! `UiAction` unless your surface needs a genuinely new *session* capability —
+//! and then the compiler tells you, because `UiAction`'s dispatch match in
+//! `app.rs` is exhaustive.
+//!
+//! ```ignore
+//! // ui/inspector/fixture.rs
+//! pub struct FixtureSection;
+//! impl InspectorSection for FixtureSection {
+//!     fn id(&self) -> &'static str { "fixture" }
+//!     fn title(&self) -> &str { "Fixture" }
+//!     fn applies(&self, sel: &Selection, _p: &Project) -> bool {
+//!         matches!(sel, Selection::Fixture(_))
+//!     }
+//!     fn show(&mut self, ui: &mut egui::Ui, cx: &mut SectionCx) { /* rows */ }
+//! }
+//! // ui/inspector/registry.rs — the one line
+//! Box::new(super::fixture::FixtureSection),
+//! ```
+//!
+//! # Regions (spec §3.2)
+//!
+//! ```text
+//! ┌ TOP BAR ── toolbar::show ─────────────────────────────────────────────┐
+//! ├ BROWSER ─┬─ STAGE ───────────────────────────────┬─ INSPECTOR ────────┤
+//! │ registry │  letterboxed output frame + overlays  │ registry, filtered │
+//! │ 200–280  │  fit_rect(avail, output, zoom, pan)   │ by Selection       │
+//! │          │                                       │ 340–440 / 36 rail  │
+//! ├ BOTTOM ── cue strip · audio bands · show-day strip ───────────────────┤
+//! ```
+//!
+//! The inspector is **always present** — collapsible to a 36 px rail, never
+//! closable. 006 §B4's finding was that the primary work surface sat behind a
+//! toggle; a panel you can hide is a panel you will lose.
+//!
+//! # State: what lives where
+//!
+//! * [`Selection`] — *what the operator is working on*. One value, read and
+//!   written by all three regions. See `selection.rs`.
+//! * [`UiState`] — *how the workspace is arranged*: workspace, panel widths,
+//!   stage zoom/pan, which cue is armed. Session-only, never serialised,
+//!   never undoable.
+//! * `Project` — *the show*. Only ever changed through a `Mutation` pushed on
+//!   `SectionCx::push_mutation`, so `⌘Z` works by construction.
+//! * `EditingState` (app.rs) — GPU, windows, threads. The UI cannot touch it;
+//!   it asks with a [`UiAction`].
+
+pub mod action;
+pub mod browser;
+pub mod inspector;
+pub mod primitives;
+pub mod selection;
+pub mod shell;
+pub mod stage;
+
+pub use action::UiAction;
+pub use inspector::SectionCx;
+pub use selection::Selection;
+
+/// The two **spaces** of spec §3.1. Same window, different layout — not a
+/// different app state and not a fullscreen toggle (that is `GoLive`).
+///
+/// `Build` is everything: browser, stage with editing overlays, inspector.
+/// `Perform` swaps the layout for running the show — cue rows, a dominant GO,
+/// Blackout / Freeze, meters, a live output thumbnail, and no editing
+/// affordances at all. Landing in 007-T4.1; declared here so the toggle,
+/// the `L` key and `UiAction::SetWorkspace` have a type to name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Workspace {
+    #[default]
+    Build,
+    /// Constructed by the top bar's `Perform ▶` button and the `L` key in
+    /// 007-T4.1; until then it is only matched, never built.
+    #[allow(dead_code)]
+    Perform,
+}
+
+impl Workspace {
+    #[allow(dead_code)] // read by the top-bar toggle + `L` key (T1.1 / T4.1)
+    pub fn label(self) -> &'static str {
+        match self {
+            Workspace::Build => "Build",
+            Workspace::Perform => "Perform",
+        }
+    }
+}
+
+/// Session-only UI arrangement state.
+///
+/// Everything here answers "how is the workspace laid out right now", never
+/// "what is in the show". Nothing in this struct is serialised, snapshotted
+/// into a cue, or pushed onto the undo stack — if a field would need to
+/// survive a save, it belongs in `Project` behind a `Mutation` instead.
+///
+/// Consolidated in 007-T0.5 from the flags that had accumulated on
+/// `ControlPanelState` (006 §B4: "a grab-bag of booleans next to three
+/// pending-work queues and two caches").
+pub struct UiState {
+    /// Build ↔ Perform (spec §3.1).
+    pub workspace: Workspace,
+
+    // ── Panels ─────────────────────────────────────────────────────────
+    /// Inspector collapsed to a 36 px rail. It is never *closed* — §3.2.
+    pub inspector_collapsed: bool,
+    /// Live browser width in points; clamped to 200–280 by the shell.
+    pub browser_width: f32,
+    /// Live inspector width in points; clamped to 340–440 by the shell.
+    pub inspector_width: f32,
+
+    // ── Stage ──────────────────────────────────────────────────────────
+    /// Stage zoom factor. 1.0 = the output frame fits the viewport.
+    pub zoom: f32,
+    /// Stage pan offset in screen points, applied to the frame centre.
+    pub pan: egui::Vec2,
+
+    // ── Cues ───────────────────────────────────────────────────────────
+    /// Which cue the inspector/detail panel is editing.
+    pub selected_cue: Option<usize>,
+    /// Which cue `Space` / GO will fire next (spec §3.2 perform bar, T1.6).
+    /// A cue list without "what fires next" is a thumbnail gallery (006 §B6).
+    pub next_cue: Option<usize>,
+
+    // ── Misc surfaces ──────────────────────────────────────────────────
+    /// In-app Glossary window visible. Becomes a `?` hover on section
+    /// headers in T4.3; the window survives until then.
+    pub glossary_open: bool,
+    /// Audio-bands strip expanded (80 px) vs collapsed (36 px).
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
+    pub audio_bands_expanded: bool,
+    /// Look-chain A/B compare: bypass the whole per-layer chain.
+    pub ab_compare: bool,
+    /// Look-chain master-detail: which `(layer, node)` row is open.
+    pub effect_detail_open: Option<(usize, usize)>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            workspace: Workspace::default(),
+            inspector_collapsed: false,
+            browser_width: 240.0,
+            inspector_width: 380.0,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+            selected_cue: None,
+            next_cue: None,
+            glossary_open: false,
+            audio_bands_expanded: false,
+            ab_compare: false,
+            effect_detail_open: None,
+        }
+    }
+}
+
+impl UiState {
+    /// Reset stage zoom + pan so the output frame fits the viewport (`⌘0`).
+    pub fn fit_stage(&mut self) {
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
+    }
+
+    /// Multiply the stage zoom, clamped to a range where the frame stays
+    /// findable (`⌘=` / `⌘-`).
+    pub fn zoom_stage(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(0.25, 8.0);
+    }
+}
+
+// ── Region size constraints (spec §3.2) ────────────────────────────────
+
+pub const BROWSER_MIN_W: f32 = 200.0;
+pub const BROWSER_MAX_W: f32 = 280.0;
+pub const INSPECTOR_MIN_W: f32 = 340.0;
+pub const INSPECTOR_MAX_W: f32 = 440.0;
+/// Width of the collapsed inspector rail — wide enough for the expand
+/// chevron and nothing else.
+pub const INSPECTOR_RAIL_W: f32 = 36.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_ui_state_is_a_fitted_build_workspace() {
+        let st = UiState::default();
+        assert_eq!(st.workspace, Workspace::Build);
+        assert!(
+            !st.inspector_collapsed,
+            "inspector is never closed by default"
+        );
+        assert_eq!(st.zoom, 1.0);
+        assert_eq!(st.pan, egui::Vec2::ZERO);
+        assert!(st.browser_width >= BROWSER_MIN_W && st.browser_width <= BROWSER_MAX_W);
+        assert!(st.inspector_width >= INSPECTOR_MIN_W && st.inspector_width <= INSPECTOR_MAX_W);
+    }
+
+    #[test]
+    fn zoom_is_clamped_and_fit_resets() {
+        let mut st = UiState::default();
+        for _ in 0..20 {
+            st.zoom_stage(2.0);
+        }
+        assert_eq!(st.zoom, 8.0, "zoom clamps at 8×");
+        for _ in 0..20 {
+            st.zoom_stage(0.5);
+        }
+        assert_eq!(st.zoom, 0.25, "zoom clamps at 0.25×");
+        st.pan = egui::vec2(120.0, -40.0);
+        st.fit_stage();
+        assert_eq!(st.zoom, 1.0);
+        assert_eq!(st.pan, egui::Vec2::ZERO);
+    }
+}
