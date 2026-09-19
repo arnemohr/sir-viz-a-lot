@@ -433,6 +433,10 @@ fn apply_key_action(action: KeyAction, cx: &mut SectionCx, ctx: &egui::Context, 
             }
         }
         KeyAction::FireNextCue => cx.act(UiAction::FireNextCue),
+        // 007-T4.5c — `⇧Space`. Same command the top bar's `Tap` button emits.
+        KeyAction::TapTempo => cx.act(UiAction::EmitCommand(Command::TapTempo(
+            crate::clock::TapSource::Keyboard,
+        ))),
         KeyAction::FireCue(n) => {
             if let Some(idx) = crate::ui::cues::fire_index_for_key(n, cx.project.cues.len()) {
                 cx.act(UiAction::EmitCommand(Command::SceneRecall(idx)));

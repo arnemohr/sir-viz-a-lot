@@ -57,18 +57,27 @@ perform-bar button and the mode pills call `response.surrender_focus()`
 right after `.clicked()`, so nothing stays focused to hijack the *next*
 `Space`/`Enter` a binding doesn't happen to claim that frame.
 
+## One cue pointer (007-T4.5c)
+
+`Space` is **GO on both windows**. It fires `UiState.next_cue` through
+`EditingState::fire_next_cue`, the same path the perform bar's GO button and
+the Perform space's cue rows use.
+
+Tap tempo is **`⇧Space`**. Before T4.5c, plain `Space` in the output window
+meant `Command::TapTempo`, which *also* fired `TransportState::armed_cue` —
+a second "what fires next" pointer competing with `UiState.next_cue`
+(007-T1.6). The two could disagree: clicking a cue tile moved `next_cue`
+only, so the transport's follow-chain fallback could auto-fire a different
+cue than the one the operator saw marked NEXT.
+
+`UiState.next_cue` is now the pointer. `transport.armed_cue` is kept as its
+mirror — every write goes through `EditingState::set_next_cue` — purely so
+`TransportState::tick`'s own scheduling (fire the armed cue when a Follow
+cue's hold expires and the chain is empty) still works, and still fires the
+cue the operator can see.
+
 ## What's *not* unified, on purpose
 
-- **`Space` in the output window** still means `Command::TapTempo`
-  (`controls/keyboard.rs`), which doubles as `CueGo` when
-  `TransportState::armed_cue` is set (P6.4.2) — an older "what fires next"
-  pointer than `UiState.next_cue` (007-T1.6). `resolve_winit` does resolve
-  plain `Space` to `KeyAction::FireNextCue` there too, but
-  `apply_output_window_key_action` declines it unconditionally, falling
-  back to the legacy TapTempo/CueGo path — picking one of the two live
-  cue-pointer systems silently is a product decision, not a keyboard-
-  plumbing one. The control window's `Space` (this table, via the perform
-  bar) already fires `next_cue`.
 - **Arrows / `Delete` / `⌫` / `Enter` from the output window** fall back to
   their pre-007-T1.10 meaning (`ArrowRight`/`ArrowLeft`/`Backspace` →
   `CueArmNext`/`CueArmPrev`/`CueBackStep`, `controls/keyboard.rs`) whenever
@@ -89,6 +98,7 @@ right after `.clicked()`, so nothing stays focused to hijack the *next*
 | `R` | `SetMode(Rig)` | Build | Rig mode |
 | `Esc` | `Escape` | Both | Cancel draw → cancel learn → deselect → Layer mode. Never quits. |
 | `Space` | `FireNextCue` | Both | GO — fire the next cue |
+| `⇧Space` | `TapTempo` | Both | Tap tempo |
 | `B` | `Blackout` | Both | Blackout |
 | `F` | `Freeze` | Both | Freeze |
 | `T` | `TestPattern` | Both | Cycle test pattern |
@@ -170,7 +180,7 @@ would occupy disjoint modifier levels if `⌘O` is ever added.
 | `src/ui/keymap.rs` | The table (`BINDINGS`), pure `resolve`, `dispatch_egui` (control window, consumes matched keys), `resolve_winit` (output window). |
 | `src/ui/shell.rs` | `apply_key_action` — control-window application (`SectionCx`-based); called from `show`'s top-of-frame keyboard block. |
 | `src/app.rs` | `apply_output_window_key_action` — output-window application (`EditingState`-based); called from the `KeyboardInput` arm in `handle_editing_window_event`. |
-| `src/controls/keyboard.rs` | `KeyboardSource` — everything `ui::keymap` deliberately does not claim for the output window (`Space` TapTempo/CueGo, arrow-key cue-arm, Backspace cue-back-step). |
+| `src/controls/keyboard.rs` | `KeyboardSource` — everything `ui::keymap` deliberately does not claim for the output window (arrow-key cue-arm, Backspace cue-back-step). |
 | `src/ui/stage/mod.rs` | `handle_corner_nudge` — the nudge/coalescing state machine `KeyAction::Nudge` drives; `handle_stage_view_input` keeps only the continuous gestures outside the table (⌘+wheel zoom, space-drag/middle-drag pan). |
 | `src/ui/stage/mask_draw.rs` | `confirm_draw` — what `KeyAction::ConfirmDraw` (`Enter`) calls. |
 | `src/ui/topbar.rs` | `selection_for_mode` (`pub(crate)`, shared with `KeyAction::SetMode`'s application); `surrender_focus()` on mode pills / Undo / Redo / Build / Perform buttons. |

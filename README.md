@@ -75,7 +75,7 @@ One window, two spaces, five regions:
 ```
 
 - **Top bar** — file actions and undo/redo on the left; the four mode
-  pills in the middle; BPM, tap tempo, and the current cue on the right of
+  pills in the middle; BPM, tap tempo (`⇧Space`), and the current cue on the right of
   that; output status chips; **Perform ▶** at the far right. Never wraps.
 - **Browser** (left) — three sections: **Layers**, **Rig**, **Cues**. Each
   row shows a kind glyph and a name (double-click to rename); hovering
@@ -200,7 +200,7 @@ audio / osc / midi. Right-click the row's label to arm MIDI-learn directly.
    binding chip and choose **bpm**.
 4. Set `offset = 1.0`, `amp = 0.05`, `divisor = 1` — one full breath per
    beat, centred at scale 1.0, breathing ±5 %. Repeat for Scale Y.
-5. Tap tempo: press **Space** four times in time with the kick, or feed
+5. Tap tempo: press **⇧Space** four times in time with the kick, or feed
    in MIDI Clock from a DJ controller.
 
 Push `amp` higher for stronger pulses; raise `divisor` to slow it down.
@@ -227,7 +227,7 @@ row's **M** button) briefly to reset it.
    binding chip → **bpm**.
 3. Set `offset = 0.5`, `amp = 0.5`, and pick a divisor (`1` = every beat,
    `2` = half-time, `4` = once per bar).
-4. Tap tempo with **Space**, or sync to MIDI Clock.
+4. Tap tempo with **⇧Space**, or sync to MIDI Clock.
 
 **Watch out for:** strobing above ~3 Hz risks photosensitive reactions in
 a small fraction of the audience — keep the rate low, or lean on **B**
@@ -398,6 +398,7 @@ The dozen you'll actually use:
 | `V` `W` `M` `R` | Layer / Warp / Mask / Rig mode |
 | `Esc` | Cancel a draw or MIDI-learn, then deselect, then back to Layer mode — **never quits** |
 | `Space` | GO — fire the next cue |
+| `⇧Space` | Tap tempo |
 | `B` | Blackout (projector + Rig, same frame) |
 | `F` | Freeze |
 | `T` | Cycle the per-output test pattern |
@@ -419,9 +420,10 @@ Pick whichever you have; all of the below are always available.
 
 ### BPM tap tempo
 
-Press **Space** four times in time with the kick. The top bar's BPM
-readout shows the tempo and the tap source ("Space" / "MIDI" / "OSC"). A
-quantize setting can make cue fires wait for the next bar boundary.
+Press **⇧Space** four times in time with the kick (plain `Space` is GO).
+The top bar's BPM readout shows the tempo and the tap source ("Space" /
+"MIDI" / "OSC"). A quantize setting can make cue fires wait for the next
+bar boundary.
 
 ### MIDI controller
 

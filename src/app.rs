@@ -769,6 +769,23 @@ impl EditingState {
     /// (`apply_command`'s caller in the `RedrawRequested` handler) fires it
     /// later and calls `sync_next_cue_after_fire` itself, so nothing further
     /// happens here for that case.
+    /// 007-T4.5c — write **the** cue pointer.
+    ///
+    /// `UiState.next_cue` is the pointer every surface paints (browser rows,
+    /// cue-strip tiles, the Perform space's NEXT badge) and the one every GO
+    /// fires. `TransportState.armed_cue` is no longer a second, competing
+    /// answer to "what's next" — it is kept in lockstep here *only* because
+    /// `TransportState::tick` reads it for its own scheduling: when a Follow
+    /// cue's hold expires and the follow chain is empty, it fires the armed
+    /// cue. Letting the two drift meant the transport could auto-fire a cue
+    /// the operator could see was not the one marked NEXT.
+    ///
+    /// Every write to either field goes through here.
+    fn set_next_cue(&mut self, idx: Option<usize>) {
+        self.ui_state.next_cue = idx;
+        self.transport.armed_cue = idx;
+    }
+
     fn fire_next_cue(&mut self) -> SideEffect {
         let Some(idx) = self.ui_state.next_cue else {
             return SideEffect::None;
@@ -941,7 +958,9 @@ fn schedule_scene_recall(state: &mut EditingState, slot: usize) -> RecallOutcome
 /// `state.transport.fire_cue(fired_idx)` itself before this.
 fn sync_next_cue_after_fire(state: &mut EditingState, fired_idx: usize) {
     let len = state.project.cues.len();
-    state.ui_state.next_cue = crate::ui::cues::advance_next(Some(fired_idx), Some(fired_idx), len);
+    let next = crate::ui::cues::advance_next(Some(fired_idx), Some(fired_idx), len);
+    // 007-T4.5c — through `set_next_cue`, so `transport.armed_cue` follows.
+    state.set_next_cue(next);
 }
 
 /// Construct a `LayerConfig` from a path the operator dropped onto the
@@ -1098,53 +1117,35 @@ fn process_pending_cue(state: &mut EditingState) -> bool {
 fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
     match event {
         Command::TapTempo(source) => {
-            // P6.4.2 — Space / MIDI Note 60 dual role: TapTempo + CueGo.
-            // If a cue is armed in the transport, Space also fires CueGo.
-            // TapTempo fires regardless (the operator may tap tempo and go
-            // simultaneously; these are independent operations).
-            {
-                if let Some(armed) = state.transport.armed_cue {
-                    // Fire the armed cue via the transport go() path.
-                    let bpm = state.clock.bpm();
-                    if let Some(fire_idx) = state.transport.go(armed, &state.project.cues, bpm) {
-                        schedule_scene_recall(state, fire_idx);
-                        // 007-T1.6: mirror into the browser/strip pointer —
-                        // see `sync_next_cue_after_fire`'s doc comment.
-                        state.ui_state.next_cue = state.transport.armed_cue;
-                    }
-                }
-            }
+            // 007-T4.5c — tap tempo taps, full stop. It used to *also* fire
+            // `transport.armed_cue` ("Space has a dual role"), which is how
+            // the app ended up with two live cue pointers: `armed_cue` and
+            // `UiState.next_cue`. `Space` is GO on both windows now and tap
+            // tempo moved to `⇧Space`, so the dual role has nothing left to
+            // justify it — and an operator tapping a beat in does not expect
+            // the projector to change what it is showing.
             state.clock.tap(source);
             tracing::debug!(bpm = state.clock.bpm(), ?source, "tap tempo");
             SideEffect::None
         }
-        // P6.4.2 — explicit CueGo (e.g. from MIDI when logic in midi.rs
-        // emits it directly). Fires the armed cue with BPM quantize.
-        Command::CueGo => {
-            if let Some(armed) = state.transport.armed_cue {
-                let bpm = state.clock.bpm();
-                if let Some(fire_idx) = state.transport.go(armed, &state.project.cues, bpm) {
-                    schedule_scene_recall(state, fire_idx);
-                    state.ui_state.next_cue = state.transport.armed_cue;
-                }
-            }
-            SideEffect::None
-        }
+        // P6.4.2 — explicit CueGo (MIDI / OSC). 007-T4.5c routes it through
+        // the same one pointer every other GO uses.
+        Command::CueGo => state.fire_next_cue(),
         // P6.4.2 — arm navigation (no scene fire; just pointer movement).
         Command::CueArmNext => {
             state.transport.arm_next(state.project.cues.len());
-            state.ui_state.next_cue = state.transport.armed_cue;
+            state.set_next_cue(state.transport.armed_cue);
             SideEffect::None
         }
         Command::CueArmPrev => {
             state.transport.arm_prev();
-            state.ui_state.next_cue = state.transport.armed_cue;
+            state.set_next_cue(state.transport.armed_cue);
             SideEffect::None
         }
         Command::CueBackStep => {
             let cue_count = state.project.cues.len();
             state.transport.back_step(cue_count);
-            state.ui_state.next_cue = state.transport.armed_cue;
+            state.set_next_cue(state.transport.armed_cue);
             if let Some(fire_idx) = state.transport.current_cue {
                 schedule_scene_recall(state, fire_idx);
             }
@@ -5138,16 +5139,23 @@ fn apply_output_window_key_action(
             true
         }
         KeyAction::FireNextCue => {
-            // `resolve_winit` does resolve plain `Space` to this (the table
-            // has no window-specific carve-out — see `ui::keymap`'s module
-            // doc). Declining it here, unconditionally, is *where* the
-            // carve-out actually lives: the output window's `Space` keeps
-            // its existing TapTempo/CueGo dual role
-            // (`transport.armed_cue`, `state.keyboard`'s buffered path)
-            // rather than switching to `UiState.next_cue` — two different,
-            // still-live cue-pointer systems, and picking one silently
-            // would be a product decision, not a keyboard-plumbing one.
-            false
+            // 007-T4.5c — `Space` is GO on **both** windows. It used to be
+            // declined here so the output window's `Space` kept its older
+            // TapTempo/`transport.armed_cue` dual role; there is one cue
+            // pointer now (`UiState.next_cue`, see
+            // `EditingState::set_next_cue`), so the same `fire_next_cue`
+            // the perform bar's GO and the control window's `Space` call
+            // is simply the right thing here too.
+            let side = state.fire_next_cue();
+            if matches!(side, SideEffect::RebuildLayers) {
+                rebuild_layers_for_state(state);
+            }
+            true
+        }
+        KeyAction::TapTempo => {
+            // 007-T4.5c — `⇧Space`. Taps only; firing moved to `Space`.
+            let _ = apply_command(state, Command::TapTempo(crate::clock::TapSource::Keyboard));
+            true
         }
         KeyAction::FireCue(n) => {
             match crate::ui::cues::fire_index_for_key(n, state.project.cues.len()) {
@@ -5802,7 +5810,10 @@ fn handle_editing_window_event(
                     }
                     ControlPanelAction::SetNextCue(idx) => {
                         tracing::debug!(?idx, "next cue armed");
-                        state.ui_state.next_cue = idx;
+                        // 007-T4.5c — one pointer; `transport.armed_cue`
+                        // follows so the transport's follow-chain fallback
+                        // can't auto-fire a cue other than the armed one.
+                        state.set_next_cue(idx);
                     }
                     ControlPanelAction::FitStage => {
                         state.ui_state.fit_stage();

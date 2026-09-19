@@ -46,15 +46,6 @@
 //!
 //! # What did *not* get unified
 //!
-//! * **`Space` in the output window** still means `Command::TapTempo`
-//!   (`controls/keyboard.rs`), which doubles as `CueGo` when
-//!   `TransportState::armed_cue` is set (P6.4.2) — a second, older
-//!   "what fires next" pointer than `UiState.next_cue` (007-T1.6). Routing
-//!   the output window's `Space` through this table's `FireNextCue` would
-//!   silently pick one of the two live cue-pointer systems over the other;
-//!   that is a product decision, not a keyboard-plumbing one, so it's left
-//!   alone and called out here. The control window's `Space` (perform bar /
-//!   this table) already fires the newer `next_cue` pointer.
 //! * **Cue navigation via arrows/Backspace** (`Command::CueArmNext` /
 //!   `CueArmPrev` / `CueBackStep`, `controls/keyboard.rs`) is untouched:
 //!   arrows/Backspace only resolve to [`KeyAction::Nudge`] /
@@ -433,6 +424,11 @@ pub enum KeyAction {
     SetMode(EditMode),
     Escape,
     FireNextCue,
+    /// 007-T4.5c — `⇧Space`. Was plain `Space` in the output window only
+    /// (`controls/keyboard.rs`), where it doubled as "fire the armed cue";
+    /// `Space` is GO on both windows now and tapping a tempo no longer
+    /// changes what the projector shows.
+    TapTempo,
     /// 1-indexed, matching the digit the operator pressed (`1`..=`9`).
     FireCue(u8),
     Blackout,
@@ -515,6 +511,13 @@ pub const BINDINGS: &[Binding] = &[
         scope: Scope::Both,
         when: When::NoTextFocus,
         doc: "GO \u{2014} fire the next cue",
+    },
+    Binding {
+        chord: shift(LogicalKey::Space),
+        action: KeyAction::TapTempo,
+        scope: Scope::Both,
+        when: When::NoTextFocus,
+        doc: "Tap tempo",
     },
     Binding {
         chord: plain(LogicalKey::B),
@@ -1275,6 +1278,33 @@ mod tests {
             resolve(key(LogicalKey::Space), &c),
             Some(KeyAction::FireNextCue)
         );
+    }
+
+    // 007-T4.5c — the Space split. `Space` is GO in *both* workspaces and
+    // (via `resolve_winit`) in both windows; `⇧Space` is tap tempo and must
+    // never also fire a cue, or every tapped beat is a cue fire.
+    #[test]
+    fn space_is_go_and_shift_space_is_tap_tempo_in_both_workspaces() {
+        for ws in [Workspace::Build, Workspace::Perform] {
+            let c = ctx(ws);
+            assert_eq!(
+                resolve(key(LogicalKey::Space), &c),
+                Some(KeyAction::FireNextCue),
+                "plain Space is GO in {ws:?}",
+            );
+            assert_eq!(
+                resolve(
+                    KeyInput {
+                        key: LogicalKey::Space,
+                        shift: true,
+                        cmd: false,
+                    },
+                    &c
+                ),
+                Some(KeyAction::TapTempo),
+                "⇧Space is tap tempo in {ws:?}",
+            );
+        }
     }
 
     #[test]

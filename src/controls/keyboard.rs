@@ -8,7 +8,6 @@
 //! doc). The buffered events drain on the next `InputState::poll()`.
 //!
 //! Mapping:
-//!   Space       -> TapTempo (dual role: also CueGo when a cue is armed — apply_command)
 //!   ArrowRight  -> CueArmNext
 //!   ArrowLeft   -> CueArmPrev
 //!   Backspace   -> CueBackStep
@@ -17,12 +16,18 @@
 //! cue-fire-by-digit are unified into `ui::keymap`'s table now (`B`/`F` ->
 //! `KeyAction::Blackout`/`Freeze`; digits -> `KeyAction::FireCue`, gated on
 //! the live cue count rather than this module's old fixed `SceneRecall(0..8)`
-//! regardless of how many cues exist). What's left here is exactly the set
-//! `ui::keymap` deliberately does not claim for the output window: `Space`
-//! keeps its older TapTempo/CueGo dual role (a second, still-live
-//! cue-pointer system — see `ui::keymap`'s module doc), and arrows /
-//! `Backspace` keep meaning cue-navigation here rather than nudge/delete,
-//! since this window has no stage handles to nudge/delete blind.
+//! regardless of how many cues exist).
+//!
+//! 007-T4.5c removed `Space`. It used to mean `TapTempo`, which doubled as
+//! "fire `transport.armed_cue`" inside `apply_command` — a second cue
+//! pointer competing with `UiState.next_cue`. `Space` is `FireNextCue` on
+//! both windows now (`ui::keymap`), tap tempo is `⇧Space`, and there is one
+//! pointer (`EditingState::set_next_cue`).
+//!
+//! What's left is what `ui::keymap` deliberately does not claim for the
+//! output window: arrows / `Backspace` keep meaning cue-navigation here
+//! rather than nudge/delete, since this window has no stage handles to
+//! nudge/delete blind.
 //!
 //! T-cycle test-pattern (M2) also moved to `ui::keymap` (`KeyAction::TestPattern`).
 
@@ -30,7 +35,6 @@ use std::collections::VecDeque;
 
 use winit::keyboard::{KeyCode, PhysicalKey};
 
-use crate::clock::TapSource;
 use crate::controls::{Command, Source};
 
 #[derive(Default)]
@@ -48,14 +52,9 @@ impl KeyboardSource {
     /// consumer can dedupe if it wants.
     pub fn push_winit_key(&mut self, physical_key: PhysicalKey) {
         let event = match physical_key {
-            // Space → TapTempo (always); CueGo is dispatched from apply_command
-            // when a cue is armed (Space has dual role: tap tempo + cue go).
-            PhysicalKey::Code(KeyCode::Space) => Some(Command::TapTempo(TapSource::Keyboard)),
-            // P6.4.2 — cue navigation.
-            // CueGo: dispatched from the TapTempo handler in apply_command
-            // when a cue is armed (dual role). Dedicated CueGo variant emitted
-            // here is an alternative; the apply_command arm for TapTempo already
-            // checks transport.armed_cue and converts to CueGo when armed.
+            // P6.4.2 — cue navigation. `Space` is not here any more
+            // (007-T4.5c): `ui::keymap` claims it as `FireNextCue` for both
+            // windows, so it never reaches this source.
             PhysicalKey::Code(KeyCode::ArrowRight) => Some(Command::CueArmNext),
             PhysicalKey::Code(KeyCode::ArrowLeft) => Some(Command::CueArmPrev),
             PhysicalKey::Code(KeyCode::Backspace) => Some(Command::CueBackStep),
@@ -77,14 +76,14 @@ impl Source for KeyboardSource {
 mod tests {
     use super::*;
 
+    // 007-T4.5c — `Space` used to emit `TapTempo` here (which `apply_command`
+    // turned into a cue fire when `transport.armed_cue` was set). It is
+    // `ui::keymap`'s `FireNextCue` now, on both windows; tap tempo is
+    // `⇧Space`. If this ever emits again, `Space` fires two cues.
     #[test]
-    fn space_emits_tap() {
+    fn space_is_not_this_source_s_key_any_more() {
         let mut src = KeyboardSource::new();
         src.push_winit_key(PhysicalKey::Code(KeyCode::Space));
-        let events = src.poll();
-        assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], Command::TapTempo(TapSource::Keyboard)));
-        // Second poll empty.
         assert!(src.poll().is_empty());
     }
 
@@ -114,6 +113,7 @@ mod tests {
         src.push_winit_key(PhysicalKey::Code(KeyCode::KeyF));
         src.push_winit_key(PhysicalKey::Code(KeyCode::KeyT));
         src.push_winit_key(PhysicalKey::Code(KeyCode::Digit1));
+        src.push_winit_key(PhysicalKey::Code(KeyCode::Space));
         src.push_winit_key(PhysicalKey::Code(KeyCode::Escape));
         src.push_winit_key(PhysicalKey::Code(KeyCode::KeyA));
         assert!(src.poll().is_empty());
