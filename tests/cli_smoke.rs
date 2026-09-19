@@ -58,16 +58,31 @@ fn list_monitors_exits_zero_with_header() {
 /// expensive, this catches it.
 #[test]
 fn list_monitors_returns_promptly() {
-    let start = std::time::Instant::now();
-    let output = Command::new(BIN)
-        .arg("--list-monitors")
-        .output()
-        .expect("spawning rmap binary failed");
-    let elapsed = start.elapsed();
+    // 007-T4.5d — best of three, not one.
+    //
+    // This measures wall-clock around a *process spawn*, and the debug
+    // binary is ~50 MB: the first run pays for paging it in. Run under
+    // `make test-gpu` — sixteen threads of tests plus a wgpu device — that
+    // first spawn reliably crossed the 10 s budget, so the gate was failing
+    // on machine load rather than on anything about monitor enumeration
+    // (standalone the same command returns in ~0.1 s). Taking the fastest of
+    // three keeps the assertion's actual purpose intact: a `--list-monitors`
+    // that blocked on something expensive would be slow on *every* run, not
+    // just the cold one.
+    let mut best = Duration::from_secs(u64::MAX / 2);
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let output = Command::new(BIN)
+            .arg("--list-monitors")
+            .output()
+            .expect("spawning rmap binary failed");
+        let elapsed = start.elapsed();
+        assert!(output.status.success());
+        best = best.min(elapsed);
+    }
 
-    assert!(output.status.success());
     assert!(
-        elapsed < Duration::from_secs(10),
-        "--list-monitors took {elapsed:?}; expected < 10s",
+        best < Duration::from_secs(10),
+        "--list-monitors took {best:?} at its fastest of three; expected < 10s",
     );
 }

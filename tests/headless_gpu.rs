@@ -1084,11 +1084,23 @@ fn warp_pass_golden() {
             ],
         });
 
+        // 007-T4.5d — build the module the way production does
+        // (`WarpRenderer::new`): `warp.wgsl` calls `sample_sdf_bilinear`,
+        // which lives in `SDF_HELPER_WGSL` and is *prepended*, not imported.
+        // Without it this module fails to compile ("no definition in scope
+        // for identifier: `sample_sdf_bilinear`") and the test has panicked
+        // in `create_shader_module` ever since 004-P0.5.2 refactored the
+        // shader — i.e. `make test-gpu` has been red, not passing, since
+        // then. The helper declares no bindings of its own, so the bind
+        // group layout below is unchanged.
+        let warp_wgsl_full = format!(
+            "{}\n{}",
+            rmap::render::sdf::SDF_HELPER_WGSL,
+            include_str!("../src/render/shaders/warp.wgsl"),
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("warp test shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("../src/render/shaders/warp.wgsl").into(),
-            ),
+            label: Some("warp test shader (with sdf helper)"),
+            source: wgpu::ShaderSource::Wgsl(warp_wgsl_full.into()),
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
