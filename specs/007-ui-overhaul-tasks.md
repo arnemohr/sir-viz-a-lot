@@ -174,7 +174,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   64×96 placeholder with procedurally generated 1280×800 demo media
   (`examples/gen_demo_photo.rs`); add a `led-wall` demo with 2 strips + 1 panel. Accept:
   all demos render non-black on launch.
-- [ ] **007-T4.3 (S)** Visual polish pass: glyph set, spacing, hover/pressed states, empty
+- [x] **007-T4.3 (S)** Visual polish pass: glyph set, spacing, hover/pressed states, empty
   states with next action, chips, section cards; glossary becomes `?` hover on section
   headers; remove toolbar Glossary/`?`; audit accent usage against §8 meaning rules.
   Accept: driven tour screenshots saved to `specs/screenshots/2026-09-*-v4-*.jpg`.
