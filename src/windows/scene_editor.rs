@@ -55,6 +55,14 @@ const MASK_EDGE_HIT_PX: f32 = 7.0;
 /// corner snap to one of the four framebuffer corners. Holding Shift
 /// at drag-end bypasses the snap.
 const WARP_SNAP_RADIUS_PX: f32 = 10.0;
+/// 007-T3.3 — pixel threshold (screen-space) for the *continuous* drag-time
+/// snap to the output frame edges and to the warp's other corners' x/y.
+/// Deliberately smaller than `WARP_SNAP_RADIUS_PX` (the release-time
+/// framebuffer-corner-only snap from T3.10, which is unchanged and coexists
+/// with this one): this fires on every dragged frame, not just at release,
+/// so a looser radius would make dragging near *any* other corner feel like
+/// wading through mud. Holding `⌘` while dragging bypasses it.
+const WARP_LIVE_SNAP_PX: f32 = 6.0;
 /// The four framebuffer corners a warp grid vertex can snap to.
 const FRAMEBUFFER_CORNERS: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
 
@@ -198,6 +206,160 @@ pub struct SceneEditorState {
     /// `--all-features` until the read site is wired.
     #[allow(dead_code)]
     pub previous_mode: Option<EditMode>,
+    /// 007-T3.3 — which axis-snap guide (if any) to paint this frame, set by
+    /// the live warp-corner drag in [`handle_scene_input`] and read by
+    /// [`paint_warp_snap_indicator`]. `None` outside an active, snapped
+    /// corner drag.
+    pub active_snap_guide: Option<SnapGuide>,
+}
+
+/// 007-T3.3 — in-flight arrow-nudge burst, coalescing consecutive presses on
+/// the same warp corner / mask vertex into one undo step.
+///
+/// Lives on `UiState` (session-only, never serialized) rather than here:
+/// `stage::handle_stage_view_input` — the sole reader/writer — already holds
+/// a `&mut SectionCx` each frame, and no other surface needs it.
+#[derive(Debug, Clone)]
+pub struct NudgeSession {
+    /// Which corner/vertex the burst is nudging. A keypress against a
+    /// *different* selection commits this session first rather than
+    /// silently merging two objects' deltas into one mutation.
+    pub selection: Selection,
+    /// Wall-clock time of the most recent nudge in this burst. Compared
+    /// against [`should_coalesce_nudge`] every frame; once it's stale the
+    /// burst is committed as a single `SetLayerWarpCorner` /
+    /// `SetLayerMaskVertex` mutation covering the whole cumulative delta.
+    pub last_nudge: std::time::Instant,
+    /// The corner/vertex's normalized position *before* the burst's first
+    /// nudge — the Reverse-storage `old` (rule 3: full-value snapshot, same
+    /// pattern [`DragSession`] uses for drag).
+    pub old: [f32; 2],
+}
+
+/// Coalescing window for arrow-key nudge bursts (007-T3.3): consecutive
+/// nudges within this window collapse into one undo step.
+pub const NUDGE_COALESCE_MS: u64 = 500;
+
+/// Pure predicate behind the nudge-coalescing decision: `true` when
+/// `elapsed` (time since the burst's last nudge) is still inside the
+/// window, so the next nudge should extend the current burst rather than
+/// start a new one. Takes a `Duration` rather than two `Instant`s so it's
+/// testable without a real clock.
+pub fn should_coalesce_nudge(elapsed: std::time::Duration) -> bool {
+    elapsed < std::time::Duration::from_millis(NUDGE_COALESCE_MS)
+}
+
+/// 007-T3.3 — normalized delta for one arrow-key nudge: 1 output px, or 10
+/// with Shift, converted to `[0, 1]` output-space via `output_size`. Pure so
+/// it's unit-testable without an egui context: a nudge should feel like
+/// "move exactly N projector pixels" regardless of the output's aspect, not
+/// an arbitrary fraction that drifts between a 16:9 and a portrait rig.
+///
+/// A degenerate `output_size` (either axis `0`, pre-bring-up) treats that
+/// axis as 1 px wide rather than dividing by zero.
+pub fn nudge_delta(key: egui::Key, shift: bool, output_size: (u32, u32)) -> [f32; 2] {
+    let step_px = if shift { 10.0 } else { 1.0 };
+    let w = output_size.0.max(1) as f32;
+    let h = output_size.1.max(1) as f32;
+    match key {
+        egui::Key::ArrowLeft => [-step_px / w, 0.0],
+        egui::Key::ArrowRight => [step_px / w, 0.0],
+        egui::Key::ArrowUp => [0.0, -step_px / h],
+        egui::Key::ArrowDown => [0.0, step_px / h],
+        _ => [0.0, 0.0],
+    }
+}
+
+/// 007-T3.3 — human label for a warp-grid vertex, painted next to the
+/// selected handle. `rows`/`cols` are *cell* counts, matching
+/// `ui::inspector::geometry::outer_corners`'s convention (a warp mesh is
+/// `(rows+1) x (cols+1)` vertices) — the default single-cell warp
+/// (`rows == cols == 1`, a 2x2 vertex grid) gets the familiar TL/TR/BL/BR
+/// names; a finer grid names a vertex by its raw `(row, col)` indices since
+/// "TL" stops meaning anything once there are interior points.
+pub fn corner_name(rows: usize, cols: usize, r: usize, c: usize) -> String {
+    if rows == 1 && cols == 1 {
+        match (r, c) {
+            (0, 0) => "TL".to_string(),
+            (0, 1) => "TR".to_string(),
+            (1, 0) => "BL".to_string(),
+            (1, 1) => "BR".to_string(),
+            _ => format!("{r},{c}"),
+        }
+    } else {
+        format!("{r},{c}")
+    }
+}
+
+/// 007-T3.3 — painted radius for a warp handle, compensating for stage zoom.
+/// Hit radius stays the screen-px constant `WARP_HANDLE_HIT_PX` at every
+/// zoom (`handle_hit_radius_px` is unchanged) — only the *dot* grows once
+/// the operator zooms below 1x, so it stays readable as the whole frame
+/// (and everything painted on it) shrinks together. Clamped to
+/// `[5.5, 14.0]`: never smaller than the mask handle's floor
+/// (`MASK_HANDLE_DRAW_PX`), never unboundedly large at the 0.25x zoom limit.
+pub fn warp_handle_draw_radius_px(zoom: f32) -> f32 {
+    if zoom >= 1.0 {
+        WARP_HANDLE_DRAW_PX
+    } else {
+        (WARP_HANDLE_DRAW_PX / zoom.max(0.25)).clamp(5.5, 14.0)
+    }
+}
+
+/// 007-T3.3 — which axis (or axes) [`snap_corner`] locked onto, in
+/// normalized output space, for painting a thin guide line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapGuide {
+    /// Normalized x the corner's x snapped to, if any.
+    pub x: Option<f32>,
+    /// Normalized y the corner's y snapped to, if any.
+    pub y: Option<f32>,
+}
+
+/// 007-T3.3 — snap `pos` (normalized output-space) to the nearest of
+/// `candidates` on each axis *independently*, when within `threshold`
+/// (also normalized — callers convert a screen-px radius via the preview
+/// rect, same pattern `snap_corner_target` uses). A corner can lock its x
+/// to one candidate and its y to a different one in the same call — e.g.
+/// snapping to another corner's x while also snapping to the frame's top
+/// edge. `candidates` may include the point being dragged; comparing a
+/// point to itself costs a redundant check but never fires (zero distance
+/// always finds a "closer" real candidate first only if one exists — passing
+/// the dragged point's own start position in is otherwise harmless).
+pub fn snap_corner(
+    pos: [f32; 2],
+    candidates: &[[f32; 2]],
+    threshold: f32,
+) -> ([f32; 2], Option<SnapGuide>) {
+    let mut best_x: Option<(f32, f32)> = None;
+    let mut best_y: Option<(f32, f32)> = None;
+    for c in candidates {
+        let dx = (pos[0] - c[0]).abs();
+        if dx <= threshold && best_x.is_none_or(|(bd, _)| dx < bd) {
+            best_x = Some((dx, c[0]));
+        }
+        let dy = (pos[1] - c[1]).abs();
+        if dy <= threshold && best_y.is_none_or(|(bd, _)| dy < bd) {
+            best_y = Some((dy, c[1]));
+        }
+    }
+    let mut out = pos;
+    let guide = SnapGuide {
+        x: best_x.map(|(_, x)| x),
+        y: best_y.map(|(_, y)| y),
+    };
+    if let Some(x) = guide.x {
+        out[0] = x;
+    }
+    if let Some(y) = guide.y {
+        out[1] = y;
+    }
+    let guide = if guide.x.is_some() || guide.y.is_some() {
+        Some(guide)
+    } else {
+        None
+    };
+    (out, guide)
 }
 
 /// Read the layer's effective static `(translate, scale, rotate_deg)` from
@@ -579,6 +741,13 @@ pub fn handle_scene_input(
     modifiers: egui::Modifiers,
 ) -> Option<crate::project::command::Mutation> {
     let mut emitted: Option<crate::project::command::Mutation> = None;
+    // 007-T3.3 — the snap guide to paint this frame. Local (not written
+    // straight into `scene.active_snap_guide`) because the WarpCorner
+    // dragged-arm below runs while `scene.drag.as_ref()` holds an immutable
+    // borrow of `scene`; written back to `scene` once that borrow ends,
+    // just before returning. Defaults every frame that isn't an active,
+    // snapped corner drag, so the guide never lingers after a release.
+    let mut new_snap_guide: Option<SnapGuide> = None;
 
     // P1.UX — cursor feedback. The operator reported that "iffy" mask-
     // vertex hits felt random; surfacing a Grab cursor when the
@@ -672,6 +841,9 @@ pub fn handle_scene_input(
     if response.drag_started() {
         if let Some(pos) = pointer {
             scene.drag = None;
+            // 007-T3.3 — a fresh drag starts with no snap guide painted;
+            // the WarpCorner branch below sets one live each frame it snaps.
+            scene.active_snap_guide = None;
             // 003-T3.5 — Warp mode: only the *selected layer's* corners
             // are hit-testable. The N-other-layers' grids are not
             // painted and not interactive while in Warp mode (per-layer-
@@ -828,14 +1000,39 @@ pub fn handle_scene_input(
                     start_pos,
                 } => {
                     if let Some(layer) = project.layers.get_mut(*layer_idx) {
+                        // Warp corners may sit outside [0, 1] intentionally
+                        // (oversized projection surfaces); leave the raw
+                        // drag delta unclamped either way.
+                        let raw = [start_pos[0] + dx, start_pos[1] + dy];
+                        // 007-T3.3 — continuous drag-time snap to the frame
+                        // edges and the warp's *other* corners' x/y,
+                        // independent of T3.10's release-only framebuffer-
+                        // corner snap below. `⌘`-drag disables it (mirrors
+                        // the `⌘0`/`⌘=` stage chords living on the same
+                        // modifier so an operator who wants pixel-exact
+                        // placement near another handle isn't fighting the
+                        // magnet).
+                        let (new_pos, guide) = if modifiers.mac_cmd {
+                            (raw, None)
+                        } else {
+                            let mut candidates: Vec<[f32; 2]> =
+                                vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+                            for (rr, row) in layer.warp.grid.iter().enumerate() {
+                                for (cc, p) in row.iter().enumerate() {
+                                    if rr == *r && cc == *c {
+                                        continue;
+                                    }
+                                    candidates.push(*p);
+                                }
+                            }
+                            let threshold = WARP_LIVE_SNAP_PX
+                                / preview_rect.width().min(preview_rect.height()).max(1.0);
+                            snap_corner(raw, &candidates, threshold)
+                        };
+                        new_snap_guide = guide;
                         if let Some(row) = layer.warp.grid.get_mut(*r) {
                             if let Some(p) = row.get_mut(*c) {
-                                // Warp corners may sit outside [0, 1]
-                                // intentionally (oversized projection
-                                // surfaces); leave the drag delta
-                                // unclamped.
-                                p[0] = start_pos[0] + dx;
-                                p[1] = start_pos[1] + dy;
+                                *p = new_pos;
                             }
                         }
                     }
@@ -973,8 +1170,12 @@ pub fn handle_scene_input(
             }
         }
         scene.drag = None;
+        // 007-T3.3 — a released drag paints no guide; the WarpCorner arm
+        // above only fires on `response.dragged()`, so it's already `None`
+        // here on every drag-stop frame.
     }
 
+    scene.active_snap_guide = new_snap_guide;
     emitted
 }
 
@@ -1289,12 +1490,18 @@ pub fn paint_layer_outlines(
 /// Caller wires this **only** when `scene.mode == EditMode::Warp`
 /// and `scene.selected` is `Selection::Layer(idx)` or
 /// `Selection::WarpCorner { warp: idx, .. }`.
+///
+/// `zoom` is the stage's current zoom factor (`UiState::zoom` /
+/// `StageCx::zoom`) — 007-T3.3 uses it to grow the painted handle a little
+/// below 1x (see `warp_handle_draw_radius_px`); it never affects the hit
+/// radius (`handle_hit_radius_px` is deliberately zoom-independent).
 pub fn paint_warp_grid_overlay(
     project: &Project,
     layer_idx: usize,
     scene: &SceneEditorState,
     painter: &egui::Painter,
     inner: egui::Rect,
+    zoom: f32,
 ) {
     let Some(layer) = project.layers.get(layer_idx) else {
         return;
@@ -1327,7 +1534,20 @@ pub fn paint_warp_grid_overlay(
             painter.line_segment([a, b], mesh_stroke);
         }
     }
-    // Handle dots at every intersection.
+    // Handle dots at every intersection. 007-T3.3: the draw radius grows a
+    // little below 1x zoom (`warp_handle_draw_radius_px`); the selected
+    // handle gets an accent ring + white centre (roadmap M4) plus its
+    // corner-name label (`corner_name`) so the operator can tell which
+    // vertex is armed without hunting for the highlighted dot.
+    let draw_radius = warp_handle_draw_radius_px(zoom);
+    let cell_rows = warp.grid.len().saturating_sub(1).max(1);
+    let cell_cols = warp
+        .grid
+        .first()
+        .map(|r| r.len())
+        .unwrap_or(2)
+        .saturating_sub(1)
+        .max(1);
     for (r, row) in warp.grid.iter().enumerate() {
         for (c, p) in row.iter().enumerate() {
             let center = to_screen(*p);
@@ -1337,59 +1557,104 @@ pub fn paint_warp_grid_overlay(
                     if layer == layer_idx && sr == r && sc == c
             );
             let (fill, stroke) = if is_selected {
-                (HANDLE_ACTIVE, egui::Stroke::new(2.0, egui::Color32::WHITE))
+                (egui::Color32::WHITE, egui::Stroke::new(2.0, ACCENT))
             } else {
                 (HANDLE_DEFAULT, egui::Stroke::new(1.0, HANDLE_OUTLINE))
             };
-            painter.circle(center, WARP_HANDLE_DRAW_PX, fill, stroke);
+            painter.circle(center, draw_radius, fill, stroke);
+            if is_selected {
+                // Below-right of the dot (not above-right): the TL corner
+                // sits right under the frame's "<output> · WxH" tab
+                // (`paint_frame_label`) and the layer-name label
+                // (`paint_layer_outlines`), both anchored at the same
+                // corner — a label placed above would render underneath /
+                // merge into that text. Below-right stays clear of both for
+                // every corner, at the cost of sitting over the live image
+                // instead, so a small panel-colour backing chip keeps it
+                // legible against bright footage.
+                let label = corner_name(cell_rows, cell_cols, r, c);
+                let pos = center + egui::vec2(draw_radius + 4.0, draw_radius + 4.0);
+                let galley =
+                    painter.layout_no_wrap(label, egui::FontId::proportional(10.0), ACCENT);
+                let pad = egui::vec2(3.0, 1.0);
+                let bg = egui::Rect::from_min_size(pos, galley.size() + pad * 2.0);
+                painter.rect_filled(bg, egui::CornerRadius::same(2), HANDLE_OUTLINE);
+                painter.galley(bg.min + pad, galley, ACCENT);
+            }
         }
     }
 }
 
-/// 003-T3.10 — paint a faint magnetic-zone indicator at each
-/// framebuffer corner while a warp-corner drag is live and the
-/// dragged corner is within `WARP_SNAP_RADIUS_PX` of one of them. A
-/// no-op when the drag isn't a `WarpCorner` or no corner is in range.
+/// 003-T3.10 / 007-T3.3 — paint the warp-corner-drag snap feedback: a faint
+/// magnetic-zone indicator at each framebuffer corner (T3.10, unchanged —
+/// release-time-only, `WARP_SNAP_RADIUS_PX`) plus a thin guide line for
+/// T3.3's continuous drag-time edge/other-corner snap
+/// (`scene.active_snap_guide`, set live by `handle_scene_input`). The two
+/// checks are independent: a drag can show a guide line without being near
+/// a framebuffer corner, or vice versa.
 pub fn paint_warp_snap_indicator(
     project: &Project,
     scene: &SceneEditorState,
     painter: &egui::Painter,
     inner: egui::Rect,
 ) {
-    let Some(drag) = scene.drag.as_ref() else {
-        return;
-    };
-    let DragKind::WarpCorner {
-        layer_idx, r, c, ..
-    } = &drag.kind
-    else {
-        return;
-    };
-    let Some(layer) = project.layers.get(*layer_idx) else {
-        return;
-    };
-    let Some(row) = layer.warp.grid.get(*r) else {
-        return;
-    };
-    let Some(p) = row.get(*c) else {
-        return;
-    };
-    let Some(target) = snap_corner_target(*p, inner) else {
-        return;
-    };
     let to_screen = |n: [f32; 2]| {
         egui::pos2(
             inner.left() + n[0] * inner.width(),
             inner.top() + n[1] * inner.height(),
         )
     };
-    let center = to_screen(target);
-    painter.circle(
-        center,
-        WARP_SNAP_RADIUS_PX,
-        ACCENT_DIM.linear_multiply(0.3),
-        egui::Stroke::new(1.5, ACCENT),
-    );
+
+    // T3.10 — framebuffer-corner magnetic zone.
+    'corner_zone: {
+        let Some(drag) = scene.drag.as_ref() else {
+            break 'corner_zone;
+        };
+        let DragKind::WarpCorner {
+            layer_idx, r, c, ..
+        } = &drag.kind
+        else {
+            break 'corner_zone;
+        };
+        let Some(layer) = project.layers.get(*layer_idx) else {
+            break 'corner_zone;
+        };
+        let Some(row) = layer.warp.grid.get(*r) else {
+            break 'corner_zone;
+        };
+        let Some(p) = row.get(*c) else {
+            break 'corner_zone;
+        };
+        let Some(target) = snap_corner_target(*p, inner) else {
+            break 'corner_zone;
+        };
+        let center = to_screen(target);
+        painter.circle(
+            center,
+            WARP_SNAP_RADIUS_PX,
+            ACCENT_DIM.linear_multiply(0.3),
+            egui::Stroke::new(1.5, ACCENT),
+        );
+    }
+
+    // 007-T3.3 — continuous edge / other-corner snap guide line(s).
+    if let Some(guide) = scene.active_snap_guide {
+        let stroke = egui::Stroke::new(1.0, ACCENT.linear_multiply(0.8));
+        if let Some(x) = guide.x {
+            let sx = inner.left() + x * inner.width();
+            painter.line_segment(
+                [egui::pos2(sx, inner.top()), egui::pos2(sx, inner.bottom())],
+                stroke,
+            );
+        }
+        if let Some(y) = guide.y {
+            let sy = inner.top() + y * inner.height();
+            painter.line_segment(
+                [egui::pos2(inner.left(), sy), egui::pos2(inner.right(), sy)],
+                stroke,
+            );
+        }
+    }
 }
 
 /// Paint mask polygon overlays for every warp inside `inner` (the
@@ -2047,5 +2312,152 @@ mod tests {
         assert!(super::grids_byte_equal(&a, &b));
         let c = super::translated_grid(&a, 1e-3, 0.0);
         assert!(!super::grids_byte_equal(&a, &c));
+    }
+
+    // ── 007-T3.3: nudge_delta ────────────────────────────────────────────
+
+    #[test]
+    fn nudge_delta_moves_one_output_px_normally() {
+        let d = super::nudge_delta(egui::Key::ArrowRight, false, (1920, 1080));
+        assert!((d[0] - 1.0 / 1920.0).abs() < 1e-9);
+        assert_eq!(d[1], 0.0);
+    }
+
+    #[test]
+    fn nudge_delta_shift_moves_ten_output_px() {
+        let d = super::nudge_delta(egui::Key::ArrowDown, true, (1920, 1080));
+        assert_eq!(d[0], 0.0);
+        assert!((d[1] - 10.0 / 1080.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nudge_delta_directions_have_correct_sign() {
+        let (w, h) = (1000, 1000);
+        assert!(super::nudge_delta(egui::Key::ArrowLeft, false, (w, h))[0] < 0.0);
+        assert!(super::nudge_delta(egui::Key::ArrowRight, false, (w, h))[0] > 0.0);
+        assert!(super::nudge_delta(egui::Key::ArrowUp, false, (w, h))[1] < 0.0);
+        assert!(super::nudge_delta(egui::Key::ArrowDown, false, (w, h))[1] > 0.0);
+    }
+
+    #[test]
+    fn nudge_delta_ignores_non_arrow_keys() {
+        assert_eq!(
+            super::nudge_delta(egui::Key::A, false, (1920, 1080)),
+            [0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn nudge_delta_survives_a_degenerate_output_size() {
+        let d = super::nudge_delta(egui::Key::ArrowRight, false, (0, 0));
+        assert!(d[0].is_finite() && d[1].is_finite());
+        assert_eq!(d[0], 1.0); // treated as a 1px-wide output, not NaN
+    }
+
+    // ── 007-T3.3: should_coalesce_nudge ──────────────────────────────────
+
+    #[test]
+    fn should_coalesce_nudge_within_window() {
+        assert!(super::should_coalesce_nudge(
+            std::time::Duration::from_millis(100)
+        ));
+        assert!(super::should_coalesce_nudge(
+            std::time::Duration::from_millis(499)
+        ));
+    }
+
+    #[test]
+    fn should_coalesce_nudge_after_window_elapsed() {
+        assert!(!super::should_coalesce_nudge(
+            std::time::Duration::from_millis(500)
+        ));
+        assert!(!super::should_coalesce_nudge(
+            std::time::Duration::from_secs(2)
+        ));
+    }
+
+    // ── 007-T3.3: corner_name ─────────────────────────────────────────────
+
+    #[test]
+    fn corner_name_2x2_grid_uses_letters() {
+        assert_eq!(super::corner_name(1, 1, 0, 0), "TL");
+        assert_eq!(super::corner_name(1, 1, 0, 1), "TR");
+        assert_eq!(super::corner_name(1, 1, 1, 0), "BL");
+        assert_eq!(super::corner_name(1, 1, 1, 1), "BR");
+    }
+
+    #[test]
+    fn corner_name_4x4_grid_uses_raw_indices() {
+        // A 4x4 vertex grid is 3 cells per axis.
+        assert_eq!(super::corner_name(3, 3, 0, 0), "0,0");
+        assert_eq!(super::corner_name(3, 3, 1, 2), "1,2");
+        assert_eq!(super::corner_name(3, 3, 3, 3), "3,3");
+    }
+
+    // ── 007-T3.3: warp_handle_draw_radius_px ──────────────────────────────
+
+    #[test]
+    fn warp_handle_draw_radius_unchanged_at_or_above_1x() {
+        assert_eq!(
+            super::warp_handle_draw_radius_px(1.0),
+            super::WARP_HANDLE_DRAW_PX
+        );
+        assert_eq!(
+            super::warp_handle_draw_radius_px(4.0),
+            super::WARP_HANDLE_DRAW_PX
+        );
+    }
+
+    #[test]
+    fn warp_handle_draw_radius_grows_below_1x_but_floors_and_caps() {
+        let r = super::warp_handle_draw_radius_px(0.5);
+        assert!(r > super::WARP_HANDLE_DRAW_PX);
+        assert!((5.5..=14.0).contains(&r));
+        // At the stage's minimum zoom, the radius must still be finite and
+        // within the documented clamp — never smaller than 5.5.
+        let at_min = super::warp_handle_draw_radius_px(0.25);
+        assert!((5.5..=14.0).contains(&at_min));
+    }
+
+    // ── 007-T3.3: snap_corner ─────────────────────────────────────────────
+
+    #[test]
+    fn snap_corner_snaps_within_threshold() {
+        let candidates = [[0.0, 0.0], [1.0, 1.0]];
+        let (pos, guide) = super::snap_corner([0.01, 0.5], &candidates, 0.02);
+        assert_eq!(pos[0], 0.0, "x snapped to the nearby candidate");
+        assert_eq!(pos[1], 0.5, "y untouched — no candidate close enough");
+        let guide = guide.expect("expected a guide when a snap fired");
+        assert_eq!(guide.x, Some(0.0));
+        assert_eq!(guide.y, None);
+    }
+
+    #[test]
+    fn snap_corner_leaves_pos_unchanged_outside_threshold() {
+        let candidates = [[0.0, 0.0], [1.0, 1.0]];
+        let (pos, guide) = super::snap_corner([0.3, 0.3], &candidates, 0.02);
+        assert_eq!(pos, [0.3, 0.3]);
+        assert!(guide.is_none());
+    }
+
+    #[test]
+    fn snap_corner_axes_snap_independently_to_different_candidates() {
+        // x should snap to the first candidate's x (0.0); y should snap to
+        // the second candidate's y (1.0) — a corner can lock onto two
+        // different reference points at once (e.g. the left edge and
+        // another corner's y).
+        let candidates = [[0.0, 0.5], [0.5, 1.0]];
+        let (pos, guide) = super::snap_corner([0.01, 0.99], &candidates, 0.02);
+        assert_eq!(pos, [0.0, 1.0]);
+        let guide = guide.unwrap();
+        assert_eq!(guide.x, Some(0.0));
+        assert_eq!(guide.y, Some(1.0));
+    }
+
+    #[test]
+    fn snap_corner_prefers_the_closest_candidate_within_threshold() {
+        let candidates = [[0.05, 0.0], [0.01, 0.0]];
+        let (pos, _) = super::snap_corner([0.0, 0.0], &candidates, 0.1);
+        assert_eq!(pos[0], 0.01, "closer candidate wins over a farther one");
     }
 }

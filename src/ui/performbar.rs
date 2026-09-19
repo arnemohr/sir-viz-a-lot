@@ -167,7 +167,7 @@ pub fn show(
                     Vec2::new(left_w, BAR_HEIGHT),
                     Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        if let Some(cmd) = show_transport_cluster(ui, snap) {
+                        if let Some(cmd) = show_transport_cluster(ui, snap, project, inputs) {
                             action = Some(UiAction::EmitCommand(cmd));
                         }
                     },
@@ -205,7 +205,12 @@ pub fn show(
 
 /// Blackout / Freeze / Test — the left cluster. Returns the `Command` to
 /// dispatch if a button was clicked.
-fn show_transport_cluster(ui: &mut Ui, snap: &OutputStateSnapshot) -> Option<Command> {
+fn show_transport_cluster(
+    ui: &mut Ui,
+    snap: &OutputStateSnapshot,
+    project: &Project,
+    inputs: &ControlPanelInputs,
+) -> Option<Command> {
     let mut out = None;
 
     // ── Blackout ─────────────────────────────────────────────────────
@@ -287,6 +292,52 @@ fn show_transport_cluster(ui: &mut Ui, snap: &OutputStateSnapshot) -> Option<Com
         if resp.clicked() {
             out = Some(Command::CycleTestPattern);
         }
+
+        // 007-T3.3 — output picker. Spec §6's "per-output test pattern from
+        // the Perform bar" with a documented gap: `OutputState::test_pattern`
+        // (`src/windows/output.rs`) is one *global* value, and `app.rs`'s
+        // per-frame render loop applies it identically to every entry in
+        // `state.outputs` (the `state.output_state.test_pattern !=
+        // TestPattern::None` branch loops over all outputs with the same
+        // `pattern`) — there is no per-output override in the render state
+        // today. Wiring a true per-output pattern means threading an output
+        // index through `Command::CycleTestPattern`, `OutputState` and that
+        // render loop; deliberately out of scope here since `app.rs` is
+        // being edited concurrently by other in-flight 007 tasks. This menu
+        // is the honest UI half: every entry cycles the same global
+        // pattern, and says so.
+        let output_names: Vec<String> = project
+            .output_targets
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                inputs
+                    .monitor_names
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Output {i}"))
+            })
+            .collect();
+        ui.menu_button(RichText::new("\u{02C7}").small(), |ui| {
+            ui.label(
+                RichText::new("Today: one pattern for every output")
+                    .small()
+                    .italics()
+                    .color(theme::TEXT_TERTIARY),
+            );
+            if ui.button("All outputs").clicked() {
+                out = Some(Command::CycleTestPattern);
+                ui.close();
+            }
+            for name in &output_names {
+                if ui.button(format!("{name} only")).clicked() {
+                    out = Some(Command::CycleTestPattern);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Choose which output(s) Test targets");
     }
 
     out

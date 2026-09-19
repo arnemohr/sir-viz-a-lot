@@ -149,6 +149,26 @@ pub fn show_stage(ui: &mut egui::Ui, cx: &mut SectionCx, texture: Option<egui::T
     // double-click insert is visible in the same frame it happens.
     handle_mask_gestures(ui, cx, &resp, frame);
 
+    // 007-T3.3 — right-click "Reset all corners" while in Warp mode, mirroring
+    // the Geometry section's confirm-gated button (`geometry::push_reset_all_corners`)
+    // via the same shared helper. No confirm dialog here: right-click → menu
+    // item is itself a two-step, deliberate gesture (unlike a stray misclick
+    // on an always-visible button), so the friction the inspector's confirm
+    // adds would be redundant.
+    if cx.scene.mode == EditMode::Warp {
+        resp.context_menu(|ui| match cx.selection.layer_index() {
+            Some(idx) => {
+                if ui.button("Reset all corners").clicked() {
+                    crate::ui::inspector::geometry::push_reset_all_corners(cx, idx);
+                    ui.close();
+                }
+            }
+            None => {
+                ui.label("Select a layer first.");
+            }
+        });
+    }
+
     painter.rect_filled(outer, egui::CornerRadius::ZERO, theme::BG_DEEP);
     painter.image(
         tex_id,
@@ -264,6 +284,41 @@ fn handle_stage_view_input(
         cx.act(crate::ui::UiAction::ZoomStage(0.8));
     }
 
+    // 007-T3.3 — `⌘⌫` resets the selected warp corner to its identity
+    // position. Same math as the Geometry section's "Reset corner" button
+    // (`geometry::corner_reset_target`, shared so the two gestures can
+    // never disagree); gated on `mac_cmd` alongside the other stage chords
+    // above rather than plain Backspace, which egui text fields already own.
+    if mac_cmd && ui.input(|i| i.key_pressed(egui::Key::Backspace)) {
+        if let crate::ui::Selection::WarpCorner {
+            layer,
+            corner: (r, c),
+        } = cx.selection
+        {
+            if let Some(l) = cx.project.layers.get(layer) {
+                let target = crate::ui::inspector::geometry::corner_reset_target(
+                    l.warp.rows,
+                    l.warp.cols,
+                    r,
+                    c,
+                );
+                let m = cx
+                    .project
+                    .set_layer_warp_corner_mutation(layer, r, c, target);
+                cx.push_mutation(m);
+            }
+        }
+    }
+
+    // 007-T3.3 — arrow-key nudge for the selected warp corner / mask
+    // vertex. T1.10 will centralise all keyboard handling into one table;
+    // this is the interim per-object home the drag code above already
+    // establishes the pattern for. The keyboard-focus gate lives *inside*
+    // `handle_corner_nudge` (around the arrow-key read only) so a
+    // coalescing burst still flushes on schedule even if focus moves to a
+    // text field mid-pause.
+    handle_corner_nudge(ui, cx);
+
     // ⌘+wheel zooms about the cursor: solve for the pan that keeps the
     // content point under the pointer fixed on screen as zoom changes.
     // `fit_rect` centres the frame at `outer.center() + pan`; scaling that
@@ -294,6 +349,193 @@ fn handle_stage_view_input(
         return true;
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// 007-T3.3 — arrow-key nudge, with coalesced undo
+// ---------------------------------------------------------------------------
+
+/// Read the current normalized position of `selection`'s corner/vertex, if
+/// it names one. `None` for every other `Selection` variant, or a stale
+/// index (layer removed mid-burst).
+fn nudge_value(
+    project: &crate::project::schema::Project,
+    selection: crate::ui::Selection,
+) -> Option<[f32; 2]> {
+    match selection {
+        crate::ui::Selection::WarpCorner {
+            layer,
+            corner: (r, c),
+        } => project.layers.get(layer)?.warp.grid.get(r)?.get(c).copied(),
+        crate::ui::Selection::MaskVertex { layer, vertex } => project
+            .layers
+            .get(layer)?
+            .warp
+            .mask_polygon
+            .get(vertex)
+            .copied(),
+        _ => None,
+    }
+}
+
+/// Write `value` into `selection`'s corner/vertex, if it names one.
+/// Warp corners are left unclamped (may sit outside `[0, 1]` intentionally,
+/// same as the drag path in `scene_editor::handle_scene_input`); mask
+/// vertices clamp to `[0, 1]`, matching that same drag path's
+/// `DragKind::MaskVertex` arm.
+fn set_nudge_value(
+    project: &mut crate::project::schema::Project,
+    selection: crate::ui::Selection,
+    value: [f32; 2],
+) {
+    match selection {
+        crate::ui::Selection::WarpCorner {
+            layer,
+            corner: (r, c),
+        } => {
+            if let Some(p) = project
+                .layers
+                .get_mut(layer)
+                .and_then(|l| l.warp.grid.get_mut(r))
+                .and_then(|row| row.get_mut(c))
+            {
+                *p = value;
+            }
+        }
+        crate::ui::Selection::MaskVertex { layer, vertex } => {
+            if let Some(p) = project
+                .layers
+                .get_mut(layer)
+                .and_then(|l| l.warp.mask_polygon.get_mut(vertex))
+            {
+                *p = [value[0].clamp(0.0, 1.0), value[1].clamp(0.0, 1.0)];
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Commit `cx.ui_state.nudge_session` (if any) as a single undoable
+/// mutation covering the whole burst's cumulative delta, then clear it.
+///
+/// Mirrors `handle_scene_input`'s drag-stop pattern exactly: the live value
+/// currently sits at the burst's `new` position (every intermediate nudge
+/// wrote straight into `cx.project`, same as a live drag), so this reverts
+/// it to `old` first, then calls the `Project::set_*_mutation` builder —
+/// which reads the *current* project state as `old` — so the builder
+/// captures the burst's true starting point rather than wherever the last
+/// nudge left it. `app.rs`'s drain re-applies `new` this same frame.
+fn finalize_nudge(cx: &mut SectionCx) {
+    let Some(session) = cx.ui_state.nudge_session.take() else {
+        return;
+    };
+    let Some(new) = nudge_value(cx.project, session.selection) else {
+        return;
+    };
+    if (new[0] - session.old[0]).abs() < 1e-6 && (new[1] - session.old[1]).abs() < 1e-6 {
+        return; // no-op burst (e.g. nudged back to the start) — nothing to undo
+    }
+    set_nudge_value(cx.project, session.selection, session.old);
+    let m = match session.selection {
+        crate::ui::Selection::WarpCorner {
+            layer,
+            corner: (r, c),
+        } => cx.project.set_layer_warp_corner_mutation(layer, r, c, new),
+        crate::ui::Selection::MaskVertex { layer, vertex } => cx
+            .project
+            .set_layer_mask_vertex_mutation(layer, vertex, new),
+        _ => return,
+    };
+    cx.push_mutation(m);
+}
+
+/// 007-T3.3 — arrow keys nudge the selected warp corner / mask vertex by 1
+/// output px (⇧ = 10 px), coalescing a burst of consecutive presses within
+/// `NUDGE_COALESCE_MS` into one undo step.
+///
+/// Every nudge in a burst writes the live value directly into `cx.project`
+/// (same "mutate live, push once at the end" pattern
+/// `scene_editor::handle_scene_input`'s drag handling uses — see that
+/// function's doc comment on `DragSession`) rather than pushing a
+/// `Mutation` per keypress, which would need one `⌘Z` per press to undo.
+/// `cx.ui_state.nudge_session` remembers which object is being nudged, the
+/// value it had before the burst's first press, and when the last press
+/// landed; [`finalize_nudge`] commits it once the burst ends (a different
+/// selection, or the coalescing window elapsing).
+fn handle_corner_nudge(ui: &egui::Ui, cx: &mut SectionCx) {
+    use crate::windows::scene_editor::{nudge_delta, should_coalesce_nudge};
+
+    // Flush a pending burst whose coalescing window has already elapsed,
+    // even if nothing is pressed this frame — otherwise a burst that ends
+    // because the operator simply stops pressing (the common case) would
+    // sit uncommitted until *some* keypress nudges it out, which might be
+    // the next unrelated press on a totally different corner.
+    if let Some(session) = cx.ui_state.nudge_session.as_ref() {
+        if !should_coalesce_nudge(session.last_nudge.elapsed()) {
+            finalize_nudge(cx);
+        }
+    }
+
+    // Text fields / DragValues own arrow keys for cursor movement and
+    // increment/decrement; never steal them while one has focus.
+    if ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+
+    let selection = cx.scene.selected;
+    if !matches!(
+        selection,
+        crate::ui::Selection::WarpCorner { .. } | crate::ui::Selection::MaskVertex { .. }
+    ) {
+        return;
+    }
+
+    let (arrow, shift) = ui.input(|i| {
+        let arrow = [
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+        ]
+        .into_iter()
+        .find(|k| i.key_pressed(*k));
+        (arrow, i.modifiers.shift)
+    });
+    let Some(key) = arrow else {
+        return;
+    };
+
+    // A different object than the in-flight session: commit the old one
+    // first — never silently merge two corners' deltas into one mutation.
+    let same_target = cx
+        .ui_state
+        .nudge_session
+        .as_ref()
+        .is_some_and(|s| s.selection == selection);
+    if !same_target {
+        finalize_nudge(cx);
+    }
+
+    let Some(current) = nudge_value(cx.project, selection) else {
+        return;
+    };
+    let output = cx
+        .project
+        .output_resolution
+        .unwrap_or(cx.inputs.output_size);
+    let delta = nudge_delta(key, shift, output);
+    let new = [current[0] + delta[0], current[1] + delta[1]];
+
+    let old = match cx.ui_state.nudge_session.as_ref() {
+        Some(session) => session.old,
+        None => current,
+    };
+    cx.ui_state.nudge_session = Some(crate::windows::scene_editor::NudgeSession {
+        selection,
+        last_nudge: std::time::Instant::now(),
+        old,
+    });
+    set_nudge_value(cx.project, selection, new);
 }
 
 /// A tab in the frame's top-left corner: `<output name> · W×H` — the answer

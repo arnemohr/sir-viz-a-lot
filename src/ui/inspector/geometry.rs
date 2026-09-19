@@ -305,6 +305,33 @@ pub fn reset_all_corner_targets(rows: u32, cols: u32) -> Vec<(usize, usize, [f32
     out
 }
 
+/// 007-T3.3 — single-corner reset target: the corner's position in the
+/// identity grid, `[c/cols, r/rows]`. Extracted from the "Reset corner"
+/// button so the stage's `⌘⌫` shortcut (`ui/stage/mod.rs`) can reuse the
+/// exact same math without depending on the button's egui-widget wiring.
+pub fn corner_reset_target(rows: u32, cols: u32, r: usize, c: usize) -> [f32; 2] {
+    let (rows, cols) = (rows.max(1) as f32, cols.max(1) as f32);
+    [c as f32 / cols, r as f32 / rows]
+}
+
+/// 007-T3.3 — push one `SetLayerWarpCorner` mutation per grid vertex,
+/// resetting the whole mesh to identity. Shared by the "Reset all
+/// corners…" confirm button below and the stage's Warp-mode right-click
+/// "Reset all corners" menu item, so the two gestures can never drift apart.
+pub fn push_reset_all_corners(cx: &mut SectionCx, idx: usize) {
+    let Some(warp) = cx.project.layers.get(idx).map(|l| l.warp.clone()) else {
+        return;
+    };
+    for (r, c, target) in reset_all_corner_targets(warp.rows, warp.cols) {
+        let in_range = warp.grid.get(r).is_some_and(|row| c < row.len());
+        if !in_range {
+            continue;
+        }
+        let m = cx.project.set_layer_warp_corner_mutation(idx, r, c, target);
+        cx.push_mutation(m);
+    }
+}
+
 fn actions_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
     let confirm_id = ui.id().with("rmap_reset_all_corners_confirm");
     let confirming: bool = ui.memory(|m| m.data.get_temp(confirm_id).unwrap_or(false));
@@ -322,10 +349,12 @@ fn actions_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
             corner: (r, c),
         } = cx.selection
         {
-            if ui.button("Reset corner").clicked() {
+            let resp = ui
+                .button("Reset corner")
+                .on_hover_text("Keyboard: \u{2318}\u{232B}");
+            if resp.clicked() {
                 let warp = &cx.project.layers[layer].warp;
-                let (rows, cols) = (warp.rows.max(1) as f32, warp.cols.max(1) as f32);
-                let target = [c as f32 / cols, r as f32 / rows];
+                let target = corner_reset_target(warp.rows, warp.cols, r, c);
                 let m = cx
                     .project
                     .set_layer_warp_corner_mutation(layer, r, c, target);
@@ -345,20 +374,7 @@ fn actions_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
                 .button(egui::RichText::new("Reset").color(theme::DESTRUCTIVE))
                 .clicked()
             {
-                let warp = &cx.project.layers[idx].warp;
-                let (rows, cols) = (warp.rows, warp.cols);
-                for (r, c, target) in reset_all_corner_targets(rows, cols) {
-                    let in_range = cx.project.layers[idx]
-                        .warp
-                        .grid
-                        .get(r)
-                        .is_some_and(|row| c < row.len());
-                    if !in_range {
-                        continue;
-                    }
-                    let m = cx.project.set_layer_warp_corner_mutation(idx, r, c, target);
-                    cx.push_mutation(m);
-                }
+                push_reset_all_corners(cx, idx);
                 ui.memory_mut(|m| m.data.insert_temp(confirm_id, false));
             }
             if ui.button("Cancel").clicked() {
@@ -417,6 +433,21 @@ mod tests {
                 .iter()
                 .all(|(_, _, p)| p.iter().all(|v| v.is_finite()))
         );
+    }
+
+    // ── 007-T3.3: corner_reset_target ─────────────────────────────────────
+
+    #[test]
+    fn corner_reset_target_is_the_identity_grid_position() {
+        assert_eq!(corner_reset_target(2, 3, 0, 0), [0.0, 0.0]);
+        assert_eq!(corner_reset_target(2, 3, 2, 3), [1.0, 1.0]);
+        assert_eq!(corner_reset_target(2, 3, 1, 2), [2.0 / 3.0, 0.5]);
+    }
+
+    #[test]
+    fn corner_reset_target_clamps_a_degenerate_mesh() {
+        let t = corner_reset_target(0, 0, 0, 0);
+        assert!(t.iter().all(|v| v.is_finite()));
     }
 
     #[test]

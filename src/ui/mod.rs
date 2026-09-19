@@ -160,6 +160,13 @@ pub struct UiState {
     /// live selection the panel scrolls back to the top, so a new object
     /// never opens mid-scroll on a section the operator did not ask for.
     pub last_inspector_selection: Selection,
+
+    // ── Stage nudge (007-T3.3) ───────────────────────────────────────
+    /// In-flight arrow-key nudge burst on the stage, for coalescing
+    /// consecutive presses on the same warp corner / mask vertex into one
+    /// undo step. See `ui::stage`'s `handle_corner_nudge`. `None` when no
+    /// burst is pending.
+    pub nudge_session: Option<crate::windows::scene_editor::NudgeSession>,
 }
 
 impl Default for UiState {
@@ -179,6 +186,7 @@ impl Default for UiState {
             effect_detail_open: None,
             collapsed_sections: std::collections::HashSet::new(),
             last_inspector_selection: Selection::None,
+            nudge_session: None,
         }
     }
 }

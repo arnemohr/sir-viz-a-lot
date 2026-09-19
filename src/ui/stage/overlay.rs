@@ -29,8 +29,8 @@ pub struct StageCx<'a> {
     pub selection: Selection,
     pub mode: EditMode,
     /// Stage zoom / pan, for overlays that need to scale their hit radius or
-    /// handle size with the view (007-T3.3's zoom-aware warp handles).
-    #[allow(dead_code)]
+    /// handle size with the view. 007-T3.3's `WarpGrid` overlay reads `zoom`
+    /// to grow the painted (not hit-tested) handle radius below 1x.
     pub zoom: f32,
     #[allow(dead_code)]
     pub pan: egui::Vec2,
@@ -119,7 +119,9 @@ impl StageOverlay for WarpGrid {
     }
     fn paint(&self, painter: &Painter, frame: Rect, cx: &StageCx) {
         if let Some(idx) = cx.selection.layer_index() {
-            scene_editor::paint_warp_grid_overlay(cx.project, idx, cx.scene, painter, frame);
+            scene_editor::paint_warp_grid_overlay(
+                cx.project, idx, cx.scene, painter, frame, cx.zoom,
+            );
         }
         scene_editor::paint_warp_snap_indicator(cx.project, cx.scene, painter, frame);
     }

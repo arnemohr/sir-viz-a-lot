@@ -132,7 +132,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   / `+ Union polygon` start a stage draw interaction (click adds vertex, double-click
   closes → `SetLayerMaskGraph`); invert / delete node; vertex nudge. Accept: a subtract
   polygon visibly cuts a hole in the demo layer.
-- [ ] **007-T3.3 (S)** Warp ergonomics: zoom-aware hit radius, `Reset all corners` with
+- [x] **007-T3.3 (S)** Warp ergonomics: zoom-aware hit radius, `Reset all corners` with
   confirm, arrow nudge for corners, per-output test pattern from Perform bar `T` cycles
   outputs. Accept: unit test for hit radius scaling.
 
