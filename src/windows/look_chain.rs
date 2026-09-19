@@ -9,7 +9,7 @@ use crate::project::command::{ModulatorField, Mutation};
 use crate::project::schema::Project;
 use crate::windows::control_panel::{
     ControlPanelState, EffectChange, command_checkbox, command_dragvalue_u32, command_slider,
-    load_presets_from_disk, modulator_slider,
+    modulator_slider,
 };
 
 // ---------------------------------------------------------------------------
@@ -753,40 +753,11 @@ pub fn show_look_chain_section(
     });
     ui.separator();
 
-    // ---- C.2 — Preset apply control (folded above the chain rail) ----------
-    // Load preset list lazily (same pattern as the old Effects tab).
-    if !st.presets_loaded {
-        st.presets = load_presets_from_disk();
-        st.presets_loaded = true;
-    }
-    if !st.presets.is_empty() {
-        ui.horizontal(|ui| {
-            ui.label("Preset:");
-            st.preset_picker_index = st.preset_picker_index.min(st.presets.len() - 1);
-            egui::ComboBox::from_id_salt("look_chain_preset_pick")
-                .selected_text(st.presets[st.preset_picker_index].name.clone())
-                .show_ui(ui, |ui| {
-                    for (i, preset) in st.presets.iter().enumerate() {
-                        if ui
-                            .selectable_label(st.preset_picker_index == i, &preset.name)
-                            .clicked()
-                        {
-                            st.preset_picker_index = i;
-                        }
-                    }
-                });
-            if ui.button("Apply").clicked() {
-                let new = st.presets[st.preset_picker_index].effects.clone();
-                st.pending_mutations
-                    .push(project.set_layer_effects_mutation(layer_idx, new));
-            }
-            if ui.button("Reload").clicked() {
-                st.presets = load_presets_from_disk();
-                st.preset_picker_index = 0;
-            }
-        });
-        ui.add_space(2.0);
-    }
+    // 007-T1.3 — the `Preset: … Apply Reload` row that used to sit here is
+    // gone. It rendered under *both* "Look chain" and the legacy "Effect
+    // chain" heading (006 §B0), so the same control appeared twice on one
+    // screen under two names. The single `Presets…` menu in the inspector's
+    // Look section (`ui/inspector/look.rs`) replaces both.
 
     if effects_len == 0 {
         ui.weak("No effects. Use '+ Add to chain' below.");

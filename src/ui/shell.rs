@@ -85,7 +85,7 @@ pub fn show(
         });
 
     // ── 2. Bottom strips ───────────────────────────────────────────────
-    show_bottom_strips(ui, project, ui_state, panel, inputs, &mut actions);
+    show_bottom_strips(ui, project, ui_state, panel, scene, inputs, &mut actions);
 
     // ── 3. Browser + inspector + 4. stage ──────────────────────────────
     // Scoped so `SectionCx`'s borrows end before the glossary window and the
@@ -138,23 +138,7 @@ fn show_inspector_panel(ui: &mut Ui, cx: &mut SectionCx) {
         egui::SidePanel::right("rmap_inspector")
             .resizable(false)
             .exact_width(INSPECTOR_RAIL_W)
-            .show_inside(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(theme::SP_2);
-                    if ui
-                        .small_button("\u{25C0}")
-                        .on_hover_text("Expand inspector")
-                        .clicked()
-                    {
-                        cx.ui_state.inspector_collapsed = false;
-                    }
-                    ui.add_space(theme::SP_2);
-                    ui.label(
-                        egui::RichText::new(crate::ui::primitives::selection_glyph(cx.selection))
-                            .color(theme::ACCENT),
-                    );
-                });
-            });
+            .show_inside(ui, |ui| inspector::show_rail(ui, cx));
         return;
     }
 
@@ -181,14 +165,15 @@ fn show_inspector_panel(ui: &mut Ui, cx: &mut SectionCx) {
     cx.ui_state.inspector_width = resp.response.rect.width();
 }
 
-/// Show-day strip, audio bands, cue strip, cue detail — unchanged from v3,
-/// re-parented under the shell. 007-T1.5 replaces the show-day strip with the
-/// perform bar and 007-T1.6 moves cue detail into the inspector.
+/// Show-day strip, audio bands, cue strip. 007-T1.5 replaces the show-day
+/// strip with the perform bar; 007-T1.3 already moved cue detail into the
+/// inspector's `cue.rs`, so the bottom edge is three strips, not four.
 fn show_bottom_strips(
     ui: &mut Ui,
     project: &mut Project,
     ui_state: &mut UiState,
     panel: &mut ControlPanelState,
+    scene: &mut SceneEditorState,
     inputs: &ControlPanelInputs,
     actions: &mut Vec<UiAction>,
 ) {
@@ -263,30 +248,19 @@ fn show_bottom_strips(
                 inputs.pending_cue,
                 inputs.transport.as_ref(),
             ) {
+                // 007-T1.3 — a cue is an object like any other: clicking its
+                // tile selects it and the inspector shows its detail. The
+                // 240 pt bottom `rmap_cue_detail_panel` that used to appear
+                // here (and eat that much stage height) is gone.
                 if let crate::controls::Command::SceneRecall(idx) = cmd {
                     ui_state.selected_cue = Some(idx);
+                    if idx < project.cues.len() {
+                        scene.selected = crate::ui::Selection::Cue(idx);
+                    }
                 }
                 actions.push(UiAction::EmitCommand(cmd));
             }
         });
-
-    if let Some(cue_idx) = ui_state.selected_cue {
-        if let Some(cue) = project.cues.get(cue_idx).cloned() {
-            egui::TopBottomPanel::bottom("rmap_cue_detail_panel")
-                .resizable(true)
-                .default_height(240.0)
-                .min_height(96.0)
-                .show_inside(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            crate::windows::control_panel::show_cue_detail_panel(
-                                ui, project, panel, ui_state, cue_idx, &cue,
-                            );
-                        });
-                });
-        }
-    }
 }
 
 /// `app.rs` dispatches one action per frame. Take the first and log the rest

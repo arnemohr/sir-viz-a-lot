@@ -1,4 +1,5 @@
-//! 007-T0.5 — the docked inspector and the [`InspectorSection`] registry.
+//! 007-T0.5 / 007-T1.3 — the docked inspector and the [`InspectorSection`]
+//! registry.
 //!
 //! **One selection, one inspector** (006 §C2). The inspector is a permanent
 //! right-hand panel that describes whatever [`Selection`] holds — a layer, an
@@ -18,8 +19,15 @@
 //! Geometry before Mask before Bindings, because that is the order an operator
 //! answers questions about a surface.
 
-pub mod legacy;
+pub mod bindings;
+pub mod cue;
+pub mod geometry;
+pub mod look;
+pub mod mask;
+pub mod output;
 pub mod registry;
+pub mod show;
+pub mod source;
 
 use crate::project::command::Mutation;
 use crate::project::schema::Project;
@@ -51,8 +59,11 @@ use crate::windows::toast::Toast;
 /// `panel` and `scene` are **transitional**: they expose the pre-007
 /// `ControlPanelState` caches (preset browser, thumbnail cache, pending
 /// queues) and the scene-editor session state (edit mode, drag, selection
-/// storage). The legacy placeholder sections need them; new sections written
-/// in Wave 1+ should not.
+/// storage). Reach for them only through the helpers below
+/// ([`SectionCx::push_mutation`], [`SectionCx::toast`], [`SectionCx::act`],
+/// [`SectionCx::select`], [`SectionCx::set_mode`]) — a section that writes
+/// `panel.pending_*` or `scene.selected` itself is re-creating the grab-bag
+/// 006 §B4 flagged.
 pub struct SectionCx<'a> {
     /// The show. Read freely; change only via [`SectionCx::push_mutation`].
     pub project: &'a mut Project,
@@ -81,13 +92,11 @@ impl SectionCx<'_> {
     }
 
     /// Queue an operator-facing toast.
-    #[allow(dead_code)] // first users land with the real sections in T1.3 / T1.7
     pub fn toast(&mut self, t: Toast) {
         self.panel.pending_toasts.push(t);
     }
 
     /// Queue a session-scoped request for `app.rs`.
-    #[allow(dead_code)] // first users land with the perform bar (T1.5) and add flows (T1.7)
     pub fn act(&mut self, a: UiAction) {
         self.actions.push(a);
     }
@@ -106,8 +115,20 @@ impl SectionCx<'_> {
         self.selection = sel;
     }
 
+    /// Switch the stage's edit mode without changing the selection.
+    ///
+    /// `select` already applies [`Selection::implies_mode`]; this is the other
+    /// direction — `Edit warp (W)` / `Edit mask (M)` put the stage into a mode
+    /// for the object the operator *already* has selected. Pre-007 both
+    /// buttons logged a line and did nothing (006 §B0).
+    pub fn set_mode(&mut self, mode: crate::windows::scene_editor::EditMode) {
+        if self.scene.mode != mode {
+            self.scene.previous_mode = Some(self.scene.mode);
+            self.scene.mode = mode;
+        }
+    }
+
     /// The selected layer, if the selection names one.
-    #[allow(dead_code)] // used by the real per-layer sections (T1.3)
     pub fn selected_layer(&self) -> Option<usize> {
         self.selection
             .layer_index()
@@ -128,6 +149,14 @@ pub trait InspectorSection {
 
     /// Operator-facing heading.
     fn title(&self) -> &str;
+
+    /// One system-font glyph for the collapsed rail (spec §8 rules out an
+    /// icon font). Default is a neutral bullet; every shipped section
+    /// overrides it, because a rail of identical bullets is a rail of
+    /// nothing.
+    fn glyph(&self) -> &'static str {
+        "\u{25AA}"
+    }
 
     /// Whether this section has anything to say about `sel`. Sections are
     /// filtered, never disabled — an inspector full of greyed-out cards is
@@ -151,40 +180,119 @@ pub fn registry() -> Vec<Box<dyn InspectorSection>> {
 
 /// Render the whole inspector body: identity header, then every applicable
 /// section as a card. Call inside the right `SidePanel`.
+///
+/// Two behaviours the card loop owns rather than each section:
+///
+/// * **collapse state** lives in `UiState::collapsed_sections`, keyed by the
+///   section id, so the rail can draw what is open and a renamed heading does
+///   not reset the operator's layout;
+/// * **scroll to top on a new selection** — clicking a different object must
+///   not open its inspector halfway down a scroll the previous object left
+///   behind.
 pub fn show_inspector(ui: &mut egui::Ui, cx: &mut SectionCx) {
     show_header(ui, cx);
     ui.add_space(theme::SP_2);
 
-    egui::ScrollArea::vertical()
+    let selection_changed = cx.ui_state.last_inspector_selection != cx.selection;
+    cx.ui_state.last_inspector_selection = cx.selection;
+
+    let mut scroll = egui::ScrollArea::vertical()
         .id_salt("rmap_inspector_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let mut sections = registry();
-            let mut shown = 0usize;
-            for section in sections.iter_mut() {
-                if !section.applies(&cx.selection, cx.project) {
-                    continue;
-                }
-                shown += 1;
-                // `id`/`title`/`default_open` are read *before* the closure so
-                // the closure's unique borrow of `section` doesn't overlap them.
-                let (id, title, open) = (
-                    section.id(),
-                    section.title().to_string(),
-                    section.default_open(),
-                );
-                primitives::section_card(ui, id, &title, open, |ui| section.show(ui, cx));
+        .auto_shrink([false, false]);
+    if selection_changed {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+
+    scroll.show(ui, |ui| {
+        let mut sections = registry();
+        let mut shown = 0usize;
+        for section in sections.iter_mut() {
+            if !section.applies(&cx.selection, cx.project) {
+                continue;
             }
-            // Breathing room so the last card never sits flush on the panel edge.
-            ui.add_space(theme::SP_4);
-            if shown == 0 {
-                ui.add_space(theme::SP_2);
-                ui.label(
-                    egui::RichText::new("Nothing to edit for this selection yet.")
-                        .color(theme::TEXT_TERTIARY),
-                );
+            shown += 1;
+            // `id`/`title`/`default_open` are read *before* the closure so
+            // the closure's unique borrow of `section` doesn't overlap them.
+            let (id, title, fallback_open) = (
+                section.id(),
+                section.title().to_string(),
+                section.default_open(),
+            );
+            let want_open = if cx.ui_state.collapsed_sections.contains(id) {
+                false
+            } else {
+                fallback_open
+            };
+            let body =
+                primitives::section_card(ui, id, &title, want_open, |ui| section.show(ui, cx));
+            // `section_card` runs the body only while the card is open, so
+            // the return value *is* the card's state — mirror it back so the
+            // rail and the next selection agree with what the operator sees.
+            if body.is_some() {
+                cx.ui_state.collapsed_sections.remove(id);
+            } else {
+                cx.ui_state.collapsed_sections.insert(id);
             }
-        });
+        }
+        // Breathing room so the last card never sits flush on the panel edge.
+        ui.add_space(theme::SP_4);
+        if shown == 0 {
+            ui.add_space(theme::SP_2);
+            ui.label(
+                egui::RichText::new("Nothing to edit for this selection yet.")
+                    .color(theme::TEXT_TERTIARY),
+            );
+        }
+    });
+}
+
+/// The collapsed inspector: a 36 px rail of section glyphs.
+///
+/// Spec §3.2 — the inspector is collapsible, never closable. The rail still
+/// answers "what could I edit here?", so it lists the glyph of every section
+/// that applies to the current selection; clicking any of them brings the
+/// panel back.
+pub fn show_rail(ui: &mut egui::Ui, cx: &mut SectionCx) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(theme::SP_2);
+        if ui
+            .small_button("\u{25C0}")
+            .on_hover_text("Expand inspector")
+            .clicked()
+        {
+            cx.ui_state.inspector_collapsed = false;
+        }
+        ui.add_space(theme::SP_2);
+        ui.label(
+            egui::RichText::new(primitives::selection_glyph(cx.selection))
+                .size(15.0)
+                .color(theme::ACCENT),
+        );
+        ui.add_space(theme::SP_2);
+
+        let sections = registry();
+        for section in sections.iter() {
+            if !section.applies(&cx.selection, cx.project) {
+                continue;
+            }
+            let collapsed = cx.ui_state.collapsed_sections.contains(section.id());
+            let color = if collapsed {
+                theme::TEXT_TERTIARY
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(section.glyph()).color(color))
+                        .frame(false),
+                )
+                .on_hover_text(section.title())
+                .clicked()
+            {
+                cx.ui_state.inspector_collapsed = false;
+            }
+        }
+    });
 }
 
 /// Selection identity: glyph · name · kind · chips (spec §3.2).

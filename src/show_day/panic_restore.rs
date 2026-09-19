@@ -9,8 +9,23 @@
 //! the (still-future) egui control-window error overlay.
 
 use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::render::RenderError;
+
+/// 007-T1.3 — how many frames this session survived by catching a panic.
+///
+/// Process-global because the counter has exactly one writer ([`run_frame`])
+/// and one reader (the inspector's Show → Diagnostics badge), and threading it
+/// through `EditingState` would put a show-day signal behind a borrow the UI
+/// does not otherwise need. Non-zero means the renderer panicked and the show
+/// kept running — the operator wants to see that *before* the log does.
+static PANIC_RESTORED: AtomicU64 = AtomicU64::new(0);
+
+/// Frames recovered from a renderer panic this session. `0` in a healthy run.
+pub fn panic_restored_count() -> u64 {
+    PANIC_RESTORED.load(Ordering::Relaxed)
+}
 
 /// Run `f` under `catch_unwind`. If `f` panics, convert the panic
 /// payload into `RenderError::RenderPanic { message }` instead of
@@ -32,6 +47,7 @@ where
     match catch_unwind(f) {
         Ok(result) => result,
         Err(payload) => {
+            PANIC_RESTORED.fetch_add(1, Ordering::Relaxed);
             let message = payload_to_message(&payload);
             tracing::error!(%message, "renderer panicked; converted to RenderPanic");
             Err(RenderError::RenderPanic { message })

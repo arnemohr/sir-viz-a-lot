@@ -8,9 +8,9 @@ If you are adding a widget to `shell.rs`, you are almost certainly in the wrong 
 `shell.rs` claims panel edges in this order, and the order is load-bearing —
 egui claims outermost-first, so the bottom bars span **under** the side panels:
 
-1. top bar (`ui::topbar`) → 2. bottom strips (show-day, audio, cue strip,
-cue detail) → 3. browser (left, 200–280) + inspector (right, 340–440, or a
-36 px rail) → 4. stage (central).
+1. top bar (`ui::topbar`) → 2. bottom strips (show-day, audio, cue strip) →
+3. browser (left, 200–280) + inspector (right, 340–440, or a 36 px rail) →
+4. stage (central).
 
 The inspector is **always present**. Collapsible to a rail, never closable —
 006 §B4: a panel you can hide is a panel you will lose.
@@ -48,8 +48,12 @@ Disjoint borrows, one frame. Three rules, each of which has already cost us a bu
 3. **Never touch GPU / windows / threads** — `cx.act(UiAction::…)`.
 
 `cx.panel` (`ControlPanelState`) and `cx.scene` (`SceneEditorState`) are
-**transitional**: they exist so the `Legacy*` placeholder sections can mount
-pre-007 bodies. New sections must not reach for them.
+**transitional**: `panel` still owns the pending-work queues, the preset
+browser and the thumbnail cache; `scene` still stores the selection and the
+edit mode. Reach for them only through the `SectionCx` helpers
+(`push_mutation`, `toast`, `act`, `select`, `set_mode`) — a section that pokes
+`panel.pending_*` or `scene.selected` directly is re-creating the grab-bag
+006 §B4 flagged.
 
 ## `Selection` is the single source of truth
 

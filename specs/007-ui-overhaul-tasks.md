@@ -59,7 +59,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   `display_name()`, double-click inline rename (→ `Mutation::SetLayerName`, new), drag
   reorder (→ existing reorder mutation), hover-revealed eye/S/M, selected row accent bar,
   `+ Add layer ▾`. Accept: rename/undo round-trip test; strip file deleted.
-- [ ] **007-T1.3 (O)** Docked inspector: `ui/inspector/*` as a permanent right `SidePanel`
+- [x] **007-T1.3 (O)** Docked inspector: `ui/inspector/*` as a permanent right `SidePanel`
   (340–440, collapsible rail). Sections `source.rs`, `look.rs` (wraps `look_chain`),
   `geometry.rs`, `mask.rs`, `bindings.rs` (initial: read-only list of bound params +
   learn button), `output.rs` (moves `output_panel.rs` content incl. edge blend),

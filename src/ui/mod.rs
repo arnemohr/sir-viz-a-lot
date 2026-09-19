@@ -147,6 +147,16 @@ pub struct UiState {
     pub ab_compare: bool,
     /// Look-chain master-detail: which `(layer, node)` row is open.
     pub effect_detail_open: Option<(usize, usize)>,
+
+    // ── Inspector (007-T1.3) ───────────────────────────────────────────
+    /// Ids of inspector sections the operator has collapsed. Absent = open.
+    /// A `HashSet` of the `&'static str` ids rather than a bool per section
+    /// so adding a section needs no field here (spec §10: ≤ 2 files).
+    pub collapsed_sections: std::collections::HashSet<&'static str>,
+    /// What the inspector rendered last frame. When this differs from the
+    /// live selection the panel scrolls back to the top, so a new object
+    /// never opens mid-scroll on a section the operator did not ask for.
+    pub last_inspector_selection: Selection,
 }
 
 impl Default for UiState {
@@ -164,6 +174,8 @@ impl Default for UiState {
             audio_bands_expanded: false,
             ab_compare: false,
             effect_detail_open: None,
+            collapsed_sections: std::collections::HashSet::new(),
+            last_inspector_selection: Selection::None,
         }
     }
 }

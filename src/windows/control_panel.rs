@@ -11,7 +11,7 @@ use std::path::Path;
 use egui::Ui;
 use serde::Deserialize;
 
-use crate::effects::{Effect, EffectNode};
+use crate::effects::EffectNode;
 use crate::modulators::Modulator;
 use crate::project::command::{ModulatorField, Mutation};
 use crate::project::schema::Project;
@@ -103,42 +103,9 @@ pub(super) fn command_dragvalue_u32(
     None
 }
 
-/// 003-T3.3 — `DragValue<f32>` companion. Same staged-memory pattern as
-/// [`command_dragvalue_u32`] but for floating-point values. Returns
-/// `Some(new)` once the edit finalises (tolerance 1e-6), `None` while
-/// interacting or when the value did not change.
-pub(super) fn command_dragvalue_f32(
-    ui: &mut egui::Ui,
-    id: &str,
-    project_value: f32,
-    range: std::ops::RangeInclusive<f32>,
-    suffix: &str,
-) -> Option<f32> {
-    let staged_id = ui.id().with("rmap_command_dragvalue_f32").with(id);
-    let staged: Option<f32> = ui.memory(|m| m.data.get_temp::<f32>(staged_id));
-    let mut shown = staged.unwrap_or(project_value);
-    let resp = ui.add(
-        egui::DragValue::new(&mut shown)
-            .range(range)
-            .suffix(suffix)
-            .speed(0.005),
-    );
-
-    if resp.drag_stopped() {
-        ui.memory_mut(|m| m.data.remove::<f32>(staged_id));
-        return ((shown - project_value).abs() > 1e-6).then_some(shown);
-    }
-    if resp.dragged() {
-        ui.memory_mut(|m| m.data.insert_temp(staged_id, shown));
-        return None;
-    }
-    if resp.changed() && (shown - project_value).abs() > 1e-6 {
-        ui.memory_mut(|m| m.data.remove::<f32>(staged_id));
-        return Some(shown);
-    }
-    None
-}
-
+// 007-T1.3 — `command_dragvalue_f32` went with the sections that used it.
+// `ui::primitives::drag_row` is the replacement (same staged-commit contract,
+// plus a label, a unit and double-click-to-reset).
 /// Operator-facing presets for `Modulator::Bpm.divisor`. The underlying
 /// field is `f32` (the period multiplier — see `Modulator::value`); we
 /// expose a small enumerated set instead of a free-form text edit so
@@ -269,17 +236,16 @@ pub struct ControlPanelState {
     /// P0.4.3 — `(layer_idx, message)` video-worker control messages to
     /// dispatch this frame. Drained alongside `pending_mutations`.
     pub pending_video_controls: Vec<(usize, crate::video_layer::VideoControl)>,
-    /// Target path for **Save** in the Project section (`*.rmap.json`).
+    /// Last-known project path, kept so a future Save-as default can prefill
+    /// it. 007-T1.3 removed the Project section's inline path field + status
+    /// line — Save / Save as… are `UiAction`s now, and the result is a toast.
     pub project_save_path: String,
-    pub project_save_message: String,
     /// Preset bundles loaded from `assets/presets/`; populated lazily on
     /// first show, refreshed via the "Reload" button (T-M7-08).
     pub presets: Vec<Preset>,
     /// `true` once a load has been attempted — keeps the empty case from
     /// re-scanning every frame.
     pub presets_loaded: bool,
-    /// Selected preset index in the FX preset dropdown; reset on layer change.
-    pub preset_picker_index: usize,
     /// 003-T4.2 — per-session egui `TextureHandle` cache for cue thumbnails,
     /// keyed by a hash of the thumbnail bytes.
     pub thumbnail_cache: crate::windows::cue_strip::ThumbnailCache,
@@ -404,225 +370,17 @@ pub fn show(
 // P6.3.1-P6.3.4 — Cue detail panel
 // ---------------------------------------------------------------------------
 
-/// P6.3.1-P6.3.4 — Cue detail panel: timing spinners (in-time, hold, out-time),
-/// fire mode picker (Follow / GoOnTrigger), BPM-quantize selector, and
-/// optional timecode trigger field.
-///
-/// Called when a cue tile is selected. Dispatches `SetCueTiming` mutations
-/// through `st.pending_mutations` on drag-release (same pattern as
-/// `command_dragvalue_f32` — no undo-stack flood during drag).
-pub(crate) fn show_cue_detail_panel(
-    ui: &mut egui::Ui,
-    project: &Project,
-    st: &mut ControlPanelState,
-    ui_state: &mut crate::ui::UiState,
-    cue_idx: usize,
-    cue: &crate::project::schema::Cue,
-) {
-    use crate::project::command::CueTimingSnapshot;
-    use crate::project::schema::{BpmQuantize, CueFireMode, TimecodePosition};
-    use crate::windows::glossary::GlossaryTerm;
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.strong(format!("Cue {} — {}", cue_idx + 1, cue.name));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("✕").clicked() {
-                ui_state.selected_cue = None;
-            }
-        });
-    });
-    ui.separator();
-
-    egui::Grid::new(("rmap_cue_detail_grid", cue_idx))
-        .num_columns(2)
-        .spacing([8.0, 4.0])
-        .show(ui, |ui| {
-            // --- P6.3.1: In-time spinner ---
-            crate::windows::glossary::glossary_label(ui, GlossaryTerm::InTime);
-            if let Some(new_in_time) = command_dragvalue_f32(
-                ui,
-                &format!("cue_in_time_{cue_idx}"),
-                cue.in_time_s,
-                0.0..=60.0,
-                " s",
-            ) {
-                let old = CueTimingSnapshot::from_cue(cue);
-                let mut new_snap = old.clone();
-                new_snap.in_time_s = new_in_time;
-                st.pending_mutations
-                    .push(project.set_cue_timing_mutation(cue_idx, new_snap));
-            }
-            ui.end_row();
-
-            // --- P6.3.1: Hold-time spinner ---
-            crate::windows::glossary::glossary_label(ui, GlossaryTerm::HoldTime);
-            ui.horizontal(|ui| {
-                // Checkbox for "∞" (indefinite hold = None).
-                let mut infinite = cue.hold_time_s.is_none();
-                if ui.checkbox(&mut infinite, "∞").changed() {
-                    let old = CueTimingSnapshot::from_cue(cue);
-                    let mut new_snap = old.clone();
-                    new_snap.hold_time_s = if infinite { None } else { Some(0.0) };
-                    st.pending_mutations
-                        .push(project.set_cue_timing_mutation(cue_idx, new_snap));
-                }
-                if !infinite {
-                    let hold_s = cue.hold_time_s.unwrap_or(0.0);
-                    if let Some(new_hold) = command_dragvalue_f32(
-                        ui,
-                        &format!("cue_hold_{cue_idx}"),
-                        hold_s,
-                        0.0..=300.0,
-                        " s",
-                    ) {
-                        let old = CueTimingSnapshot::from_cue(cue);
-                        let mut new_snap = old.clone();
-                        new_snap.hold_time_s = Some(new_hold);
-                        st.pending_mutations
-                            .push(project.set_cue_timing_mutation(cue_idx, new_snap));
-                    }
-                }
-            });
-            ui.end_row();
-
-            // --- P6.3.1: Out-time spinner ---
-            crate::windows::glossary::glossary_label(ui, GlossaryTerm::OutTime);
-            if let Some(new_out_time) = command_dragvalue_f32(
-                ui,
-                &format!("cue_out_time_{cue_idx}"),
-                cue.out_time_s,
-                0.0..=60.0,
-                " s",
-            ) {
-                let old = CueTimingSnapshot::from_cue(cue);
-                let mut new_snap = old.clone();
-                new_snap.out_time_s = new_out_time;
-                st.pending_mutations
-                    .push(project.set_cue_timing_mutation(cue_idx, new_snap));
-            }
-            ui.end_row();
-
-            // --- P6.3.2: Fire mode picker ---
-            crate::windows::glossary::glossary_label(ui, GlossaryTerm::FollowMode);
-            ui.horizontal(|ui| {
-                let mut fire_mode = cue.fire_mode;
-                let changed = ui
-                    .radio_value(&mut fire_mode, CueFireMode::GoOnTrigger, "Go-on-trigger")
-                    .changed()
-                    || ui
-                        .radio_value(&mut fire_mode, CueFireMode::Follow, "Follow")
-                        .changed();
-                if changed {
-                    let old = CueTimingSnapshot::from_cue(cue);
-                    let mut new_snap = old.clone();
-                    new_snap.fire_mode = fire_mode;
-                    st.pending_mutations
-                        .push(project.set_cue_timing_mutation(cue_idx, new_snap));
-                }
-            });
-            ui.end_row();
-
-            // --- P6.3.3: BPM quantize selector ---
-            crate::windows::glossary::glossary_label(ui, GlossaryTerm::BpmQuantize);
-            ui.horizontal(|ui| {
-                let current_bars = match cue.bpm_quantize {
-                    BpmQuantize::Off => 0u8,
-                    BpmQuantize::Bars(n) => n,
-                };
-                let options: &[(u8, &str)] = &[
-                    (0, "Off"),
-                    (1, "1 bar"),
-                    (2, "2 bars"),
-                    (4, "4 bars"),
-                    (8, "8 bars"),
-                ];
-                let mut selected = current_bars;
-                let mut changed = false;
-                for &(bars, label) in options {
-                    changed |= ui.radio_value(&mut selected, bars, label).changed();
-                }
-                if changed {
-                    let old = CueTimingSnapshot::from_cue(cue);
-                    let mut new_snap = old.clone();
-                    new_snap.bpm_quantize = if selected == 0 {
-                        BpmQuantize::Off
-                    } else {
-                        BpmQuantize::Bars(selected)
-                    };
-                    st.pending_mutations
-                        .push(project.set_cue_timing_mutation(cue_idx, new_snap));
-                }
-            });
-            ui.end_row();
-
-            // --- P6.3.4: Timecode trigger field ---
-            crate::windows::glossary::glossary_label(ui, GlossaryTerm::TimecodePosition);
-            ui.horizontal(|ui| {
-                let mut enabled = cue.timecode_trigger.is_some();
-                let pos = cue.timecode_trigger.unwrap_or(TimecodePosition {
-                    hh: 0,
-                    mm: 0,
-                    ss: 0,
-                    ff: 0,
-                });
-                if ui.checkbox(&mut enabled, "").changed() {
-                    let old = CueTimingSnapshot::from_cue(cue);
-                    let mut new_snap = old.clone();
-                    new_snap.timecode_trigger = if enabled { Some(pos) } else { None };
-                    st.pending_mutations
-                        .push(project.set_cue_timing_mutation(cue_idx, new_snap));
-                }
-                ui.add_enabled_ui(enabled, |ui| {
-                    // HH:MM:SS:FF spinners.
-                    let mut hh = pos.hh;
-                    let mut mm = pos.mm;
-                    let mut ss = pos.ss;
-                    let mut ff = pos.ff;
-                    let hh_resp = ui.add(egui::DragValue::new(&mut hh).range(0..=23u8).suffix("h"));
-                    let mm_resp = ui.add(egui::DragValue::new(&mut mm).range(0..=59u8).suffix("m"));
-                    let ss_resp = ui.add(egui::DragValue::new(&mut ss).range(0..=59u8).suffix("s"));
-                    let ff_resp = ui.add(egui::DragValue::new(&mut ff).range(0..=29u8).suffix("f"));
-                    let any_stopped = hh_resp.drag_stopped()
-                        || mm_resp.drag_stopped()
-                        || ss_resp.drag_stopped()
-                        || ff_resp.drag_stopped();
-                    if any_stopped && enabled {
-                        let new_pos = TimecodePosition { hh, mm, ss, ff };
-                        let old = CueTimingSnapshot::from_cue(cue);
-                        let mut new_snap = old.clone();
-                        new_snap.timecode_trigger = Some(new_pos);
-                        st.pending_mutations
-                            .push(project.set_cue_timing_mutation(cue_idx, new_snap));
-                    }
-                });
-            });
-            ui.end_row();
-        });
-}
-
 // 003-T3.6: show_mapping_tab deleted. Mapping content has fully migrated to
 // Advanced > Selected layer > Mapping (T3.15). Zone templates + corner-pin
 // direct manipulation are reachable via the canvas (T3.5). The
 // checker-pattern 480×270 placeholder canvas is gone.
 
-pub(super) fn effect_label(e: &Effect) -> &'static str {
-    match e {
-        Effect::Color { .. } => "Color",
-        Effect::Tint { .. } => "Tint",
-        Effect::Blur { .. } => "Blur",
-        Effect::Transform { .. } => "Transform",
-        Effect::External { .. } => "External",
-        // PCleanup.1.3 — per-layer treatment dispatch.
-        Effect::Treatment { .. } => "Treatment",
-        // PCleanup.1.4 — feedback / trails.
-        Effect::Feedback { .. } => "Feedback",
-        // 005-T2.2 — light trail comet.
-        Effect::LightTrail { .. } => "Light trail",
-    }
-}
+// 007-T1.3 — `effect_label` and `show_effect` went with the legacy
+// `Effect chain` section they served. The Look chain (`windows::look_chain`)
+// renders effect rows through its own master-detail surface, and the
+// inspector's Bindings section carries the only other effect-name table.
 
-/// 003-T1.21 — staged change emitted from `show_effect` when a non-modulator
+/// 003-T1.21 — staged change emitted when a non-modulator
 /// slider commits. The caller composes this with the pre-edit effects snapshot
 /// to build a `Mutation::SetLayerEffects`.
 ///
@@ -645,242 +403,6 @@ pub(crate) enum EffectChange {
         field: ModulatorField,
         new: crate::modulators::Modulator,
     },
-}
-
-pub(super) fn show_effect(
-    ui: &mut Ui,
-    idx: usize,
-    effect: &mut Effect,
-    inside_advanced: bool,
-    // P0.2.5: layer index, needed to construct `LearnTarget` for the
-    // MIDI-learn context menu inside `modulator_slider`.
-    layer_idx: usize,
-) -> Option<EffectChange> {
-    #[allow(unused_mut)]
-    let mut change: Option<EffectChange> = None;
-    match effect {
-        Effect::Color {
-            hue,
-            saturation,
-            brightness,
-            contrast,
-        } => {
-            change = change.or(modulator_slider(
-                ui,
-                (idx, "hue"),
-                "hue (deg)",
-                hue,
-                -180.0..=180.0,
-                ModulatorField::ColorHue,
-                idx,
-                layer_idx,
-            ));
-            change = change.or(modulator_slider(
-                ui,
-                (idx, "sat"),
-                "saturation",
-                saturation,
-                0.0..=2.0,
-                ModulatorField::ColorSaturation,
-                idx,
-                layer_idx,
-            ));
-            change = change.or(modulator_slider(
-                ui,
-                (idx, "bri"),
-                "brightness",
-                brightness,
-                -1.0..=1.0,
-                ModulatorField::ColorBrightness,
-                idx,
-                layer_idx,
-            ));
-            change = change.or(modulator_slider(
-                ui,
-                (idx, "con"),
-                "contrast",
-                contrast,
-                0.0..=2.0,
-                ModulatorField::ColorContrast,
-                idx,
-                layer_idx,
-            ));
-        }
-        Effect::Tint { .. } => {
-            ui.label("(Tint not yet implemented; see Effect::Tint stub)");
-        }
-        Effect::Blur { radius_px } => {
-            change = change.or(modulator_slider(
-                ui,
-                (idx, "blur"),
-                "radius (px)",
-                radius_px,
-                0.0..=32.0,
-                ModulatorField::BlurRadius,
-                idx,
-                layer_idx,
-            ));
-        }
-        Effect::Transform {
-            translate,
-            rotate_deg,
-            scale_x,
-            scale_y,
-        } => {
-            if let Some(new) = command_slider(
-                ui,
-                &format!("effect_{idx}_tx"),
-                "tx",
-                translate[0],
-                -1.0..=1.0,
-            ) {
-                change = Some(EffectChange::TransformTranslateX(new));
-            }
-            if let Some(new) = command_slider(
-                ui,
-                &format!("effect_{idx}_ty"),
-                "ty",
-                translate[1],
-                -1.0..=1.0,
-            ) {
-                change = change.or(Some(EffectChange::TransformTranslateY(new)));
-            }
-            change = change.or(modulator_slider(
-                ui,
-                (idx, "rot"),
-                "rotate (deg)",
-                rotate_deg,
-                -180.0..=180.0,
-                ModulatorField::TransformRotateDeg,
-                idx,
-                layer_idx,
-            ));
-            change = change.or(modulator_slider(
-                ui,
-                (idx, "scx"),
-                "scale x",
-                scale_x,
-                0.1..=3.0,
-                ModulatorField::TransformScaleX,
-                idx,
-                layer_idx,
-            ));
-            change = change.or(modulator_slider(
-                ui,
-                (idx, "scy"),
-                "scale y",
-                scale_y,
-                0.1..=3.0,
-                ModulatorField::TransformScaleY,
-                idx,
-                layer_idx,
-            ));
-        }
-        Effect::External { id, params } => {
-            // P2.7.3: when no external passes are registered (id is empty —
-            // freshly added via the menu) show the operator-facing placeholder.
-            // For projects already carrying a configured External effect (non-
-            // empty id) fall through to the id/JSON display so the operator can
-            // see what is wired. A future refactor that threads ExternalRegistry
-            // into this call site can gate on `registry.is_empty()` instead of
-            // `id.is_empty()` for a finer-grained "no matching pass" note.
-            if id.is_empty() {
-                ui.label(
-                    "No external passes registered \u{2014} connect a plugin to populate this entry.",
-                );
-            } else {
-                // T3.17: raw JSON only inside Advanced. `show_effect` is
-                // only called from `advanced::show_effect_chain`, so
-                // `inside_advanced` is always true today. The flag guards a
-                // future surface that might call `show_effect` outside Advanced.
-                ui.label(format!("id: {id}"));
-                if inside_advanced {
-                    ui.label("params (JSON, edited via project file):");
-                    ui.label(
-                        serde_json::to_string_pretty(params)
-                            .unwrap_or_else(|_| "<unprintable>".into()),
-                    );
-                } else {
-                    ui.label("This effect is configured in the project file.");
-                }
-            }
-        }
-        Effect::Feedback { decay, offset } => {
-            // PCleanup.1.4 — feedback / trails. `decay` is the
-            // Modulator-driven mix factor; `offset` is a static UV-space
-            // [f32; 2]. Modulator slider for decay; plain DragValue for
-            // each offset axis.
-            {
-                change = change.or(modulator_slider(
-                    ui,
-                    (idx, "decay"),
-                    "decay (0=no trail, 1=hold)",
-                    decay,
-                    0.0..=1.0,
-                    ModulatorField::FeedbackDecay,
-                    idx,
-                    layer_idx,
-                ));
-            }
-            ui.horizontal(|row| {
-                row.label("offset");
-                row.add(
-                    egui::DragValue::new(&mut offset[0])
-                        .speed(0.001)
-                        .range(-1.0..=1.0)
-                        .prefix("x: "),
-                );
-                row.add(
-                    egui::DragValue::new(&mut offset[1])
-                        .speed(0.001)
-                        .range(-1.0..=1.0)
-                        .prefix("y: "),
-                );
-            });
-        }
-        // 005-T2.2 — placeholder; full widget set lands in T4.1.
-        Effect::LightTrail { .. } => {
-            ui.label("Light trail (params UI: T4.1)");
-        }
-        Effect::Treatment { id, params, .. } => {
-            // PCleanup.1.3 — per-layer treatment dispatch. Inline editor
-            // is read-only in this first cut; PCleanup.1.3.2 will add the
-            // treatment-picker dropdown + per-param sliders sourced from
-            // `treatments::param_descriptors(id)`. Until that lands, the
-            // operator authors the effect by JSON-editing the project
-            // file (same workflow as `Effect::External`).
-            if id.is_empty() {
-                ui.label(
-                    "Treatment id not set \u{2014} pick a preset from \
-                     `treatments::registry()` in the project file.",
-                );
-            } else {
-                ui.label(format!("id: {id}"));
-                if inside_advanced {
-                    if params.is_empty() {
-                        ui.label("params: (defaults from descriptor)");
-                    } else {
-                        ui.label("params (key \u{2192} value):");
-                        // Stable display order (sort by key) so the operator
-                        // sees a consistent UI between frames.
-                        let mut keys: Vec<&String> = params.keys().collect();
-                        keys.sort();
-                        for k in keys {
-                            if let Some(v) = params.get(k) {
-                                ui.label(format!("  {k} = {v}"));
-                            }
-                        }
-                    }
-                } else {
-                    ui.label(
-                        "This treatment is configured in the project file \
-                         (slider UI coming in PCleanup.1.3.2).",
-                    );
-                }
-            }
-        }
-    }
-    change
 }
 
 /// Construct a fresh `Modulator` payload for a newly-picked

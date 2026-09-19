@@ -1,11 +1,10 @@
 //! winit `ApplicationHandler`-driven window management. The output window
 //! lives on the projector; the control window lives on the primary display.
 
-// 004-P1.UX — renamed from `advanced` to `controls`; the panel now
-// hosts both per-layer and project-level controls, so the
-// "Advanced = expert-only" framing no longer fit.
+// 007-T1.3 — `controls`, `inspector` and `output_panel` are gone. Their
+// content is the docked inspector's real sections (`src/ui/inspector/*`);
+// nothing here renders per-layer, per-output or show-level controls any more.
 pub mod anim;
-pub mod controls;
 // 004-V31.9.2: audio bands strip — gated on the `audio` feature so the
 // module is entirely absent from the build graph when it is off.
 #[cfg(feature = "audio")]
@@ -16,14 +15,12 @@ pub mod control_panel;
 pub mod cue_strip;
 pub mod file_dialogs;
 pub mod glossary;
-pub mod inspector;
 pub mod launcher;
 // 004-T1.24 — Look chain section: unified per-layer effect chain UI.
 pub mod look_chain;
 // 004-T1.33 — once-per-machine onboarding toasts + UiFlags persistence.
 pub mod onboarding;
 pub mod output;
-pub mod output_panel;
 pub mod preset_browser;
 pub mod preset_io;
 pub mod preset_stars;

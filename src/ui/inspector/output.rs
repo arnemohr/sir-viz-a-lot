@@ -1,291 +1,363 @@
-//! P0.8.1 — Output panel.
+//! 007-T1.3 — **Output**: one projector, everything about it.
 //!
-//! Activates when `project.output_targets.len() >= 2`. Renders an
-//! edge-blend section at panel level (single shared edge per the v0.4
-//! data model — `Project.edge_blend: Option<EdgeBlendConfig>`) plus
-//! a sub-card per output target. Each sub-card carries:
-//!   * Header: "Output N: {monitor name}"
-//!   * Placeholder preview thumbnail (v3.1 widget reuse deferred —
-//!     just an empty rect with a label).
-//!   * Per-output RGB matrix editor (the 3×3 grid from P0.8.3,
-//!     parameterised on output_idx via the extended
-//!     `SetOutputRgbMatrix` Mutation).
+//! Spec §4 row 10. This is `windows/output_panel.rs` moved into the registry
+//! and re-ordered. Three 006 findings drove the changes:
 //!
-//! PCleanup.7.3 — per-output gamma / brightness / contrast trims now ship.
-//! `OutputTarget.{gamma,brightness,contrast}_override: Option<f32>` are
-//! authored via the per-sub-card sliders below, and the gamma render
-//! pass at `src/app.rs::render_m5_passes_5_6` resolves them via a
-//! cascading lookup `output.override.or(project.override).unwrap_or(master)`.
-//!
-//! **Edge-blend lives at panel level, not per-sub-card.** v0.4 has one
-//! shared edge between outputs[0] and outputs[1]. Phase 7 generalises
-//! to per-edge / per-output topology; until then a single panel-level
-//! control matches the data model. The placement rationale:
-//! `Project.edge_blend: Option<EdgeBlendConfig>` is a single shared
-//! config — there is no `outputs[i].edge_blend`. Rendering it at
-//! panel level (above the sub-cards) avoids the false impression that
-//! it belongs to one particular output.
+//! * §B0 — the Output panel opened as a right `SidePanel` *behind* the
+//!   floating Controls window, and the stage did not re-fit, so two of four
+//!   warp handles sat under it. There is no separate panel now: selecting an
+//!   output (top-bar chip, or the Outputs list in the Show state) fills the
+//!   inspector that is already there.
+//! * §B0 — `Edge-Blend Region` rendered *above* the output heading, orphaned
+//!   from the output it belongs to. It now sits inside the card, under the
+//!   output that owns the seam.
+//! * the old code documented an egui id collision between the single-output
+//!   RGB grid and the per-output one (`rmap_rgb_matrix_grid_0` twice). Every
+//!   id here is salted with the output index, so the two can never collide
+//!   again — there is only ever one output rendered per selection anyway.
 
 use egui::Ui;
 
 use crate::project::schema::{EdgeBlendConfig, FalloffCurve, Project};
-use crate::windows::control_panel::{ControlPanelAction, ControlPanelState};
-use crate::windows::controls::show_rgb_matrix_editor;
+use crate::ui::{SectionCx, Selection};
+use crate::windows::control_panel::ControlPanelState;
 use crate::windows::glossary::{GlossaryTerm, glossary_label};
 use crate::windows::theme;
+
+use super::InspectorSection;
 
 #[cfg(feature = "lighting")]
 use crate::lighting::fixture::FixtureGroup;
 #[cfg(feature = "lighting")]
 use crate::project::command::Mutation;
 
-/// Render the Output panel body.
+pub struct OutputSection;
+
+impl InspectorSection for OutputSection {
+    fn id(&self) -> &'static str {
+        "output"
+    }
+    fn title(&self) -> &str {
+        "Output"
+    }
+    fn glyph(&self) -> &'static str {
+        "\u{25A7}" // ▧
+    }
+    fn applies(&self, sel: &Selection, p: &Project) -> bool {
+        matches!(sel, Selection::Output(i) if *i < p.output_targets.len())
+    }
+    fn show(&mut self, ui: &mut Ui, cx: &mut SectionCx) {
+        let Selection::Output(i) = cx.selection else {
+            return;
+        };
+        if i >= cx.project.output_targets.len() {
+            return;
+        }
+
+        monitor_row(ui, cx, i);
+        ui.add_space(theme::SP_2);
+        show_rgb_matrix_editor(ui, cx.project, cx.panel, i);
+        ui.add_space(theme::SP_2);
+        trim_rows(ui, cx, i);
+
+        // Edge blend belongs to the *seam*, which v0.4 models as one shared
+        // `Project.edge_blend` between outputs 0 and 1. Rendering it under
+        // output 0 keeps it attached to an output (006 §B0) without claiming
+        // it belongs to only one of the pair — the heading names both.
+        if i == 0 && cx.project.output_targets.len() >= 2 {
+            ui.add_space(theme::SP_2);
+            ui.separator();
+            edge_blend_rows(ui, cx);
+        }
+
+        #[cfg(feature = "lighting")]
+        {
+            ui.add_space(theme::SP_2);
+            ui.separator();
+            egui::CollapsingHeader::new(
+                egui::RichText::new("Art-Net \u{00B7} legacy fixture groups")
+                    .color(theme::TEXT_SECONDARY),
+            )
+            .id_salt(("rmap_output_lighting", i))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Superseded by the Rig (universes + fixtures) in 007-T2.6; \
+                         kept so existing shows stay editable.",
+                    )
+                    .small()
+                    .color(theme::TEXT_TERTIARY),
+                );
+                show_lighting_section(ui, cx.project, cx.panel);
+            });
+        }
+    }
+}
+
+fn monitor_row(ui: &mut Ui, cx: &mut SectionCx, i: usize) {
+    let fallback = cx.project.output_targets[i].fallback_index;
+    let name = cx
+        .inputs
+        .monitor_names
+        .get(fallback)
+        .cloned()
+        .unwrap_or_else(|| format!("Display {fallback}"));
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        ui.label(egui::RichText::new("Monitor").color(theme::TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(name).color(theme::TEXT_PRIMARY));
+        });
+    });
+    let (w, h) = cx
+        .project
+        .output_resolution
+        .unwrap_or(cx.inputs.output_size);
+    if w > 0 && h > 0 {
+        ui.horizontal(|ui| {
+            ui.set_min_height(theme::ROW_H);
+            ui.label(egui::RichText::new("Resolution").color(theme::TEXT_SECONDARY));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!("{w}\u{00D7}{h}"))
+                        .monospace()
+                        .color(theme::TEXT_PRIMARY),
+                );
+            });
+        });
+    }
+}
+
+/// Per-projector gamma / brightness / contrast. Each is `Option<f32>`:
+/// unticked means "inherit", and the inherited value is shown so the operator
+/// can see what they would be overriding.
+fn trim_rows(ui: &mut Ui, cx: &mut SectionCx, i: usize) {
+    ui.label(
+        egui::RichText::new("Trims (this output only)")
+            .small()
+            .color(theme::TEXT_TERTIARY),
+    );
+
+    let inherited = [
+        cx.project.gamma_override.unwrap_or(cx.project.gamma),
+        cx.project
+            .brightness_override
+            .unwrap_or(cx.project.brightness),
+        cx.project.contrast_override.unwrap_or(cx.project.contrast),
+    ];
+    let current = [
+        cx.project.output_targets[i].gamma_override,
+        cx.project.output_targets[i].brightness_override,
+        cx.project.output_targets[i].contrast_override,
+    ];
+    let specs: [(&str, std::ops::RangeInclusive<f32>); 3] = [
+        ("Gamma", 0.5..=2.5),
+        ("Brightness", -1.0..=1.0),
+        ("Contrast", 0.5..=2.0),
+    ];
+
+    for (slot, (label, range)) in specs.into_iter().enumerate() {
+        let mut enabled = current[slot].is_some();
+        let mut new_value: Option<Option<f32>> = None;
+        ui.horizontal(|ui| {
+            ui.set_min_height(theme::ROW_H);
+            if ui.checkbox(&mut enabled, label).changed() {
+                new_value = Some(enabled.then_some(inherited[slot]));
+            }
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| match current[slot] {
+                    Some(v) => {
+                        let mut edit = v;
+                        let resp = ui.add(
+                            egui::DragValue::new(&mut edit)
+                                .range(range.clone())
+                                .speed((range.end() - range.start()) / 400.0)
+                                .fixed_decimals(2),
+                        );
+                        if (resp.drag_stopped() || resp.lost_focus()) && (edit - v).abs() > 1e-4 {
+                            new_value = Some(Some(edit));
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            egui::RichText::new(format!("inherits {:.2}", inherited[slot]))
+                                .small()
+                                .color(theme::TEXT_TERTIARY),
+                        );
+                    }
+                },
+            );
+        });
+        let Some(v) = new_value else { continue };
+        let m = match slot {
+            0 => cx.project.set_output_gamma_override_mutation(i, v),
+            1 => cx.project.set_output_brightness_override_mutation(i, v),
+            _ => cx.project.set_output_contrast_override_mutation(i, v),
+        };
+        cx.push_mutation(m);
+    }
+}
+
+fn edge_blend_rows(ui: &mut Ui, cx: &mut SectionCx) {
+    ui.label(
+        egui::RichText::new("Edge blend \u{00B7} Output 0 \u{2194} 1")
+            .small()
+            .color(theme::TEXT_TERTIARY),
+    );
+
+    let mut enabled = cx.project.edge_blend.is_some();
+    if ui.checkbox(&mut enabled, "Blend the seam").changed() {
+        let cfg = enabled.then(EdgeBlendConfig::default);
+        let m = cx.project.set_edge_blend_mutation(cfg);
+        cx.push_mutation(m);
+    }
+    let Some(cfg) = cx.project.edge_blend else {
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        ui.label(egui::RichText::new("Overlap").color(theme::TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut px = cfg.overlap_px;
+            let resp = ui.add(
+                egui::DragValue::new(&mut px)
+                    .range(0u32..=512)
+                    .suffix(" px"),
+            );
+            if (resp.drag_stopped() || resp.lost_focus()) && px != cfg.overlap_px {
+                let m = cx.project.set_edge_blend_mutation(Some(EdgeBlendConfig {
+                    overlap_px: px,
+                    falloff_curve: cfg.falloff_curve,
+                }));
+                cx.push_mutation(m);
+            }
+        });
+    });
+
+    let mut staged: Option<FalloffCurve> = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        ui.label(egui::RichText::new("Falloff").color(theme::TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            for (curve, label) in [
+                (FalloffCurve::Cosine, "Cosine"),
+                (FalloffCurve::Linear, "Linear"),
+            ] {
+                if ui
+                    .selectable_label(cfg.falloff_curve == curve, label)
+                    .clicked()
+                {
+                    staged = Some(curve);
+                }
+            }
+        });
+    });
+    if let Some(curve) = staged {
+        if curve != cfg.falloff_curve {
+            let m = cx.project.set_edge_blend_mutation(Some(EdgeBlendConfig {
+                overlap_px: cfg.overlap_px,
+                falloff_curve: curve,
+            }));
+            cx.push_mutation(m);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RGB matrix (moved verbatim from `windows::controls::show_rgb_matrix_editor`)
+// ---------------------------------------------------------------------------
+
+/// 3×3 RGB matrix editor with per-cell spinners + reset-to-identity.
 ///
-/// Called from `advanced::show` when `project.output_targets.len() >= 2`,
-/// inside an `egui::CollapsingHeader`. The function is also `pub` so future
-/// callers (mode-pill panel, inspector) can embed it directly.
-///
-/// `monitor_names` is the live list returned by `crate::monitors::list()`
-/// (or an empty slice in headless tests). Sub-card headers fall back to
-/// `"Display {fallback_index}"` when the list is shorter than the index.
-pub fn show(
+/// The grid id is salted with `output_idx`; the pre-007 code had the same
+/// widget mounted twice (single-output path and per-output sub-card) and
+/// documented the resulting `rmap_rgb_matrix_grid_0` collision.
+fn show_rgb_matrix_editor(
     ui: &mut Ui,
     project: &mut Project,
     st: &mut ControlPanelState,
-    monitor_names: &[String],
-) -> ControlPanelAction {
-    // -------------------------------------------------------------------------
-    // 1. Edge-blend section (panel level)
-    //
-    // v0.4 data model: one shared `Project.edge_blend: Option<EdgeBlendConfig>`
-    // between outputs[0] and outputs[1]. Placing this control above the per-
-    // output sub-cards makes the panel-level scope visible to the operator.
-    // Phase 7 will generalise to per-edge configs at which point this section
-    // moves or is duplicated per sub-card.
-    // -------------------------------------------------------------------------
-    glossary_label(ui, GlossaryTerm::EdgeBlendRegion);
+    output_idx: usize,
+) {
+    use crate::project::schema::rgb_matrix_identity;
 
-    let edge_blend_enabled = project.edge_blend.is_some();
-    let mut new_enabled = edge_blend_enabled;
-    if ui.checkbox(&mut new_enabled, "Enable").changed() {
-        let new_cfg = if new_enabled {
-            Some(EdgeBlendConfig::default())
-        } else {
-            None
-        };
-        st.pending_mutations
-            .push(project.set_edge_blend_mutation(new_cfg));
-    }
+    let identity = rgb_matrix_identity();
+    let current_matrix = project
+        .output_targets
+        .get(output_idx)
+        .map(|t| t.rgb_matrix)
+        .unwrap_or(identity);
+    let is_identity = current_matrix == identity;
 
-    if let Some(cfg) = project.edge_blend {
-        ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        glossary_label(ui, GlossaryTerm::RgbMatrix);
+        if !is_identity {
+            ui.colored_label(theme::ACCENT, "\u{25CF}");
+        }
+    });
 
-        // Overlap width slider (0..=512 px).
-        ui.horizontal(|ui| {
-            ui.label("Overlap:");
-            let mut overlap_px = cfg.overlap_px;
-            let resp = ui.add(egui::Slider::new(&mut overlap_px, 0u32..=512).suffix(" px"));
-            if (resp.drag_stopped() || resp.lost_focus()) && overlap_px != cfg.overlap_px {
-                let new_cfg = EdgeBlendConfig {
-                    overlap_px,
-                    falloff_curve: cfg.falloff_curve,
-                };
-                st.pending_mutations
-                    .push(project.set_edge_blend_mutation(Some(new_cfg)));
+    let mut new_matrix = current_matrix;
+    let mut changed = false;
+    let row_labels = ["R out", "G out", "B out"];
+    let col_labels = ["\u{00B7}R", "\u{00B7}G", "\u{00B7}B"];
+    egui::Grid::new(("rmap_rgb_matrix_grid", output_idx))
+        .num_columns(4)
+        .spacing([6.0, 4.0])
+        .show(ui, |ui| {
+            ui.label("");
+            for col in col_labels {
+                ui.weak(col);
+            }
+            ui.end_row();
+            for (r, row_label) in row_labels.iter().enumerate() {
+                ui.weak(*row_label);
+                for cell in new_matrix[r].iter_mut() {
+                    let mut v = *cell;
+                    let resp = ui.add(
+                        egui::DragValue::new(&mut v)
+                            .speed(0.005)
+                            .range(-2.0..=2.0_f32)
+                            .fixed_decimals(3),
+                    );
+                    if resp.changed() && (v - *cell).abs() > 0.0 {
+                        *cell = v;
+                        changed = true;
+                    }
+                }
+                ui.end_row();
             }
         });
 
-        // Falloff curve picker.
-        ui.horizontal(|ui| {
-            ui.label("Falloff:");
-            let current_label = match cfg.falloff_curve {
-                FalloffCurve::Linear => "Linear",
-                FalloffCurve::Cosine => "Cosine",
-            };
-            egui::ComboBox::from_id_salt("output_panel_falloff_curve")
-                .selected_text(current_label)
-                .show_ui(ui, |ui| {
-                    let mut selected = cfg.falloff_curve;
-                    ui.selectable_value(&mut selected, FalloffCurve::Linear, "Linear");
-                    ui.selectable_value(&mut selected, FalloffCurve::Cosine, "Cosine");
-                    if selected != cfg.falloff_curve {
-                        let new_cfg = EdgeBlendConfig {
-                            overlap_px: cfg.overlap_px,
-                            falloff_curve: selected,
-                        };
-                        st.pending_mutations
-                            .push(project.set_edge_blend_mutation(Some(new_cfg)));
-                    }
-                });
-        });
+    if changed && new_matrix != current_matrix {
+        st.pending_mutations
+            .push(project.set_output_rgb_matrix_mutation(output_idx, new_matrix));
     }
 
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
-
-    // -------------------------------------------------------------------------
-    // 2. Per-output sub-cards
-    //
-    // One `egui::Frame::group` per `output_targets[i]`, in index order.
-    // Each card contains:
-    //   a) Header line: "Output {i}: {monitor name}"
-    //   b) Placeholder preview thumbnail (160×90)
-    //   c) Per-output RGB matrix editor
-    // -------------------------------------------------------------------------
-    // Collect a snapshot of target count + fallback indices to avoid
-    // a borrow conflict between `project.output_targets` (needed for
-    // the header) and `show_rgb_matrix_editor` (takes `&mut Project`).
-    let fallback_indices: Vec<usize> = project
-        .output_targets
-        .iter()
-        .map(|t| t.fallback_index)
-        .collect();
-
-    for (i, &fallback_index) in fallback_indices.iter().enumerate() {
-        let name = monitor_names
-            .get(fallback_index)
-            .cloned()
-            .unwrap_or_else(|| format!("Display {fallback_index}"));
-
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                // ---- a) Header --------------------------------------------------
-                ui.strong(format!("Output {i}: {name}"));
-                ui.add_space(4.0);
-
-                // ---- b) Placeholder preview thumbnail ---------------------------
-                // TODO: P0.8.1 placeholder — wire to v3.1 preview-thumbnail
-                // widget when it lands.
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(160.0, 90.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 4.0, theme::BG_PANEL);
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Preview pending",
-                    egui::FontId::proportional(11.0),
-                    theme::TEXT_SECONDARY,
-                );
-                ui.add_space(4.0);
-
-                // ---- c) Per-output RGB matrix editor ----------------------------
-                show_rgb_matrix_editor(ui, project, st, i);
-
-                // ---- d) PCleanup.7.3 — per-output gamma / brightness / contrast.
-                // Sliders enable when the operator ticks the "override" box;
-                // unticking sets the field back to None so the gamma render
-                // path falls through to the project-level override (and
-                // ultimately the master).
-                ui.add_space(6.0);
-                ui.label("Per-projector trims (override for this output only):");
-                let inherited_gamma = project.gamma_override.unwrap_or(project.gamma);
-                let inherited_brightness =
-                    project.brightness_override.unwrap_or(project.brightness);
-                let inherited_contrast = project.contrast_override.unwrap_or(project.contrast);
-                let cur_gamma_override = project.output_targets[i].gamma_override;
-                let cur_brightness_override = project.output_targets[i].brightness_override;
-                let cur_contrast_override = project.output_targets[i].contrast_override;
-
-                // -- Gamma override --
-                ui.horizontal(|row| {
-                    let mut enabled = cur_gamma_override.is_some();
-                    if row.checkbox(&mut enabled, "Gamma").changed() {
-                        let new_val = if enabled { Some(inherited_gamma) } else { None };
-                        st.pending_mutations
-                            .push(project.set_output_gamma_override_mutation(i, new_val));
-                    } else if let Some(v) = cur_gamma_override {
-                        let mut edit = v;
-                        let resp =
-                            row.add(egui::Slider::new(&mut edit, 0.5..=2.5).fixed_decimals(2));
-                        if (resp.drag_stopped() || resp.lost_focus()) && (edit - v).abs() > 1e-4 {
-                            st.pending_mutations
-                                .push(project.set_output_gamma_override_mutation(i, Some(edit)));
-                        }
-                    } else {
-                        row.weak(format!("(inherits {inherited_gamma:.2})"));
-                    }
-                });
-
-                // -- Brightness override --
-                ui.horizontal(|row| {
-                    let mut enabled = cur_brightness_override.is_some();
-                    if row.checkbox(&mut enabled, "Brightness").changed() {
-                        let new_val = if enabled {
-                            Some(inherited_brightness)
-                        } else {
-                            None
-                        };
-                        st.pending_mutations
-                            .push(project.set_output_brightness_override_mutation(i, new_val));
-                    } else if let Some(v) = cur_brightness_override {
-                        let mut edit = v;
-                        let resp =
-                            row.add(egui::Slider::new(&mut edit, -1.0..=1.0).fixed_decimals(2));
-                        if (resp.drag_stopped() || resp.lost_focus()) && (edit - v).abs() > 1e-4 {
-                            st.pending_mutations.push(
-                                project.set_output_brightness_override_mutation(i, Some(edit)),
-                            );
-                        }
-                    } else {
-                        row.weak(format!("(inherits {inherited_brightness:.2})"));
-                    }
-                });
-
-                // -- Contrast override --
-                ui.horizontal(|row| {
-                    let mut enabled = cur_contrast_override.is_some();
-                    if row.checkbox(&mut enabled, "Contrast").changed() {
-                        let new_val = if enabled {
-                            Some(inherited_contrast)
-                        } else {
-                            None
-                        };
-                        st.pending_mutations
-                            .push(project.set_output_contrast_override_mutation(i, new_val));
-                    } else if let Some(v) = cur_contrast_override {
-                        let mut edit = v;
-                        let resp =
-                            row.add(egui::Slider::new(&mut edit, 0.5..=2.0).fixed_decimals(2));
-                        if (resp.drag_stopped() || resp.lost_focus()) && (edit - v).abs() > 1e-4 {
-                            st.pending_mutations
-                                .push(project.set_output_contrast_override_mutation(i, Some(edit)));
-                        }
-                    } else {
-                        row.weak(format!("(inherits {inherited_contrast:.2})"));
-                    }
-                });
-            });
-
-        ui.add_space(4.0);
-    }
-
-    // -------------------------------------------------------------------------
-    // 3. Lighting section (P5.8.1 + P5.8.2 + P5.8.3) — behind `feature = "lighting"`
-    //
-    // A collapsible "Lighting" section docked at the bottom of the Output
-    // panel. Phase 5 scope:
-    //   - Art-Net destination IP + port text field.
-    //   - Fixture group list with per-row: label, universe, base channel,
-    //     fixture count, and delete button.
-    //   - "+ Add fixture group" button.
-    //   - Personality sub-section per row (channel count + role dropdowns).
-    //   - Canvas-region UV coordinate pair (P5.8.4 stub: text field, no drag UI).
-    // -------------------------------------------------------------------------
-    #[cfg(feature = "lighting")]
-    {
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-
-        ui.collapsing("Lighting (Art-Net)", |ui| {
-            show_lighting_section(ui, project, st);
-        });
-    }
-
-    ControlPanelAction::None
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!is_identity, egui::Button::new("Reset to identity"))
+            .clicked()
+        {
+            st.pending_mutations
+                .push(project.set_output_rgb_matrix_mutation(output_idx, identity));
+        }
+        ui.add_enabled(false, egui::Button::new("Calibrate\u{2026}"))
+            .on_disabled_hover_text(
+                "Hardware measurement workflow — Phase 7. Edit cells manually \
+                 in the meantime.",
+            );
+    });
 }
+
+// ---------------------------------------------------------------------------
+// Legacy Art-Net fixture groups (moved verbatim from `windows::output_panel`)
+//
+// Superseded by the Rig in Wave 2 (007-T2.6: universes → fixtures, patch table
+// with conflict highlight). Moved rather than rewritten so a show authored
+// against `Project.fixture_groups` keeps every control it had.
+// ---------------------------------------------------------------------------
 
 /// P5.8.1-P5.8.4 — Render the Lighting sub-section of the Output panel.
 ///
