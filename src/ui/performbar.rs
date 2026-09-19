@@ -17,7 +17,7 @@
 //! nothing overlaps and nothing needs manual cursor math:
 //!
 //! ```text
-//! [■ BLACKOUT  B]  [Freeze F] [Test T]      [◀] [ GO  Space ] [▶]  next: "Chorus"      60 fps · DMX ● 44 Hz · ♪ ▂▃▅▃
+//! [■ BLACKOUT  B]  [Freeze F] [Test T]      [◀] [ GO  Space ] [▶]  next: "Chorus"      60 fps · ● DMX 2/3 · ♪ ▂▃▅▃
 //! └────────────── left (natural) ──────────┘└────────── centre ──────────┘└──────────── right (meters) ───────────┘
 //! ```
 
@@ -193,7 +193,7 @@ pub fn show(
                         // read fps → dmx → audio while the whole block hugs
                         // the bar's right edge.
                         ui.horizontal(|ui| {
-                            show_meters(ui, inputs);
+                            show_meters(ui, project, inputs);
                         });
                     },
                 );
@@ -390,7 +390,9 @@ fn show_cue_transport(ui: &mut Ui, project: &Project, ui_state: &UiState) -> Opt
 }
 
 /// fps · dropped uploads · DMX · audio bands — right-aligned, fixed-width.
-fn show_meters(ui: &mut Ui, inputs: &ControlPanelInputs) {
+fn show_meters(ui: &mut Ui, project: &Project, inputs: &ControlPanelInputs) {
+    #[cfg(not(feature = "lighting"))]
+    let _ = project;
     let fps = {
         let dt = ui.ctx().input(|i| i.stable_dt);
         if dt > 0.0 { 1.0 / dt } else { 0.0 }
@@ -414,10 +416,21 @@ fn show_meters(ui: &mut Ui, inputs: &ControlPanelInputs) {
         );
     }
 
+    // 007-T2.7 — `DMX n/m ●`: n universes active (sent within
+    // `rig::runtime::ACTIVITY_WINDOW`) of m configured, using the same
+    // `crate::rig::net::dmx_counts` the Show ▸ Art-Net table's activity
+    // dots are built from, so the two never disagree. `dmx_packet_rate`
+    // stays a single global pkt/s figure (item 3: it sums the rig's
+    // per-destination senders *and* any legacy Phase-5 fixture-group
+    // traffic — that combined total isn't split per-universe, so it is
+    // surfaced in the hover rather than pretended away).
     #[cfg(feature = "lighting")]
     {
         ui.add_space(theme::SP_2);
-        let dot_color = if inputs.dmx_active {
+        let now = std::time::Instant::now();
+        let (active, configured) =
+            crate::rig::net::dmx_counts(&inputs.dmx_universe_activity, &project.rig.universes, now);
+        let dot_color = if active > 0 {
             theme::LIVE
         } else {
             theme::TEXT_TERTIARY
@@ -428,12 +441,54 @@ fn show_meters(ui: &mut Ui, inputs: &ControlPanelInputs) {
         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
         ui.painter()
             .circle_filled(dot_rect.center(), 3.0, dot_color);
+        let mut tooltip = if configured == 0 {
+            "No rig universes configured yet \u{2014} Show \u{203A} Art-Net.".to_string()
+        } else {
+            project
+                .rig
+                .universes
+                .iter()
+                .map(|u| {
+                    let live = crate::rig::net::activity_state(
+                        inputs.dmx_universe_activity.get(&u.id).copied(),
+                        now,
+                    ) == crate::rig::net::Activity::Live;
+                    let label = if u.label.is_empty() {
+                        format!("U{}", u.id)
+                    } else {
+                        format!("U{} \u{00B7} {}", u.id, u.label)
+                    };
+                    format!(
+                        "{} {label}: {} Hz",
+                        if live { "\u{25CF}" } else { "\u{25CB}" },
+                        u.rate_hz
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        tooltip.push_str(&format!(
+            "\nOverall send rate: {} pkt/s (rig + any legacy Art-Net fixture groups)",
+            inputs.dmx_packet_rate
+        ));
         ui.label(
-            RichText::new(format!("DMX {:>3} Hz", inputs.dmx_packet_rate))
+            RichText::new(format!("DMX {active}/{configured}"))
                 .monospace()
                 .small()
                 .color(theme::TEXT_TERTIARY),
-        );
+        )
+        .on_hover_text(tooltip);
+    }
+    #[cfg(not(feature = "lighting"))]
+    {
+        ui.add_space(theme::SP_2);
+        ui.label(
+            RichText::new("DMX \u{2014}")
+                .monospace()
+                .small()
+                .color(theme::TEXT_TERTIARY),
+        )
+        .on_hover_text("Built without the `lighting` feature \u{2014} Art-Net cannot send.");
     }
 
     #[cfg(feature = "audio")]

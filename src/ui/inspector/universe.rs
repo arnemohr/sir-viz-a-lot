@@ -7,7 +7,6 @@
 //! against [`mapper::conflicts`] — so the row logic is unit-testable
 //! without an egui `Ui`.
 
-use std::net::SocketAddr;
 use std::time::Instant;
 
 use egui::Ui;
@@ -70,16 +69,19 @@ impl InspectorSection for UniverseSection {
 /// Validate an operator-entered Art-Net destination string.
 ///
 /// `""` (or whitespace-only) is valid and clears the override (falls back
-/// to the project-wide Art-Net destination) — `Ok(None)`. Anything else
-/// must parse as a `host:port` [`SocketAddr`] — `Ok(Some(trimmed))` — or the
-/// caller shows a [`theme::WARNING`] line and does not commit.
+/// to the project-wide Art-Net destination) — `Ok(None)`. Anything else is
+/// checked against the shared [`crate::rig::net::parse_artnet_dest`] (host,
+/// `host:port`, or bracketed IPv6) — `Ok(Some(trimmed))`, the raw text as
+/// typed — or the caller shows a [`theme::WARNING`] line and does not
+/// commit. 007-T2.7 moved the actual parsing here from a private
+/// `SocketAddr`-only check so the Show \u{203A} Art-Net table (`show.rs`)
+/// validates identically.
 pub fn validate_artnet_dest(s: &str) -> Result<Option<String>, ()> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    trimmed
-        .parse::<SocketAddr>()
+    crate::rig::net::parse_artnet_dest(trimmed)
         .map(|_| Some(trimmed.to_string()))
         .map_err(|_| ())
 }
@@ -420,8 +422,14 @@ mod tests {
     }
 
     #[test]
-    fn validate_artnet_dest_rejects_missing_port() {
-        assert!(validate_artnet_dest("192.168.1.20").is_err());
+    fn validate_artnet_dest_accepts_host_without_port() {
+        // 007-T2.7: `parse_artnet_dest` defaults a bare host to
+        // `ARTNET_PORT`; the stored string keeps the operator's original
+        // text (no port appended) — resolution happens at send time.
+        assert_eq!(
+            validate_artnet_dest("192.168.1.20"),
+            Ok(Some("192.168.1.20".to_string()))
+        );
     }
 
     #[test]

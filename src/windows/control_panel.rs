@@ -341,14 +341,13 @@ pub struct ControlPanelInputs {
     #[cfg(feature = "lighting")]
     pub dmx_packet_rate: u64,
     /// 007-T2.4 — per-universe "last packet queued" timestamps for the rig's
-    /// Art-Net senders. 007-T2.7 reads this for the per-universe DMX meter;
+    /// Art-Net senders. 007-T2.7 reads this for the per-universe DMX meter
+    /// (`ui::performbar`), the Show \u{203A} Art-Net table's activity dots
+    /// (`ui::inspector::show`), and the top-bar Art-Net chips
+    /// (`ui::topbar`) via `crate::rig::net::activity_state`/`dmx_counts`;
     /// entries never expire, so compare against
     /// `crate::rig::runtime::ACTIVITY_WINDOW` when rendering.
-    ///
-    /// Consumed by 007-T2.7; `allow(dead_code)` until that lands (the bin
-    /// crate warns on a field only the lib re-exports).
     #[cfg(feature = "lighting")]
-    #[allow(dead_code)]
     pub dmx_universe_activity: std::collections::HashMap<u16, std::time::Instant>,
     /// 007-T2.4 — the frame the rig simulator produced this tick: every
     /// enabled fixture's pixel positions + colours, plus the packed DMX

@@ -119,7 +119,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   conflict highlight, Identify, Blackout universe); browser `rig.rs` section (universes →
   fixtures, `+ Add strip / panel / universe`). Accept: table shows a red row for an
   overlapping patch; Identify flashes white for 1 s.
-- [ ] **007-T2.7 (S)** Show-state Art-Net settings (per-universe dest, rate) + DMX meter in
+- [x] **007-T2.7 (S)** Show-state Art-Net settings (per-universe dest, rate) + DMX meter in
   Perform bar; `docs/show-day-checklist.md` LED section. Accept: dest change persists.
 
 ## Wave 3 — Mapping depth (parallel)

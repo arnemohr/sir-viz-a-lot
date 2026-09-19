@@ -10,12 +10,17 @@
 //! **Outputs** (each row selects that output), **Art-Net**, **Project**,
 //! **Diagnostics**.
 
+#[cfg(feature = "lighting")]
+use std::time::Instant;
+
 use egui::Ui;
 
 use crate::project::schema::Project;
+use crate::rig::schema::UniverseConfig;
 use crate::ui::primitives;
 use crate::ui::{SectionCx, Selection};
 use crate::windows::theme;
+use crate::windows::toast::Toast;
 
 use super::InspectorSection;
 
@@ -148,56 +153,266 @@ fn outputs_rows(ui: &mut Ui, cx: &mut SectionCx) {
 // Art-Net
 // ---------------------------------------------------------------------------
 
-/// One line per configured universe. Per-universe destinations are authored
-/// in 007-T2.7; this is the read-out that tells an operator at a glance
-/// whether anything will leave the machine.
+/// Art-Net is configured in **one obvious place**: a compact table, one row
+/// per rig universe, with the destination and rate editable inline (same
+/// validator + commit-on-blur contract as `universe.rs::settings_rows`, via
+/// the shared `crate::rig::net::parse_artnet_dest`). `Configure…` on a row
+/// jumps to that universe's full inspector page (patch table, Identify,
+/// blackout/remove). Phase-5's `Project.artnet_dest` (fixture groups) is a
+/// separate send path that predates the rig — it gets its own row below the
+/// table rather than silently vanishing, with a one-shot offer to fold it
+/// into the rig when there is nothing else configured yet.
 fn artnet_rows(ui: &mut Ui, cx: &mut SectionCx) {
     group_label(ui, "Art-Net");
 
     #[cfg(feature = "lighting")]
-    let fallback = cx.project.artnet_dest.clone();
+    let has_legacy_dest = cx.project.artnet_dest.is_some();
     #[cfg(not(feature = "lighting"))]
-    let fallback: Option<String> = None;
+    let has_legacy_dest = false;
 
     if cx.project.rig.universes.is_empty() {
-        ui.label(
-            egui::RichText::new(
-                "No universes yet \u{2014} add one with the rig (007-T2.6) to drive LEDs.",
-            )
-            .small()
-            .color(theme::TEXT_TERTIARY),
-        );
+        if !has_legacy_dest {
+            ui.label(
+                egui::RichText::new("No universes yet \u{2014} add one to drive LEDs.")
+                    .small()
+                    .color(theme::TEXT_TERTIARY),
+            );
+        }
+    } else {
+        let uids: Vec<u16> = cx.project.rig.universes.iter().map(|u| u.id).collect();
+        egui::Grid::new("show_artnet_table")
+            .num_columns(5)
+            .striped(true)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.weak("U");
+                ui.weak("Label");
+                ui.weak("Dest");
+                ui.weak("Rate");
+                ui.weak("");
+                ui.end_row();
+                for uid in uids {
+                    artnet_row(ui, cx, uid);
+                    ui.end_row();
+                }
+            });
     }
-    for u in &cx.project.rig.universes {
-        let dest = u
-            .artnet_dest
-            .clone()
-            .or_else(|| fallback.clone())
-            .unwrap_or_else(|| "\u{2014}".to_string());
-        let label = if u.label.is_empty() {
-            format!("U{}", u.id)
+
+    ui.add_space(theme::SP_1);
+    if ui.button("+ Add universe").clicked() {
+        add_show_universe(cx);
+    }
+
+    legacy_artnet_row(ui, cx);
+}
+
+/// One row: `U n`, label, editable dest, editable rate, activity dot +
+/// `Configure…`.
+fn artnet_row(ui: &mut Ui, cx: &mut SectionCx, uid: u16) {
+    let Some(universe) = cx
+        .project
+        .rig
+        .universes
+        .iter()
+        .find(|u| u.id == uid)
+        .cloned()
+    else {
+        return;
+    };
+
+    ui.label(egui::RichText::new(format!("U{uid}")).color(theme::TEXT_SECONDARY));
+
+    if universe.label.is_empty() {
+        ui.label(egui::RichText::new("\u{2014}").color(theme::TEXT_TERTIARY));
+    } else {
+        ui.label(egui::RichText::new(&universe.label).color(theme::TEXT_PRIMARY));
+    }
+
+    // Dest — inline-editable text field, staged in egui memory until the
+    // field loses focus (same contract as `universe.rs::settings_rows`, so
+    // typing here and typing on the Universe page behave identically).
+    let dest_key = ui.id().with(("show_artnet_dest_buf", uid));
+    let mut dest: String = ui
+        .memory(|m| m.data.get_temp(dest_key))
+        .unwrap_or_else(|| universe.artnet_dest.clone().unwrap_or_default());
+    // One cell — text field plus an inline warning glyph when invalid, so
+    // an invalid entry never breaks the grid's fixed column count.
+    ui.horizontal(|ui| {
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut dest)
+                .hint_text("host:port")
+                .desired_width(100.0),
+        );
+        if resp.lost_focus() {
+            ui.memory_mut(|m| m.data.remove::<String>(dest_key));
+            match super::universe::validate_artnet_dest(&dest) {
+                Ok(new_dest) => {
+                    if new_dest != universe.artnet_dest {
+                        let new = UniverseConfig {
+                            artnet_dest: new_dest,
+                            ..universe.clone()
+                        };
+                        if let Some(m) = cx.project.set_universe_mutation(uid, new) {
+                            cx.push_mutation(m);
+                        }
+                    }
+                }
+                Err(()) => {
+                    cx.toast(Toast::warn(
+                        "Invalid Art-Net destination \u{2014} expected host:port".to_string(),
+                    ));
+                }
+            }
         } else {
-            format!("U{} \u{00B7} {}", u.id, u.label)
+            ui.memory_mut(|m| m.data.insert_temp(dest_key, dest.clone()));
+        }
+        if super::universe::validate_artnet_dest(&dest).is_err() {
+            ui.label(
+                egui::RichText::new("\u{26A0}")
+                    .small()
+                    .color(theme::WARNING),
+            )
+            .on_hover_text("Invalid host:port \u{2014} not saved");
+        }
+    });
+
+    // Rate — compact drag value, 1..=60 Hz (spec's rate-drag control).
+    let mut rate = f32::from(universe.rate_hz);
+    let rate_resp = ui.add(
+        egui::DragValue::new(&mut rate)
+            .range(1.0..=60.0)
+            .suffix(" Hz")
+            .speed(0.25),
+    );
+    if rate_resp.changed() {
+        let new = UniverseConfig {
+            rate_hz: rate.round().clamp(1.0, 60.0) as u16,
+            ..universe.clone()
         };
+        if let Some(m) = cx.project.set_universe_mutation(uid, new) {
+            cx.push_mutation(m);
+        }
+    }
+
+    ui.horizontal(|ui| {
+        artnet_activity_dot(ui, cx, uid);
+        if ui.small_button("Configure\u{2026}").clicked() {
+            cx.select(Selection::Universe(uid));
+        }
+    });
+}
+
+/// Green within `rig::runtime::ACTIVITY_WINDOW`, grey otherwise; hover shows
+/// the exact age. Without the `lighting` feature there is no activity
+/// signal at all (`ControlPanelInputs::dmx_universe_activity` doesn't
+/// exist), so this renders a plain dash with an explanatory hover instead
+/// of a dot that would silently always read "off".
+fn artnet_activity_dot(ui: &mut Ui, cx: &SectionCx, uid: u16) {
+    #[cfg(feature = "lighting")]
+    {
+        let now = Instant::now();
+        let last = cx.inputs.dmx_universe_activity.get(&uid).copied();
+        let state = crate::rig::net::activity_state(last, now);
+        let tip = match (state, last) {
+            (crate::rig::net::Activity::Never, _) => "no packet sent yet".to_string(),
+            (_, Some(t)) => format!("last packet {} ms ago", t.elapsed().as_millis()),
+            (_, None) => "no packet sent yet".to_string(),
+        };
+        let color = if state == crate::rig::net::Activity::Live {
+            theme::LIVE
+        } else {
+            theme::TEXT_TERTIARY
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.0, color);
+        ui.interact(
+            rect,
+            ui.id().with(("show_artnet_dot", uid)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(tip);
+    }
+    #[cfg(not(feature = "lighting"))]
+    {
+        let _ = (cx, uid);
+        ui.label(
+            egui::RichText::new("\u{2014}")
+                .small()
+                .color(theme::TEXT_TERTIARY),
+        )
+        .on_hover_text("Built without the `lighting` feature \u{2014} Art-Net cannot send.");
+    }
+}
+
+/// Allocate the next universe id (`max + 1`, or `1` if none exist yet) —
+/// same allocation `ui/browser/rig.rs::add_universe` uses — and add it with
+/// otherwise-default settings.
+fn add_show_universe(cx: &mut SectionCx) {
+    let next_id = cx
+        .project
+        .rig
+        .universes
+        .iter()
+        .map(|u| u.id)
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(1);
+    let universe = UniverseConfig {
+        id: next_id,
+        ..Default::default()
+    };
+    let m = cx.project.add_universe_mutation(universe);
+    cx.push_mutation(m);
+    cx.select(Selection::Universe(next_id));
+}
+
+/// Phase-5 fixture groups still send to `Project.artnet_dest` independently
+/// of the rig's universes — a separate path that predates 007-T2.6. Surface
+/// it here rather than leaving it invisible, and offer to fold it into the
+/// rig as Universe 1 when there is nothing else configured yet.
+fn legacy_artnet_row(ui: &mut Ui, cx: &mut SectionCx) {
+    #[cfg(feature = "lighting")]
+    {
+        let Some(dest) = cx.project.artnet_dest.clone() else {
+            return;
+        };
+        ui.add_space(theme::SP_1);
         ui.horizontal(|ui| {
             ui.set_min_height(theme::ROW_H);
-            ui.label(egui::RichText::new(label).color(theme::TEXT_SECONDARY));
+            ui.label(
+                egui::RichText::new("Legacy fixture groups \u{2192} dest")
+                    .color(theme::TEXT_SECONDARY),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    egui::RichText::new(format!("{dest}  @{} Hz", u.rate_hz))
+                    egui::RichText::new(&dest)
                         .monospace()
                         .small()
                         .color(theme::TEXT_PRIMARY),
                 );
             });
         });
-    }
-    if let Some(dest) = fallback {
         ui.label(
-            egui::RichText::new(format!("Project fallback destination: {dest}"))
-                .small()
-                .color(theme::TEXT_TERTIARY),
+            egui::RichText::new(
+                "Phase-5 fixture groups send here, independently of the rig's universes.",
+            )
+            .small()
+            .color(theme::TEXT_TERTIARY),
         );
+        if cx.project.rig.universes.is_empty() && ui.button("Adopt as Universe 1").clicked() {
+            let universe = UniverseConfig {
+                id: 1,
+                artnet_dest: Some(dest),
+                ..Default::default()
+            };
+            let m = cx.project.add_universe_mutation(universe);
+            cx.push_mutation(m);
+            cx.select(Selection::Universe(1));
+        }
+    }
+    #[cfg(not(feature = "lighting"))]
+    {
+        let _ = (ui, cx);
     }
 }
 

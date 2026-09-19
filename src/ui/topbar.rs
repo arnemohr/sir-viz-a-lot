@@ -56,10 +56,11 @@
 //!   per-output liveness signal yet (the output window is live for the whole
 //!   `Editing`/`GoLive` lifetime today). A real per-output signal is future
 //!   work, not gated on this task.
-//! * **Art-Net activity dot** uses the single global `dmx_active` flag for
-//!   every universe chip (there is no per-universe activity signal yet —
-//!   007-T2.7 wires one). Without the `lighting` feature the chip is shown
-//!   with no dot at all, per spec.
+//! * **Art-Net activity dot** — 007-T2.7 wired a real per-universe signal
+//!   (`ControlPanelInputs::dmx_universe_activity`, classified through
+//!   `crate::rig::net::activity_state`): each chip's dot reflects that
+//!   universe's own last-packet timestamp, not a global flag. Without the
+//!   `lighting` feature the chip is shown with no dot at all, per spec.
 //! * **`V W M R` keys** are not bound here — left to 007-T1.10's unified
 //!   keymap, per this task's own allowance.
 
@@ -209,12 +210,19 @@ fn dot_only(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Whether the `lighting` feature has a DMX-activity signal at all. `None`
-/// means "no signal exists yet" — the caller draws the chip with no dot.
-fn artnet_dot(inputs: &ControlPanelInputs) -> Option<egui::Color32> {
+/// This universe's own Art-Net activity dot colour, or `None` when the
+/// `lighting` feature has no signal at all — the caller then draws the chip
+/// with no dot. 007-T2.7: per-universe, via
+/// `ControlPanelInputs::dmx_universe_activity` /
+/// `crate::rig::net::activity_state`, not the old single global flag.
+fn artnet_dot(inputs: &ControlPanelInputs, universe_id: u16) -> Option<egui::Color32> {
     #[cfg(feature = "lighting")]
     {
-        Some(if inputs.dmx_active {
+        let live = crate::rig::net::activity_state(
+            inputs.dmx_universe_activity.get(&universe_id).copied(),
+            std::time::Instant::now(),
+        ) == crate::rig::net::Activity::Live;
+        Some(if live {
             theme::LIVE
         } else {
             theme::TEXT_TERTIARY
@@ -222,7 +230,7 @@ fn artnet_dot(inputs: &ControlPanelInputs) -> Option<egui::Color32> {
     }
     #[cfg(not(feature = "lighting"))]
     {
-        let _ = inputs;
+        let _ = (inputs, universe_id);
         None
     }
 }
@@ -434,7 +442,7 @@ fn output_group(
         } else {
             format!("Art-Net {}", uni.label)
         };
-        let dot = artnet_dot(inputs);
+        let dot = artnet_dot(inputs, uni.id);
         let selected = scene.selected == Selection::Universe(uni.id);
         let clicked = if collapsed {
             dot_only(

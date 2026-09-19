@@ -468,6 +468,19 @@ Phase 5 adds DMX light output via Art-Net. If your show does NOT use DMX fixture
 > **Note:** record pass/fail per step as a commit comment when this script is
 > run against the v0.9 release-candidate build.
 
+### LED rig (007) — skip if Show ▸ Art-Net's table is empty
+
+- **Dest reachability** — `ping` each configured universe's destination; for
+  WLED nodes also hit `http://<ip>/json/info` and confirm `state.on`.
+- **Universe count vs controller limit** — check each universe's `used / 512`
+  bar (Universe inspector) against your controller's per-universe channel cap.
+- **Rate** — 44 Hz is the default; only raise a universe's rate once its
+  fixture firmware is confirmed to keep up.
+- **Blackout test** — press **B**; every strip/panel must go dark in the same
+  frame as the projector.
+- **Identify each fixture** — before doors, select each physical fixture in
+  the browser's Rig section and click **Identify** to confirm wiring order.
+
 ---
 
 ## Phase 6 show-control verification (cuelist + transport)
