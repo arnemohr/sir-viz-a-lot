@@ -138,7 +138,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 
 ## Wave 4 — Perform, launcher, polish, docs
 
-- [ ] **007-T4.1 (S)** Perform space `ui/perform.rs`: layout swap on GoLive / `L` / toolbar;
+- [x] **007-T4.1 (S)** Perform space `ui/perform.rs`: layout swap on GoLive / `L` / toolbar;
   cue rows (number, name, timing, NEXT/LIVE), large GO, Blackout/Freeze, meters, live
   output thumbnail; `Build ◼` returns. Accept: driven capture; Space fires; Esc does nothing.
 - [x] **007-T4.2 (S)** Launcher + demos: Recent / New show / Demos; copy rig-first; fix
