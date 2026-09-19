@@ -50,8 +50,21 @@ pub enum Selection {
         anchor: (usize, usize),
         dir: BezierHandleDir,
     },
-    /// One vertex of a layer's mask polygon.
+    /// One vertex of a layer's **legacy** mask polygon
+    /// (`WarpMesh.mask_polygon` — `LayerConfig.mask_graph` is `None`).
     MaskVertex { layer: usize, vertex: usize },
+    /// One vertex of a polygon node inside a layer's `MaskGraph`
+    /// (007-T3.2). Kept as a separate variant from [`Selection::MaskVertex`]
+    /// rather than adding a `node` field to it: `MaskVertex` is constructed
+    /// by name in files outside this task's scope (`ui/topbar.rs`,
+    /// `windows/control_panel.rs`), and giving it a new mandatory field
+    /// would break every one of those call sites in the same diff. A
+    /// parallel variant is the smaller, safer change.
+    MaskGraphVertex {
+        layer: usize,
+        node: crate::project::schema::NodeId,
+        vertex: usize,
+    },
     /// One node of a layer's Look chain (`LayerConfig.effects`).
     EffectNode { layer: usize, node: usize },
     /// A cue, by index into `Project.cues`.
@@ -88,6 +101,7 @@ impl Selection {
             | Selection::WarpCorner { layer: i, .. }
             | Selection::BezierHandle { layer: i, .. }
             | Selection::MaskVertex { layer: i, .. }
+            | Selection::MaskGraphVertex { layer: i, .. }
             | Selection::EffectNode { layer: i, .. } => Some(i),
             Selection::None
             | Selection::Cue(_)
@@ -105,7 +119,9 @@ impl Selection {
     /// leaves the current mode alone rather than snapping back to `Layer`.
     pub fn implies_mode(self) -> Option<EditMode> {
         match self {
-            Selection::MaskVertex { .. } => Some(EditMode::Mask),
+            Selection::MaskVertex { .. } | Selection::MaskGraphVertex { .. } => {
+                Some(EditMode::Mask)
+            }
             Selection::WarpCorner { .. } | Selection::BezierHandle { .. } => Some(EditMode::Warp),
             Selection::Fixture(_) | Selection::Universe(_) => Some(EditMode::Rig),
             Selection::None
@@ -123,7 +139,7 @@ impl Selection {
             Selection::Layer(_) => "Layer",
             Selection::WarpCorner { .. } => "Warp corner",
             Selection::BezierHandle { .. } => "Bezier handle",
-            Selection::MaskVertex { .. } => "Mask vertex",
+            Selection::MaskVertex { .. } | Selection::MaskGraphVertex { .. } => "Mask vertex",
             Selection::EffectNode { .. } => "Effect",
             Selection::Cue(_) => "Cue",
             Selection::Output(_) => "Output",
@@ -169,6 +185,18 @@ mod tests {
             Selection::EffectNode { layer: 4, node: 2 }.layer_index(),
             Some(4)
         );
+    }
+
+    #[test]
+    fn layer_index_and_implies_mode_cover_mask_graph_vertex() {
+        let sel = Selection::MaskGraphVertex {
+            layer: 2,
+            node: 3,
+            vertex: 1,
+        };
+        assert_eq!(sel.layer_index(), Some(2));
+        assert_eq!(sel.implies_mode(), Some(EditMode::Mask));
+        assert_eq!(sel.kind_label(), "Mask vertex");
     }
 
     #[test]

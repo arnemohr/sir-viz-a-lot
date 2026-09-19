@@ -52,6 +52,13 @@ pub struct StageCx<'a> {
     /// When `false`, the rig overlay paints nothing outside Rig mode /
     /// a fixture selection.
     pub show_rig_in_build: bool,
+    /// 007-T3.2 — the in-progress mask-draw session (`UiState::mask_draw`),
+    /// if any. Read by `stage::mask_draw::MaskDrawOverlay`'s paint pass.
+    pub mask_draw: Option<&'a crate::ui::stage::mask_draw::MaskDraw>,
+    /// 007-T3.2 — `UiState::selected_mask_node`: which `MaskGraph` node the
+    /// Mask section's node list has selected, if any. Read by `MaskOverlay`
+    /// to mark that node `ACCENT` and show its vertex handles.
+    pub selected_mask_node: Option<crate::project::schema::NodeId>,
 }
 
 /// One drawable / grabbable layer of the stage.
@@ -117,7 +124,14 @@ impl StageOverlay for MaskOverlay {
         true
     }
     fn paint(&self, painter: &Painter, frame: Rect, cx: &StageCx) {
-        scene_editor::paint_mask_overlays(cx.project, cx.scene, cx.mode, painter, frame);
+        scene_editor::paint_mask_overlays(
+            cx.project,
+            cx.scene,
+            cx.mode,
+            painter,
+            frame,
+            cx.selected_mask_node,
+        );
     }
     fn input(&mut self, _resp: &Response, _frame: Rect, _cx: &mut SectionCx) -> bool {
         false

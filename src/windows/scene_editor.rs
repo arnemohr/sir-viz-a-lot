@@ -145,6 +145,17 @@ pub enum DragKind {
         idx: usize,
         start_pos: [f32; 2],
     },
+    /// 007-T3.2 — a vertex of a `MaskGraph` polygon node move. Same
+    /// snapshot pattern as `MaskVertex`; the drag-stop mutation is a
+    /// whole-graph `SetLayerMaskGraph` (rule 3) rather than
+    /// `SetLayerMaskVertex`, since the vertex lives inside `Vec<MaskNode>`
+    /// rather than a top-level `Vec<[f32; 2]>`.
+    MaskGraphVertex {
+        layer: usize,
+        node: crate::project::schema::NodeId,
+        idx: usize,
+        start_pos: [f32; 2],
+    },
     /// 003-T3.5 — warp corner move. `layer_idx` indexes
     /// `Project.layers`; `r`/`c` index `LayerConfig.warp.grid`.
     /// `start_pos` is the pre-drag normalized output-space position so
@@ -552,15 +563,18 @@ pub fn hit_layer(project: &Project, pos_screen: Pos2, preview_rect: egui::Rect) 
 }
 
 /// Hit-test screen-space `pos` against every mask-polygon vertex of every
-/// warp. Returns the first match within `MASK_HANDLE_HIT_PX`. Walked in
-/// (warp, idx) lexicographic order; ties at the same screen point pick
-/// the first warp's earliest vertex (deterministic, predictable for
-/// undo-style tooling).
+/// layer — the legacy `warp.mask_polygon` when a layer has no `MaskGraph`,
+/// or every polygon node's vertices in the graph when it does (007-T3.2).
+/// Returns `(layer, node, vertex)`; `node` is `None` for the legacy path,
+/// `Some(id)` for a `MaskGraph` polygon. First match within
+/// `MASK_HANDLE_HIT_PX`. Walked in (layer, node, idx) order; ties at the
+/// same screen point pick the earliest walked (deterministic, predictable
+/// for undo-style tooling).
 pub fn hit_mask_vertex(
     project: &Project,
     pos_screen: Pos2,
     preview_rect: egui::Rect,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, Option<crate::project::schema::NodeId>, usize)> {
     if !preview_rect.contains(pos_screen) {
         return None;
     }
@@ -579,20 +593,37 @@ pub fn hit_mask_vertex(
     // earlier in iteration order even when the operator clearly
     // targeted the other one. `hit_warp_corner` already uses this
     // closest-wins policy — bringing the two in line.
-    let mut best: Option<(f32, usize, usize)> = None;
-    for (w_idx, layer) in project.layers.iter().enumerate() {
-        let warp = &layer.warp;
-        for (v_idx, p) in warp.mask_polygon.iter().enumerate() {
-            let s = to_screen(*p);
-            let dx = pos_screen.x - s.x;
-            let dy = pos_screen.y - s.y;
-            let d2 = dx * dx + dy * dy;
+    let mut best: Option<(f32, usize, Option<crate::project::schema::NodeId>, usize)> = None;
+    let consider =
+        |d2: f32,
+         w_idx: usize,
+         node: Option<crate::project::schema::NodeId>,
+         v_idx: usize,
+         best: &mut Option<(f32, usize, Option<crate::project::schema::NodeId>, usize)>| {
             if d2 <= r2 && best.as_ref().map(|(bd, ..)| d2 < *bd).unwrap_or(true) {
-                best = Some((d2, w_idx, v_idx));
+                *best = Some((d2, w_idx, node, v_idx));
+            }
+        };
+    for (w_idx, layer) in project.layers.iter().enumerate() {
+        if let Some(graph) = &layer.mask_graph {
+            for (node_id, points, _feather) in graph.polygons() {
+                for (v_idx, p) in points.iter().enumerate() {
+                    let s = to_screen(*p);
+                    let dx = pos_screen.x - s.x;
+                    let dy = pos_screen.y - s.y;
+                    consider(dx * dx + dy * dy, w_idx, Some(node_id), v_idx, &mut best);
+                }
+            }
+        } else {
+            for (v_idx, p) in layer.warp.mask_polygon.iter().enumerate() {
+                let s = to_screen(*p);
+                let dx = pos_screen.x - s.x;
+                let dy = pos_screen.y - s.y;
+                consider(dx * dx + dy * dy, w_idx, None, v_idx, &mut best);
             }
         }
     }
-    best.map(|(_, w, v)| (w, v))
+    best.map(|(_, w, n, v)| (w, n, v))
 }
 
 /// Distance from `p` to segment `(a, b)` in 2D.
@@ -613,18 +644,25 @@ fn point_segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Hit-test screen-space `pos` against every mask polygon edge. Returns
-/// `(warp, vertex_idx_after_which_to_insert, normalized_xy)` for the
-/// closest edge within `MASK_EDGE_HIT_PX`. The returned index is the
-/// *after* index — the insert call should do
-/// `mask_polygon.insert(idx + 1, pt)` so the new vertex sits between
-/// the old endpoints in list order. Used by the insert-vertex
-/// double-click gesture (M11).
+/// Hit-test screen-space `pos` against every mask polygon edge — the legacy
+/// `warp.mask_polygon` when a layer has no `MaskGraph`, or every polygon
+/// node's edges in the graph when it does (007-T3.2). Returns
+/// `(layer, node, vertex_idx_after_which_to_insert, normalized_xy)` for the
+/// closest edge within `MASK_EDGE_HIT_PX`; `node` is `None` for the legacy
+/// path. The returned index is the *after* index — the insert call should
+/// do `points.insert(idx + 1, pt)` so the new vertex sits between the old
+/// endpoints in list order. Used by the insert-vertex double-click gesture
+/// (M11).
 pub fn hit_mask_edge(
     project: &Project,
     pos_screen: Pos2,
     preview_rect: egui::Rect,
-) -> Option<(usize, usize, [f32; 2])> {
+) -> Option<(
+    usize,
+    Option<crate::project::schema::NodeId>,
+    usize,
+    [f32; 2],
+)> {
     if !preview_rect.contains(pos_screen) {
         return None;
     }
@@ -640,24 +678,36 @@ pub fn hit_mask_edge(
             (s.y - preview_rect.top()) / preview_rect.height().max(1.0),
         ]
     };
-    let mut best: Option<(f32, usize, usize)> = None;
-    for (w_idx, layer) in project.layers.iter().enumerate() {
-        let warp = &layer.warp;
-        let n = warp.mask_polygon.len();
-        if n < 2 {
-            continue;
-        }
-        for i in 0..n {
-            let a = to_screen(warp.mask_polygon[i]);
-            let b = to_screen(warp.mask_polygon[(i + 1) % n]);
-            let d = point_segment_distance(pos_screen, a, b);
-            if d <= MASK_EDGE_HIT_PX && best.as_ref().map(|(bd, ..)| d < *bd).unwrap_or(true) {
-                best = Some((d, w_idx, i));
+    let mut best: Option<(f32, usize, Option<crate::project::schema::NodeId>, usize)> = None;
+    let consider_polygon =
+        |w_idx: usize,
+         node: Option<crate::project::schema::NodeId>,
+         points: &[[f32; 2]],
+         best: &mut Option<(f32, usize, Option<crate::project::schema::NodeId>, usize)>| {
+            let n = points.len();
+            if n < 2 {
+                return;
             }
+            for i in 0..n {
+                let a = to_screen(points[i]);
+                let b = to_screen(points[(i + 1) % n]);
+                let d = point_segment_distance(pos_screen, a, b);
+                if d <= MASK_EDGE_HIT_PX && best.as_ref().map(|(bd, ..)| d < *bd).unwrap_or(true) {
+                    *best = Some((d, w_idx, node, i));
+                }
+            }
+        };
+    for (w_idx, layer) in project.layers.iter().enumerate() {
+        if let Some(graph) = &layer.mask_graph {
+            for (node_id, points, _feather) in graph.polygons() {
+                consider_polygon(w_idx, Some(node_id), points, &mut best);
+            }
+        } else {
+            consider_polygon(w_idx, None, &layer.warp.mask_polygon, &mut best);
         }
     }
-    let (_, w_idx, after) = best?;
-    Some((w_idx, after, to_norm(pos_screen)))
+    let (_, w_idx, node, after) = best?;
+    Some((w_idx, node, after, to_norm(pos_screen)))
 }
 
 /// 003-T3.5 — hit-test screen-space `pos` against the warp grid
@@ -824,11 +874,18 @@ pub fn handle_scene_input(
                     layer: layer_idx,
                     corner,
                 };
-            } else if let Some((w_idx, v_idx)) = hit_mask_vertex(project, pos, preview_rect) {
+            } else if let Some((w_idx, node, v_idx)) = hit_mask_vertex(project, pos, preview_rect) {
                 scene.mode = EditMode::Mask;
-                scene.selected = Selection::MaskVertex {
-                    layer: w_idx,
-                    vertex: v_idx,
+                scene.selected = match node {
+                    Some(node) => Selection::MaskGraphVertex {
+                        layer: w_idx,
+                        node,
+                        vertex: v_idx,
+                    },
+                    None => Selection::MaskVertex {
+                        layer: w_idx,
+                        vertex: v_idx,
+                    },
                 };
             } else if let Some(idx) = hit_layer(project, pos, preview_rect) {
                 scene.selected = Selection::Layer(idx);
@@ -876,21 +933,50 @@ pub fn handle_scene_input(
                         start_pos,
                     },
                 });
-            } else if let Some((w_idx, v_idx)) = hit_mask_vertex(project, pos, preview_rect) {
-                let start_pos = project.layers[w_idx].warp.mask_polygon[v_idx];
+            } else if let Some((w_idx, node, v_idx)) = hit_mask_vertex(project, pos, preview_rect) {
                 scene.mode = EditMode::Mask;
-                scene.selected = Selection::MaskVertex {
-                    layer: w_idx,
-                    vertex: v_idx,
-                };
-                scene.drag = Some(DragSession {
-                    start_screen: pos,
-                    kind: DragKind::MaskVertex {
-                        warp: w_idx,
-                        idx: v_idx,
-                        start_pos,
-                    },
-                });
+                match node {
+                    Some(node_id) => {
+                        let Some(start_pos) = project.layers[w_idx]
+                            .mask_graph
+                            .as_ref()
+                            .and_then(|g| g.points(node_id))
+                            .and_then(|pts| pts.get(v_idx))
+                            .copied()
+                        else {
+                            return emitted;
+                        };
+                        scene.selected = Selection::MaskGraphVertex {
+                            layer: w_idx,
+                            node: node_id,
+                            vertex: v_idx,
+                        };
+                        scene.drag = Some(DragSession {
+                            start_screen: pos,
+                            kind: DragKind::MaskGraphVertex {
+                                layer: w_idx,
+                                node: node_id,
+                                idx: v_idx,
+                                start_pos,
+                            },
+                        });
+                    }
+                    None => {
+                        let start_pos = project.layers[w_idx].warp.mask_polygon[v_idx];
+                        scene.selected = Selection::MaskVertex {
+                            layer: w_idx,
+                            vertex: v_idx,
+                        };
+                        scene.drag = Some(DragSession {
+                            start_screen: pos,
+                            kind: DragKind::MaskVertex {
+                                warp: w_idx,
+                                idx: v_idx,
+                                start_pos,
+                            },
+                        });
+                    }
+                }
             } else if let Some(idx) = hit_layer(project, pos, preview_rect) {
                 // 003-T3.5 follow-up + P1.UX — in Warp **or Mask** mode a
                 // layer-body click selects the layer (so its grid /
@@ -990,6 +1076,27 @@ pub fn handle_scene_input(
                         if let Some(p) = layer.warp.mask_polygon.get_mut(*idx) {
                             p[0] = (start_pos[0] + dx).clamp(0.0, 1.0);
                             p[1] = (start_pos[1] + dy).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                DragKind::MaskGraphVertex {
+                    layer,
+                    node,
+                    idx,
+                    start_pos,
+                } => {
+                    if let Some(graph) = project
+                        .layers
+                        .get_mut(*layer)
+                        .and_then(|l| l.mask_graph.as_mut())
+                    {
+                        if let Some(points) = graph.points(*node) {
+                            let mut points = points.to_vec();
+                            if let Some(p) = points.get_mut(*idx) {
+                                p[0] = (start_pos[0] + dx).clamp(0.0, 1.0);
+                                p[1] = (start_pos[1] + dy).clamp(0.0, 1.0);
+                                graph.set_polygon_points(*node, points);
+                            }
                         }
                     }
                 }
@@ -1122,6 +1229,62 @@ pub fn handle_scene_input(
                         }
                     }
                 }
+                // 007-T3.2 — same cumulative-delta pattern as `MaskVertex`
+                // above, but the Reverse is a whole-graph `SetLayerMaskGraph`
+                // (rule 3) rather than a per-vertex mutation: the vertex
+                // lives inside `Vec<MaskNode>`, not a top-level
+                // `Vec<[f32; 2]>`, so there is no smaller Reverse to store.
+                DragKind::MaskGraphVertex {
+                    layer,
+                    node,
+                    idx,
+                    start_pos,
+                } => {
+                    let found = project
+                        .layers
+                        .get(*layer)
+                        .and_then(|l| l.mask_graph.as_ref()?.points(*node)?.get(*idx).copied());
+                    if let Some(new) = found {
+                        let old = *start_pos;
+                        if (new[0] - old[0]).abs() > 1e-6 || (new[1] - old[1]).abs() > 1e-6 {
+                            // Revert the live vertex to `old` so the "old"
+                            // snapshot captured just below matches project
+                            // state at the moment of capture (same convention
+                            // `MaskVertex`/`WarpCorner` use, even though
+                            // `SetLayerMaskGraph::apply` carries no debug_assert
+                            // to enforce it).
+                            if let Some(layer_cfg) = project.layers.get_mut(*layer) {
+                                if let Some(graph) = layer_cfg.mask_graph.as_mut() {
+                                    if let Some(points) = graph.points(*node) {
+                                        let mut points = points.to_vec();
+                                        if let Some(p) = points.get_mut(*idx) {
+                                            *p = old;
+                                        }
+                                        graph.set_polygon_points(*node, points);
+                                    }
+                                }
+                            }
+                            if let Some(old_graph) = project.layers[*layer].mask_graph.clone() {
+                                let mut new_graph = old_graph.clone();
+                                if let Some(pts) = new_graph.points(*node) {
+                                    let mut pts = pts.to_vec();
+                                    if let Some(p) = pts.get_mut(*idx) {
+                                        *p = new;
+                                    }
+                                    new_graph.set_polygon_points(*node, pts);
+                                }
+                                emitted =
+                                    Some(crate::project::command::Mutation::SetLayerMaskGraph(
+                                        crate::project::command::SetLayerMaskGraph {
+                                            layer_idx: *layer,
+                                            new: Some(new_graph),
+                                            old: Some(old_graph),
+                                        },
+                                    ));
+                            }
+                        }
+                    }
+                }
                 // 003-T3.5 — emit SetLayerWarpCorner for the cumulative
                 // corner-drag delta. Same Reverse-storage pattern as
                 // MaskVertex above (rule-3 snapshot Reverse): revert
@@ -1230,6 +1393,11 @@ pub fn mode_banner_copy(mode: EditMode, has_layer_selected: bool) -> &'static st
 /// §7, §11.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeAction {
+    /// 007-T3.2 — a mask-draw session (`UiState::mask_draw`) is in
+    /// progress; cancel it before anything else. The operator is mid-click
+    /// sequence on the stage — leaving that session live while also
+    /// clearing the selection or cancelling MIDI-learn would strand it.
+    CancelDraw,
     /// A MIDI-learn target is armed; cancel it.
     CancelLearn,
     /// No learn in progress, but something is selected in the scene editor;
@@ -1249,11 +1417,18 @@ pub enum EscapeAction {
 /// live state, applies the returned action, and never calls
 /// `event_loop.exit()` from this path.
 ///
-/// Priority: cancel MIDI-learn > clear selection > leave non-Layer mode >
-/// no-op. Each step only fires when everything above it doesn't apply, so a
-/// single Escape press does exactly one thing.
-pub fn escape_action(learn_active: bool, has_selection: bool, mode: EditMode) -> EscapeAction {
-    if learn_active {
+/// Priority: cancel mask-draw > cancel MIDI-learn > clear selection > leave
+/// non-Layer mode > no-op. Each step only fires when everything above it
+/// doesn't apply, so a single Escape press does exactly one thing.
+pub fn escape_action(
+    draw_active: bool,
+    learn_active: bool,
+    has_selection: bool,
+    mode: EditMode,
+) -> EscapeAction {
+    if draw_active {
+        EscapeAction::CancelDraw
+    } else if learn_active {
         EscapeAction::CancelLearn
     } else if has_selection {
         EscapeAction::ClearSelection
@@ -1667,12 +1842,18 @@ pub fn paint_warp_snap_indicator(
 /// Paint mask polygon overlays for every warp inside `inner` (the
 /// preview rect). Edges + vertex handles are drawn after the texture
 /// so they sit on top of the live image.
+///
+/// `selected_mask_node` is `UiState::selected_mask_node` — which node the
+/// Mask section's node list has selected (007-T3.2), independent of any
+/// vertex-level `Selection::MaskGraphVertex`. Either one marks a graph
+/// polygon `ACCENT` instead of its resting `MASK` colour.
 pub fn paint_mask_overlays(
     project: &Project,
     scene: &SceneEditorState,
     mode: EditMode,
     painter: &egui::Painter,
     inner: egui::Rect,
+    selected_mask_node: Option<crate::project::schema::NodeId>,
 ) {
     let to_screen = |n: [f32; 2]| {
         egui::pos2(
@@ -1685,6 +1866,20 @@ pub fn paint_mask_overlays(
         if emphasis == Emphasis::Hidden {
             continue;
         }
+
+        if let Some(graph) = &layer.mask_graph {
+            paint_mask_graph_overlay(
+                graph,
+                w_idx,
+                emphasis,
+                scene.selected,
+                selected_mask_node,
+                painter,
+                to_screen,
+            );
+            continue;
+        }
+
         let warp = &layer.warp;
         let n = warp.mask_polygon.len();
         if n < 2 {
@@ -1722,6 +1917,185 @@ pub fn paint_mask_overlays(
                 (HANDLE_DEFAULT, egui::Stroke::new(1.0, HANDLE_OUTLINE))
             };
             painter.circle(center, MASK_HANDLE_DRAW_PX, fill, stroke);
+        }
+    }
+}
+
+/// Edge-stroke style for a `MaskGraph` node row — spec bullet 4: "base =
+/// solid MASK, subtract = dashed MASK, union = dotted".
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GraphEdgeStyle {
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+fn paint_polygon_outline(
+    painter: &egui::Painter,
+    screen_points: &[Pos2],
+    stroke: egui::Stroke,
+    style: GraphEdgeStyle,
+) {
+    let n = screen_points.len();
+    if n < 2 {
+        return;
+    }
+    for i in 0..n {
+        let a = screen_points[i];
+        let b = screen_points[(i + 1) % n];
+        match style {
+            GraphEdgeStyle::Solid => {
+                painter.line_segment([a, b], stroke);
+            }
+            GraphEdgeStyle::Dashed => paint_dashed_segment(painter, a, b, stroke, 7.0, 5.0),
+            GraphEdgeStyle::Dotted => paint_dotted_segment(painter, a, b, stroke, 6.0),
+        }
+    }
+}
+
+fn paint_dashed_segment(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: egui::Stroke,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    let delta = b - a;
+    let len = delta.length();
+    if len < 1e-3 {
+        return;
+    }
+    let dir = delta / len;
+    let mut t = 0.0_f32;
+    while t < len {
+        let end = (t + dash_len).min(len);
+        painter.line_segment([a + dir * t, a + dir * end], stroke);
+        t += dash_len + gap_len;
+    }
+}
+
+fn paint_dotted_segment(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: egui::Stroke,
+    spacing: f32,
+) {
+    let delta = b - a;
+    let len = delta.length();
+    if len < 1e-3 {
+        painter.circle_filled(a, stroke.width.max(1.5), stroke.color);
+        return;
+    }
+    let dir = delta / len;
+    let mut t = 0.0_f32;
+    while t <= len {
+        painter.circle_filled(a + dir * t, stroke.width.max(1.5), stroke.color);
+        t += spacing;
+    }
+}
+
+/// Paint every polygon node of a `MaskGraph`, plus a small corner label for
+/// any Luma/Chroma key node (which has no polygon to draw). Vertex handles
+/// are painted only on the selected node — either the node-list selection
+/// (`selected_mask_node`) or whichever node a `Selection::MaskGraphVertex`
+/// names — and only when the owning layer itself is `Emphasis::Selected`.
+#[allow(clippy::too_many_arguments)]
+fn paint_mask_graph_overlay(
+    graph: &crate::project::schema::MaskGraph,
+    w_idx: usize,
+    emphasis: Emphasis,
+    selection: Selection,
+    selected_mask_node: Option<crate::project::schema::NodeId>,
+    painter: &egui::Painter,
+    to_screen: impl Fn([f32; 2]) -> Pos2,
+) {
+    use crate::project::mask_graph::MaskGraphRowKind;
+
+    let vertex_selected_node = match selection {
+        Selection::MaskGraphVertex { layer, node, .. } if layer == w_idx => Some(node),
+        _ => None,
+    };
+
+    for row in graph.display_rows() {
+        let node_selected = emphasis == Emphasis::Selected
+            && (Some(row.id) == selected_mask_node || Some(row.id) == vertex_selected_node);
+
+        match row.kind {
+            MaskGraphRowKind::LumaKey | MaskGraphRowKind::ChromaKey => {
+                // No polygon to draw — a corner label is enough to say
+                // "a key node is part of this mask" (spec bullet 4).
+                if emphasis != Emphasis::Selected {
+                    continue;
+                }
+                let label = match row.kind {
+                    MaskGraphRowKind::LumaKey => "\u{2600} Luma key",
+                    MaskGraphRowKind::ChromaKey => "\u{25C8} Chroma key",
+                    _ => unreachable!(),
+                };
+                let color = if node_selected { ACCENT } else { MASK_EDGE };
+                painter.text(
+                    to_screen([0.0, 0.0]) + egui::vec2(4.0, 4.0),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    color,
+                );
+            }
+            MaskGraphRowKind::Inverse => {} // no polygon of its own
+            MaskGraphRowKind::Base | MaskGraphRowKind::Subtract | MaskGraphRowKind::Union => {
+                let Some((poly_id, count, _feather)) = row.polygon else {
+                    continue;
+                };
+                if count < 2 {
+                    continue;
+                }
+                let Some(points) = graph.points(poly_id) else {
+                    continue;
+                };
+                let screen_points: Vec<Pos2> = points.iter().map(|p| to_screen(*p)).collect();
+                let style = match row.kind {
+                    MaskGraphRowKind::Base => GraphEdgeStyle::Solid,
+                    MaskGraphRowKind::Subtract => GraphEdgeStyle::Dashed,
+                    MaskGraphRowKind::Union => GraphEdgeStyle::Dotted,
+                    _ => unreachable!(),
+                };
+                let color = if node_selected {
+                    ACCENT
+                } else if emphasis == Emphasis::Selected {
+                    MASK_EDGE
+                } else {
+                    MASK_EDGE.linear_multiply(GHOST_ALPHA)
+                };
+                paint_polygon_outline(
+                    painter,
+                    &screen_points,
+                    egui::Stroke::new(1.5, color),
+                    style,
+                );
+
+                if emphasis != Emphasis::Selected {
+                    continue;
+                }
+                let show_handles = Some(poly_id) == selected_mask_node.or(vertex_selected_node);
+                if !show_handles {
+                    continue;
+                }
+                for (v_idx, center) in screen_points.iter().enumerate() {
+                    let is_selected_vertex = matches!(
+                        selection,
+                        Selection::MaskGraphVertex { layer, node, vertex }
+                            if layer == w_idx && node == poly_id && vertex == v_idx
+                    );
+                    let (fill, stroke) = if is_selected_vertex {
+                        (HANDLE_ACTIVE, egui::Stroke::new(2.0, egui::Color32::WHITE))
+                    } else {
+                        (HANDLE_DEFAULT, egui::Stroke::new(1.0, HANDLE_OUTLINE))
+                    };
+                    painter.circle(*center, MASK_HANDLE_DRAW_PX, fill, stroke);
+                }
+            }
         }
     }
 }
@@ -1895,7 +2269,7 @@ mod tests {
         let near_small = egui::pos2(50.0 + offset, 50.0);
         assert_eq!(
             hit_mask_vertex(&project, near_small, small_rect),
-            Some((0, 0))
+            Some((0, None, 0))
         );
 
         // "Zoomed in": a 2000×2000 preview puts the same vertex at screen
@@ -1903,7 +2277,10 @@ mod tests {
         // radius that shrank with the bigger rect would miss here.
         let big_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2000.0, 2000.0));
         let near_big = egui::pos2(1000.0 + offset, 1000.0);
-        assert_eq!(hit_mask_vertex(&project, near_big, big_rect), Some((0, 0)));
+        assert_eq!(
+            hit_mask_vertex(&project, near_big, big_rect),
+            Some((0, None, 0))
+        );
 
         // Just outside the radius misses in both cases.
         let just_outside = MASK_HANDLE_HIT_PX + 4.0;
@@ -2004,41 +2381,52 @@ mod tests {
 
     // --- 007-T0.2: escape_action tests ---
 
-    /// MIDI-learn armed wins over everything else, regardless of selection
-    /// or mode.
+    /// 007-T3.2 — an in-progress mask-draw session wins over everything
+    /// else, including MIDI-learn: the operator is mid-click-sequence on
+    /// the stage and Esc must cancel the draw, not strand it.
+    #[test]
+    fn escape_action_cancels_draw_before_anything_else() {
+        assert_eq!(
+            super::escape_action(true, true, true, EditMode::Warp),
+            super::EscapeAction::CancelDraw
+        );
+    }
+
+    /// MIDI-learn armed wins over selection/mode once no draw is active.
     #[test]
     fn escape_action_cancels_learn_when_active() {
         assert_eq!(
-            super::escape_action(true, true, EditMode::Warp),
+            super::escape_action(false, true, true, EditMode::Warp),
             super::EscapeAction::CancelLearn
         );
     }
 
-    /// No learn in progress, but a layer is selected: clear the selection.
+    /// No draw, no learn in progress, but a layer is selected: clear the
+    /// selection.
     #[test]
     fn escape_action_clears_selection_when_selected() {
         assert_eq!(
-            super::escape_action(false, true, EditMode::Layer),
+            super::escape_action(false, false, true, EditMode::Layer),
             super::EscapeAction::ClearSelection
         );
     }
 
-    /// No learn, no selection, but not in the default Layer mode: back out
-    /// to Layer.
+    /// No draw, no learn, no selection, but not in the default Layer mode:
+    /// back out to Layer.
     #[test]
     fn escape_action_leaves_mode_when_no_selection() {
         assert_eq!(
-            super::escape_action(false, false, EditMode::Mask),
+            super::escape_action(false, false, false, EditMode::Mask),
             super::EscapeAction::LeaveMode
         );
     }
 
-    /// At rest — no learn, no selection, already in Layer mode: no-op.
-    /// Escape must never map to quitting the app.
+    /// At rest — nothing drawing, no learn, no selection, already in Layer
+    /// mode: no-op. Escape must never map to quitting the app.
     #[test]
     fn escape_action_nothing_when_at_rest() {
         assert_eq!(
-            super::escape_action(false, false, EditMode::Layer),
+            super::escape_action(false, false, false, EditMode::Layer),
             super::EscapeAction::Nothing
         );
     }
@@ -2217,10 +2605,11 @@ mod tests {
 
         // Confirm hit_mask_vertex finds it.
         let hit = hit_mask_vertex(&project, pos, preview_rect);
-        assert_eq!(hit, Some((0, 0)), "expected vertex hit at (0, 0)");
+        assert_eq!(hit, Some((0, None, 0)), "expected vertex hit at (0, 0)");
 
         // Simulate the drag_started branch that sets mode + selected.
-        let (w_idx, v_idx) = hit.unwrap();
+        let (w_idx, node, v_idx) = hit.unwrap();
+        assert_eq!(node, None, "legacy polygon path — no mask graph");
         let start_pos = project.layers[w_idx].warp.mask_polygon[v_idx];
         let mut scene = SceneEditorState::default();
         assert_eq!(scene.mode, EditMode::Layer, "starts in Layer mode");

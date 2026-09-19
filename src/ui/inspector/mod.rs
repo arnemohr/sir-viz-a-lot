@@ -375,6 +375,9 @@ fn selection_chips(project: &Project, sel: Selection) -> Vec<(String, egui::Colo
         Selection::MaskVertex { vertex, .. } => {
             chips.push((format!("vertex {vertex}"), theme::MASK));
         }
+        Selection::MaskGraphVertex { node, vertex, .. } => {
+            chips.push((format!("node {node} \u{00B7} vertex {vertex}"), theme::MASK));
+        }
         Selection::EffectNode { node, .. } => {
             chips.push((format!("node {node}"), theme::ACCENT_DIM));
         }

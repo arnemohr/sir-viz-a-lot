@@ -190,6 +190,19 @@ pub struct UiState {
     /// undo step. See `ui::stage`'s `handle_corner_nudge`. `None` when no
     /// burst is pending.
     pub nudge_session: Option<crate::windows::scene_editor::NudgeSession>,
+
+    // ── Mask graph (007-T3.2) ──────────────────────────────────────────
+    /// Which `MaskGraph` node the Mask section's node list has selected —
+    /// drives the feather slider / Invert / Delete row and which node's
+    /// vertex handles the stage shows. Independent of `Selection`: a node
+    /// row can be selected with no vertex picked (`Selection` stays
+    /// `Selection::Layer`).
+    pub selected_mask_node: Option<crate::project::schema::NodeId>,
+    /// In-progress "draw a Subtract/Union polygon on the stage" session,
+    /// started by the Mask section's `+ Subtract polygon` / `+ Union
+    /// polygon` buttons. `None` when no draw is in flight; the stage's
+    /// `mask_draw::MaskDrawOverlay` owns every click while it is `Some`.
+    pub mask_draw: Option<crate::ui::stage::mask_draw::MaskDraw>,
 }
 
 impl Default for UiState {
@@ -213,6 +226,8 @@ impl Default for UiState {
             universe_blackout: std::collections::HashSet::new(),
             show_rig_in_build: true,
             nudge_session: None,
+            selected_mask_node: None,
+            mask_draw: None,
         }
     }
 }

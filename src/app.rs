@@ -5754,11 +5754,17 @@ fn handle_editing_window_event(
                     if state.ui_state.workspace != crate::ui::Workspace::Perform {
                         use crate::windows::scene_editor::{EscapeAction, escape_action};
                         let action = escape_action(
+                            state.ui_state.mask_draw.is_some(),
                             crate::controls::midi_learn::is_active(),
                             state.scene_editor.selected.is_some(),
                             state.scene_editor.mode,
                         );
                         match action {
+                            // 007-T3.2 — cancel-draw is the ladder's first
+                            // rung (ahead of learn-cancel): clearing
+                            // `mask_draw` is enough, the overlay simply
+                            // stops drawing next frame.
+                            EscapeAction::CancelDraw => state.ui_state.mask_draw = None,
                             EscapeAction::CancelLearn => crate::controls::midi_learn::cancel(),
                             EscapeAction::ClearSelection => {
                                 state.scene_editor.selected = crate::ui::Selection::None;

@@ -259,15 +259,16 @@ pub fn layer_glyph(layer: &LayerConfig) -> &'static str {
 /// Glyph for whatever the inspector header is describing.
 pub fn selection_glyph(sel: Selection) -> &'static str {
     match sel {
-        Selection::None => "\u{2637}",                // ☷ the show itself
-        Selection::Layer(_) => "\u{25A3}",            // ▣
-        Selection::WarpCorner { .. } => "\u{2723}",   // ✣
-        Selection::BezierHandle { .. } => "\u{223F}", // ∿
-        Selection::MaskVertex { .. } => "\u{2B21}",   // ⬡
-        Selection::EffectNode { .. } => "\u{25C8}",   // ◈
-        Selection::Cue(_) => "\u{25B8}",              // ▸
-        Selection::Output(_) => "\u{25A7}",           // ▧
-        Selection::Fixture(_) => "\u{25A4}",          // ▤
-        Selection::Universe(_) => "\u{2261}",         // ≡
+        Selection::None => "\u{2637}",                   // ☷ the show itself
+        Selection::Layer(_) => "\u{25A3}",               // ▣
+        Selection::WarpCorner { .. } => "\u{2723}",      // ✣
+        Selection::BezierHandle { .. } => "\u{223F}",    // ∿
+        Selection::MaskVertex { .. } => "\u{2B21}",      // ⬡
+        Selection::MaskGraphVertex { .. } => "\u{2B21}", // ⬡
+        Selection::EffectNode { .. } => "\u{25C8}",      // ◈
+        Selection::Cue(_) => "\u{25B8}",                 // ▸
+        Selection::Output(_) => "\u{25A7}",              // ▧
+        Selection::Fixture(_) => "\u{25A4}",             // ▤
+        Selection::Universe(_) => "\u{2261}",            // ≡
     }
 }

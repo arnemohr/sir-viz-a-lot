@@ -19,6 +19,7 @@
 //! [`overlays`]. Adding one (rig pixels, bezier handles, a draw-polygon
 //! interaction) is a new file plus one line — the shell never learns about it.
 
+pub mod mask_draw;
 pub mod overlay;
 pub mod rig;
 
@@ -43,6 +44,14 @@ pub fn overlays() -> Vec<Box<dyn StageOverlay>> {
         // mode a fixture hit-test must win over `SceneInput`'s layer-body
         // drag. Painted last too, so live pixels sit on top of the scene.
         Box::new(rig::RigOverlay),
+        // 007-T3.2 — registered after everything else for the same reason
+        // as `RigOverlay` above: overlays are offered input in *reverse*
+        // registration order, so the last one registered gets first
+        // refusal. While `UiState.mask_draw` is `Some`, this overlay must
+        // own every click on the stage (adding a vertex, closing the
+        // polygon) before `SceneInput`'s layer-body drag or the mask-vertex
+        // drag beneath it ever sees it.
+        Box::new(mask_draw::MaskDrawOverlay),
     ]
 }
 
@@ -215,6 +224,8 @@ pub fn show_stage(ui: &mut egui::Ui, cx: &mut SectionCx, texture: Option<egui::T
             identify,
             universe_blackout: &cx.ui_state.universe_blackout,
             show_rig_in_build: cx.ui_state.show_rig_in_build,
+            mask_draw: cx.ui_state.mask_draw.as_ref(),
+            selected_mask_node: cx.ui_state.selected_mask_node,
         };
         for ov in overlays.iter() {
             if ov.active(stage_cx.mode, &stage_cx.selection) {
@@ -384,6 +395,18 @@ fn nudge_value(
             .mask_polygon
             .get(vertex)
             .copied(),
+        crate::ui::Selection::MaskGraphVertex {
+            layer,
+            node,
+            vertex,
+        } => project
+            .layers
+            .get(layer)?
+            .mask_graph
+            .as_ref()?
+            .points(node)?
+            .get(vertex)
+            .copied(),
         // 007-T2.5 — a selected fixture nudges its placement centre; see
         // `handle_corner_nudge`'s `Selection::Fixture` arm for the delta
         // (a stage-normalized fraction, not an output-px conversion).
@@ -425,6 +448,25 @@ fn set_nudge_value(
                 *p = [value[0].clamp(0.0, 1.0), value[1].clamp(0.0, 1.0)];
             }
         }
+        crate::ui::Selection::MaskGraphVertex {
+            layer,
+            node,
+            vertex,
+        } => {
+            if let Some(graph) = project
+                .layers
+                .get_mut(layer)
+                .and_then(|l| l.mask_graph.as_mut())
+            {
+                if let Some(points) = graph.points(node) {
+                    let mut points = points.to_vec();
+                    if let Some(p) = points.get_mut(vertex) {
+                        *p = [value[0].clamp(0.0, 1.0), value[1].clamp(0.0, 1.0)];
+                        graph.set_polygon_points(node, points);
+                    }
+                }
+            }
+        }
         crate::ui::Selection::Fixture(id) => {
             if let Some(f) = project.rig_fixture_mut(id) {
                 f.placement.pos = value;
@@ -463,6 +505,37 @@ fn finalize_nudge(cx: &mut SectionCx) {
         crate::ui::Selection::MaskVertex { layer, vertex } => cx
             .project
             .set_layer_mask_vertex_mutation(layer, vertex, new),
+        crate::ui::Selection::MaskGraphVertex {
+            layer,
+            node,
+            vertex,
+        } => {
+            // Whole-graph snapshot Reverse (rule 3). `set_nudge_value` above
+            // already reverted the live graph back to `session.old`, so
+            // `cx.project`'s current `mask_graph` is what
+            // `set_layer_mask_graph_mutation` will capture as `old`; build
+            // the burst's final (`new`) graph by re-applying `new` to a
+            // clone of it, same "old on disk, new as the argument" shape
+            // `set_layer_mask_vertex_mutation` uses for the legacy path.
+            let Some(old_graph) = cx
+                .project
+                .layers
+                .get(layer)
+                .and_then(|l| l.mask_graph.clone())
+            else {
+                return;
+            };
+            let mut new_graph = old_graph.clone();
+            if let Some(points) = new_graph.points(node) {
+                let mut points = points.to_vec();
+                if let Some(p) = points.get_mut(vertex) {
+                    *p = new;
+                }
+                new_graph.set_polygon_points(node, points);
+            }
+            cx.project
+                .set_layer_mask_graph_mutation(layer, Some(new_graph))
+        }
         crate::ui::Selection::Fixture(id) => {
             // `set_nudge_value` above already reverted the live position to
             // `session.old`, so `rig_fixture(id)` now holds the pre-burst
@@ -526,6 +599,7 @@ fn handle_corner_nudge(ui: &egui::Ui, cx: &mut SectionCx) {
         selection,
         crate::ui::Selection::WarpCorner { .. }
             | crate::ui::Selection::MaskVertex { .. }
+            | crate::ui::Selection::MaskGraphVertex { .. }
             | crate::ui::Selection::Fixture(_)
     ) {
         return;
@@ -637,6 +711,27 @@ fn paint_frame_label(painter: &egui::Painter, frame: Rect, cx: &SectionCx) {
 /// used to render *above* the canvas — that call is removed from here so
 /// the hint isn't drawn twice.
 fn paint_stage_banner(ui: &mut egui::Ui, cx: &SectionCx) {
+    // 007-T3.2 — a mask-draw session replaces the normal mode banner with
+    // its own instructions; the mode text underneath is momentarily
+    // irrelevant (the operator is mid-click-sequence, not looking at
+    // `EditMode::Mask`'s usual hint).
+    if let Some(draw) = &cx.ui_state.mask_draw {
+        let verb = match draw.op {
+            crate::ui::stage::mask_draw::MaskDrawOp::Subtract => "Subtract",
+            crate::ui::stage::mask_draw::MaskDrawOp::Union => "Union",
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{verb} polygon \u{2014} Click to add vertices \u{00B7} double-click or Enter to close \u{00B7} Esc cancels"
+                ))
+                .small()
+                .color(theme::MASK),
+            );
+        });
+        return;
+    }
+
     let has_selection = cx.scene.selected.is_some();
     let copy = scene_editor::mode_banner_copy(cx.scene.mode, has_selection);
     let hint = scene_editor::capability_hint(&scene_editor::HintContext {
@@ -692,45 +787,105 @@ fn show_connecting(ui: &mut egui::Ui, cx: &SectionCx) {
 /// shift-click a vertex to delete it (refused below 4 vertices so the SDF
 /// baker never sees a degenerate polygon).
 fn handle_mask_gestures(ui: &egui::Ui, cx: &mut SectionCx, resp: &egui::Response, frame: Rect) {
+    // A mask-draw session (007-T3.2) owns double-click itself (close the
+    // polygon) via `mask_draw::MaskDrawOverlay`, offered input later this
+    // same frame — never also run the insert/delete gestures below while
+    // one is in flight, or a draw-closing double-click would insert a
+    // legacy/graph vertex at the same time as committing the new polygon.
+    if cx.ui_state.mask_draw.is_some() {
+        return;
+    }
+
     let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else {
         return;
     };
 
     if resp.double_clicked() {
-        if let Some((layer, after, point)) = scene_editor::hit_mask_edge(cx.project, pos, frame) {
-            if let Some(insert_at) = cx
-                .project
-                .layers
-                .get(layer)
-                .map(|l| (after + 1).min(l.warp.mask_polygon.len()))
-            {
-                cx.push_mutation(crate::project::command::Mutation::AddLayerMaskVertex {
-                    layer_idx: layer,
-                    position: insert_at,
-                    point,
-                });
-                cx.select(crate::ui::Selection::MaskVertex {
-                    layer,
-                    vertex: insert_at,
-                });
+        if let Some((layer, node, after, point)) =
+            scene_editor::hit_mask_edge(cx.project, pos, frame)
+        {
+            match node {
+                Some(node_id) => {
+                    if let Some(graph) = cx
+                        .project
+                        .layers
+                        .get(layer)
+                        .and_then(|l| l.mask_graph.clone())
+                    {
+                        let mut new_graph = graph.clone();
+                        if let Some(points) = new_graph.points(node_id) {
+                            let insert_at = (after + 1).min(points.len());
+                            new_graph.insert_polygon_vertex(node_id, after, point);
+                            let m = cx
+                                .project
+                                .set_layer_mask_graph_mutation(layer, Some(new_graph));
+                            cx.push_mutation(m);
+                            cx.ui_state.selected_mask_node = Some(node_id);
+                            cx.select(crate::ui::Selection::MaskGraphVertex {
+                                layer,
+                                node: node_id,
+                                vertex: insert_at,
+                            });
+                        }
+                    }
+                }
+                None => {
+                    if let Some(insert_at) = cx
+                        .project
+                        .layers
+                        .get(layer)
+                        .map(|l| (after + 1).min(l.warp.mask_polygon.len()))
+                    {
+                        cx.push_mutation(crate::project::command::Mutation::AddLayerMaskVertex {
+                            layer_idx: layer,
+                            position: insert_at,
+                            point,
+                        });
+                        cx.select(crate::ui::Selection::MaskVertex {
+                            layer,
+                            vertex: insert_at,
+                        });
+                    }
+                }
             }
         }
     }
 
     if resp.clicked() && ui.input(|i| i.modifiers.shift) {
-        if let Some((layer, vertex)) = scene_editor::hit_mask_vertex(cx.project, pos, frame) {
-            let len = cx
-                .project
-                .layers
-                .get(layer)
-                .map(|l| l.warp.mask_polygon.len());
-            if len.is_some_and(|n| n > 3) {
-                cx.push_mutation(crate::project::command::Mutation::RemoveLayerMaskVertex {
-                    layer_idx: layer,
-                    idx: vertex,
-                });
-                cx.select(crate::ui::Selection::None);
-                cx.scene.drag = None;
+        if let Some((layer, node, vertex)) = scene_editor::hit_mask_vertex(cx.project, pos, frame) {
+            match node {
+                Some(node_id) => {
+                    if let Some(mut graph) = cx
+                        .project
+                        .layers
+                        .get(layer)
+                        .and_then(|l| l.mask_graph.clone())
+                    {
+                        if graph.remove_polygon_vertex(node_id, vertex) {
+                            let m = cx.project.set_layer_mask_graph_mutation(layer, Some(graph));
+                            cx.push_mutation(m);
+                            cx.select(crate::ui::Selection::None);
+                            cx.scene.drag = None;
+                        }
+                    }
+                }
+                None => {
+                    let len = cx
+                        .project
+                        .layers
+                        .get(layer)
+                        .map(|l| l.warp.mask_polygon.len());
+                    if len.is_some_and(|n| n > 3) {
+                        cx.push_mutation(
+                            crate::project::command::Mutation::RemoveLayerMaskVertex {
+                                layer_idx: layer,
+                                idx: vertex,
+                            },
+                        );
+                        cx.select(crate::ui::Selection::None);
+                        cx.scene.drag = None;
+                    }
+                }
             }
         }
     }

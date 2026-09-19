@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod command;
+pub mod mask_graph;
 pub mod migrate;
 pub mod scene_instantiation;
 pub mod scene_templates;
