@@ -7,10 +7,12 @@ use crate::effects::{Effect, EffectNode, IntentGroup, effect_is_no_op, intent_gr
 use crate::modulators::Modulator;
 use crate::project::command::{ModulatorField, Mutation};
 use crate::project::schema::Project;
+use crate::ui::primitives;
 use crate::windows::control_panel::{
     ControlPanelState, EffectChange, command_checkbox, command_dragvalue_u32, command_slider,
     modulator_slider,
 };
+use crate::windows::theme;
 
 // ---------------------------------------------------------------------------
 // T1.25 helpers — intent group → glyph + color
@@ -997,11 +999,21 @@ pub fn show_look_chain_section(
         ));
     }
 
-    // ---- T1.27 — Add picker (menu_button pattern) --------------------------
+    // ---- T1.27 / 007-T1.8 — Add picker: searchable 2-column grid -----------
+    // 006 §B0 / §E0f: the old `menu_button` flat list ran to ~30 rows,
+    // taller than the control window, with no descriptions and no search.
+    // `egui::Popup` replaces the menu: fixed ~560pt width, search + group
+    // chips, tiles with a one-line description and a capability chip.
     ui.add_space(4.0);
-    ui.menu_button("+ Add to chain \u{25BE}", |ui| {
-        show_add_picker(ui, project, st, layer_idx);
-    });
+    let add_button = ui.button("+ Add to chain \u{25BE}");
+    let just_opened = add_button.clicked();
+    egui::Popup::from_toggle_button_response(&add_button)
+        .id(ui.id().with(("add_to_chain_popup", layer_idx)))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(ADD_PICKER_WIDTH)
+        .show(|ui| {
+            show_add_picker(ui, project, st, ui_state, layer_idx, just_opened);
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,131 +1159,566 @@ fn handle_not_dragged(ui: &Ui) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// T1.27 — Add picker body (intent-grouped)
+// 007-T1.8 — Add picker: searchable, capability-hinted 2-column grid
 // ---------------------------------------------------------------------------
+//
+// 006 §B0 / §E0f: the pre-007 `menu_button` flat list ran to ~30 rows with
+// no descriptions and no search — taller than the control window. This
+// replaces it with a fixed-size `egui::Popup` (Order::Foreground, closes on
+// click-outside / Esc for free — see `Popup::show`'s `should_close` check)
+// anchored under the button: a search box, group-filter chips, and a
+// scrollable 2-column grid of tiles with a one-line description and a
+// capability chip. The registry (`all_picker_entries`), the filter
+// (`filter_entries`) and the row layout (`layout_grid_rows`) are all pure
+// functions so they're unit-tested without a `Ui`.
 
-fn show_add_picker(
-    ui: &mut Ui,
-    project: &mut Project,
-    st: &mut ControlPanelState,
-    layer_idx: usize,
-) {
+/// Popup width (spec 007-T1.8: "≈ 560 pt"). Fixed so the grid doesn't
+/// reflow to whatever's left of the inspector column.
+const ADD_PICKER_WIDTH: f32 = 560.0;
+/// Cap on the popup body's scroll height (spec: "min(620, available)").
+/// Acceptance: "picker fits a 700 pt window" (006 §E0f) — capped, not
+/// clipped, so it always leaves room for the search box and chips above it.
+const ADD_PICKER_MAX_HEIGHT: f32 = 620.0;
+/// Tile footprint inside the grid (spec: "≈ 260 × 56 pt").
+const TILE_W: f32 = 260.0;
+const TILE_MIN_H: f32 = 56.0;
+
+/// One row in the add-picker's flat registry: static, filterable metadata
+/// plus what clicking the tile constructs. Built fresh each frame by
+/// [`all_picker_entries`] — ~30 `Copy` entries, cheap enough not to cache.
+#[derive(Clone, Copy)]
+struct PickerEntry {
+    group: IntentGroup,
+    name: &'static str,
+    description: &'static str,
+    action: PickerAction,
+}
+
+/// What clicking a tile does. A plain enum rather than a boxed closure, so
+/// `PickerEntry` stays `Copy` and the registry is a flat, filterable `Vec`.
+#[derive(Clone, Copy)]
+enum PickerAction {
+    /// A non-Treatment `Effect` variant. The factory is a plain fn pointer —
+    /// every variant in [`non_treatment_variants_for_group`] is a literal
+    /// struct constructor with no captured state.
+    Effect(fn() -> Effect),
+    /// 005-T4.2 — SVG layers only; hard-gated in [`tile_enabled`].
+    LightTrail,
+    /// A `render::treatments` preset, by id.
+    Treatment(&'static str),
+}
+
+/// The full, ungrouped registry the picker searches and filters.
+fn all_picker_entries() -> Vec<PickerEntry> {
     use crate::effects::IntentGroup::*;
 
-    // Section order per spec C.4: Warp / Color / Texture / Compose / Animate / Generative
+    let mut entries = Vec::new();
     for group in [Warp, Color, Texture, Compose, Animate, Generative] {
-        let (glyph, _color) = intent_group_glyph(group);
-        let section_name = intent_group_name(group);
-        ui.weak(format!("{glyph} {section_name}"));
-
-        // Non-Treatment Effect variants in this group
-        for (variant_label, hover, make_effect) in non_treatment_variants_for_group(group) {
-            if ui
-                .selectable_label(false, variant_label)
-                .on_hover_text(hover)
-                .clicked()
-            {
-                let new_node = EffectNode {
-                    enabled: true,
-                    effect: make_effect(),
-                };
-                add_node_to_chain(new_node, project, st, layer_idx);
-                ui.close();
-            }
+        for (name, description, factory) in non_treatment_variants_for_group(group) {
+            entries.push(PickerEntry {
+                group,
+                name,
+                description,
+                action: PickerAction::Effect(factory),
+            });
         }
+    }
+    entries.push(PickerEntry {
+        group: Animate,
+        name: "Light trail",
+        description: "Comet-style head + fading tail that travels an SVG path",
+        action: PickerAction::LightTrail,
+    });
+    for (preset_id, preset_label) in crate::render::treatments::registry() {
+        let preset_id: &str = preset_id;
+        let preset_label: &str = preset_label;
+        entries.push(PickerEntry {
+            group: crate::render::treatments::intent_group_for_preset(preset_id),
+            name: preset_label,
+            description: crate::render::treatments::description(preset_id),
+            action: PickerAction::Treatment(preset_id),
+        });
+    }
 
-        // T4.2 — LightTrail entry (Animate group, SVG layers only)
-        if group == Animate {
+    // Stable-sort into the canonical group order (spec C.4). Treatments are
+    // appended above in `registry()`'s own order (source-modifiers first,
+    // then generic/utility) rather than grouped by `IntentGroup`, so without
+    // this sort a group's tiles split into two runs — its non-Treatment
+    // variants up front, its treatments trailing at the end — and
+    // `layout_grid_rows` would print that group's header twice.
+    entries.sort_by_key(|e| group_rank(e.group));
+    entries
+}
+
+/// Canonical picker group order (spec C.4): Warp / Color / Texture / Compose
+/// / Animate / Generative. A sort key rather than a match arm per group so
+/// [`all_picker_entries`]'s stable sort is a one-liner.
+fn group_rank(g: IntentGroup) -> u8 {
+    match g {
+        IntentGroup::Warp => 0,
+        IntentGroup::Color => 1,
+        IntentGroup::Texture => 2,
+        IntentGroup::Compose => 3,
+        IntentGroup::Animate => 4,
+        IntentGroup::Generative => 5,
+    }
+}
+
+/// Case-insensitive filter over the picker's registry: `query` matches name
+/// or description; `group` restricts to one [`IntentGroup`] (`None` = All).
+/// Pure — no project/layer access — so search behavior is unit-tested
+/// without a project fixture.
+fn filter_entries<'a>(
+    query: &str,
+    group: Option<IntentGroup>,
+    entries: &'a [PickerEntry],
+) -> Vec<&'a PickerEntry> {
+    let q = query.trim().to_lowercase();
+    entries
+        .iter()
+        .filter(|e| group.is_none_or(|g| g == e.group))
+        .filter(|e| {
+            q.is_empty()
+                || e.name.to_lowercase().contains(&q)
+                || e.description.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// One logical row of the picker's 2-column grid: a group header spanning
+/// the row, or up to two tile indices into the `filtered` slice passed to
+/// [`layout_grid_rows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GridRow {
+    Header(IntentGroup),
+    Tiles(usize, Option<usize>),
+}
+
+/// Splits an already-ordered, filtered entry list into 2-column grid rows,
+/// inserting a `Header` row whenever the group changes (meaningful only
+/// when `show_headers` — i.e. no single-group filter is active). A pending
+/// odd tile is flushed as a lone `Tiles(i, None)` before a header and at the
+/// end, so a header never lands mid-pair.
+fn layout_grid_rows(filtered: &[&PickerEntry], show_headers: bool) -> Vec<GridRow> {
+    let mut rows = Vec::new();
+    let mut last_group: Option<IntentGroup> = None;
+    let mut pending: Option<usize> = None;
+    for (idx, entry) in filtered.iter().enumerate() {
+        if show_headers && last_group != Some(entry.group) {
+            if let Some(p) = pending.take() {
+                rows.push(GridRow::Tiles(p, None));
+            }
+            rows.push(GridRow::Header(entry.group));
+            last_group = Some(entry.group);
+        }
+        match pending.take() {
+            Some(p) => rows.push(GridRow::Tiles(p, Some(idx))),
+            None => pending = Some(idx),
+        }
+    }
+    if let Some(p) = pending {
+        rows.push(GridRow::Tiles(p, None));
+    }
+    rows
+}
+
+/// Session-only picker state (search query, group filter, keyboard
+/// highlight — an index into the *filtered* list, not the full registry).
+/// Kept in egui's temp data, keyed off the layer index; temp data expires
+/// when it goes unread for a while, so a closed-and-forgotten popup resets.
+#[derive(Clone, Default)]
+struct AddPickerState {
+    query: String,
+    group_filter: Option<IntentGroup>,
+    highlight: usize,
+    focused_once: bool,
+}
+
+/// Capability chip text + whether the *current* layer satisfies it, for
+/// `entry`'s tile. `None` when there's nothing worth flagging (plain Effect
+/// variants; treatments with no `requires_*`/`is_particle` flag at all).
+/// Reuses [`build_capability_hint`] so the wording matches the detail
+/// panel's autofix chip exactly (`handle_autofix` matches on that text).
+fn capability_chip(
+    entry: &PickerEntry,
+    project: &Project,
+    layer_idx: usize,
+) -> Option<(String, bool)> {
+    match entry.action {
+        PickerAction::LightTrail => {
             let is_svg = matches!(
                 project.layers[layer_idx].kind,
                 crate::project::schema::LayerKind::Svg { .. }
             );
-            let label = egui::Button::new("Light trail").selected(false);
-            let resp = ui.add_enabled(is_svg, label);
-            let resp = if is_svg {
-                resp.on_hover_text("Comet-style head + fading tail that travels an SVG path")
-            } else {
-                resp.on_disabled_hover_text("Requires an SVG layer")
+            Some(("SVG only".to_string(), !is_svg))
+        }
+        PickerAction::Treatment(preset_id) => {
+            let cap = crate::render::treatments::capability(preset_id);
+            if !cap.requires_sdf && !cap.requires_zone && !cap.is_particle {
+                return None;
+            }
+            let unmet = (cap.requires_sdf
+                && project.layers[layer_idx].warp.mask_polygon.is_empty())
+                || (cap.requires_zone && project.layers[layer_idx].warp.zone_role.is_none());
+            Some((build_capability_hint(&cap), unmet))
+        }
+        PickerAction::Effect(_) => None,
+    }
+}
+
+/// `false` only for the hard SVG-only gate on LightTrail (005-T4.2, carried
+/// over unchanged from the pre-007 picker); treatment capability gaps are
+/// soft — flagged by [`capability_chip`], fixed by the detail panel's
+/// autofix — and never block adding the node.
+fn tile_enabled(entry: &PickerEntry, project: &Project, layer_idx: usize) -> bool {
+    match entry.action {
+        PickerAction::LightTrail => matches!(
+            project.layers[layer_idx].kind,
+            crate::project::schema::LayerKind::Svg { .. }
+        ),
+        PickerAction::Effect(_) | PickerAction::Treatment(_) => true,
+    }
+}
+
+/// Builds the `EffectNode` for `entry`, appends it to the chain (T1.32
+/// smart-fill preserved for SDF-keyed treatments), and opens the new node's
+/// detail. Called on tile click and on Enter.
+fn apply_picker_entry(
+    entry: &PickerEntry,
+    project: &mut Project,
+    st: &mut ControlPanelState,
+    ui_state: &mut crate::ui::UiState,
+    layer_idx: usize,
+) {
+    // Appended at the end, so this is the new node's index once the queued
+    // `SetLayerEffects` mutation is drained (`app.rs`, before the next frame).
+    let new_idx = project.layers[layer_idx].effects.len();
+
+    match entry.action {
+        PickerAction::Effect(factory) => {
+            let new_node = EffectNode {
+                enabled: true,
+                effect: factory(),
             };
-            if resp.clicked() {
-                use crate::effects::light_trail::Palette;
-                let new_node = EffectNode {
-                    enabled: true,
-                    effect: Effect::LightTrail {
-                        progress: Modulator::Static(0.0),
-                        trail_length: 0.2,
-                        head_size: 12.0,
-                        stroke_width: 3.0,
-                        glow_blur: 8.0,
-                        opacity_fade: 0.7,
-                        palette: Palette::default(),
-                        gradient_spread: 1.0,
-                        start: 0.0,
-                        end: 1.0,
-                        align: false,
-                        path_index: 0,
-                        sample_resolution: 512,
-                    },
-                };
+            add_node_to_chain(new_node, project, st, layer_idx);
+        }
+        PickerAction::LightTrail => {
+            if !tile_enabled(entry, project, layer_idx) {
+                return; // gated tile — unreachable via the UI; defence in depth.
+            }
+            use crate::effects::light_trail::Palette;
+            let new_node = EffectNode {
+                enabled: true,
+                effect: Effect::LightTrail {
+                    progress: Modulator::Static(0.0),
+                    trail_length: 0.2,
+                    head_size: 12.0,
+                    stroke_width: 3.0,
+                    glow_blur: 8.0,
+                    opacity_fade: 0.7,
+                    palette: Palette::default(),
+                    gradient_spread: 1.0,
+                    start: 0.0,
+                    end: 1.0,
+                    align: false,
+                    path_index: 0,
+                    sample_resolution: 512,
+                },
+            };
+            add_node_to_chain(new_node, project, st, layer_idx);
+        }
+        PickerAction::Treatment(preset_id) => {
+            let mut params = std::collections::HashMap::new();
+            for d in crate::render::treatments::param_descriptors(preset_id) {
+                params.insert(d.key.to_string(), d.default);
+            }
+            let new_node = EffectNode {
+                enabled: true,
+                effect: Effect::Treatment {
+                    id: preset_id.to_string(),
+                    params,
+                    overlay_path: None,
+                    collage_paths: vec![],
+                },
+            };
+
+            // T1.32 — smart-fill: SDF-keyed preset + empty mask_polygon →
+            // SetLayerEffectsAndMask (single undo step).
+            let cap = crate::render::treatments::capability(preset_id);
+            let mask_empty = project.layers[layer_idx].warp.mask_polygon.is_empty();
+            if cap.requires_sdf && mask_empty {
+                let mut new_effects = project.layers[layer_idx].effects.clone();
+                new_effects.push(new_node);
+                st.pending_mutations
+                    .push(project.set_layer_effects_and_mask_mutation(
+                        layer_idx,
+                        new_effects,
+                        full_quad_polygon(),
+                    ));
+                // TODO(004-T1.32): zone-fill deferred — cap.requires_zone &&
+                // zone_role.is_none() → SetLayerEffectsAndMask doesn't carry
+                // zone_role; zone-role assignment is a separate field not
+                // covered by a combined mutation in v1.
+            } else {
                 add_node_to_chain(new_node, project, st, layer_idx);
-                ui.close();
             }
         }
+    }
 
-        // Treatment presets in this group
-        for (preset_id, preset_label) in crate::render::treatments::registry() {
-            let preset_group = crate::render::treatments::intent_group_for_preset(preset_id);
-            if preset_group != group {
-                continue;
+    // 007-T1.8: land on the new node's detail instead of leaving the
+    // operator to find the row it appeared at.
+    ui_state.effect_detail_open = Some((layer_idx, new_idx));
+}
+
+/// Renders one grid tile: glyph, name, one-line description, and a
+/// capability chip when the entry needs something the current layer
+/// doesn't yet have. Records `idx` into `*chosen` on click — the caller
+/// applies it once the grid loop is done borrowing `filtered`.
+#[allow(clippy::too_many_arguments)]
+fn draw_tile(
+    ui: &mut Ui,
+    filtered: &[&PickerEntry],
+    idx: usize,
+    highlight: usize,
+    project: &Project,
+    layer_idx: usize,
+    chosen: &mut Option<usize>,
+) {
+    let entry = filtered[idx];
+    let is_highlighted = idx == highlight;
+    let enabled = tile_enabled(entry, project, layer_idx);
+    let chip_info = capability_chip(entry, project, layer_idx);
+    let (glyph, glyph_color) = intent_group_glyph(entry.group);
+    let fade = if enabled { 1.0 } else { 0.4 };
+
+    let frame = egui::Frame::new()
+        .fill(if is_highlighted {
+            theme::BG_RAISED
+        } else {
+            theme::BG_DEEP
+        })
+        .stroke(egui::Stroke::new(
+            1.0,
+            if is_highlighted {
+                theme::ACCENT
+            } else {
+                theme::BORDER
+            },
+        ))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 6));
+
+    let inner = frame.show(ui, |ui| {
+        ui.set_width(TILE_W - 16.0);
+        ui.set_min_height(TILE_MIN_H - 12.0);
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(glyph).color(glyph_color.linear_multiply(fade)));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(entry.name).color(theme::TEXT_PRIMARY.linear_multiply(fade)),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(entry.description)
+                        .small()
+                        .color(theme::TEXT_SECONDARY.linear_multiply(fade)),
+                )
+                .truncate(),
+            );
+            // Own row, left-aligned: a long name + a long chip sharing the
+            // name row overflowed the tile and overlapped (both are
+            // `.truncate()`d against `available_width()` *at the time each
+            // is added*, so the chip — added second — got none left to
+            // reserve). Two texts racing for one row is exactly what 006
+            // §B0 flagged as illegible; a dedicated row sidesteps it.
+            if let Some((label, unmet)) = &chip_info {
+                let color = if *unmet {
+                    theme::WARNING
+                } else {
+                    theme::TEXT_TERTIARY
+                };
+                primitives::chip(ui, label, color);
             }
-            let cap = crate::render::treatments::capability(preset_id);
-            let hint = build_capability_hint(&cap);
+        });
+    });
+
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let resp = ui.interact(
+        inner.response.rect,
+        ui.id().with(("add_picker_tile", idx)),
+        sense,
+    );
+    if enabled {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            *chosen = Some(idx);
+        }
+    } else {
+        resp.on_hover_text("Requires an SVG layer");
+    }
+}
+
+/// The add-picker's popup content: search + group chips (header), a
+/// scrollable 2-column grid of tiles (body). `just_opened` comes from the
+/// call site's button response so the search box can grab focus the instant
+/// the popup opens, without egui-memory bookkeeping about "is this the
+/// first frame".
+fn show_add_picker(
+    ui: &mut Ui,
+    project: &mut Project,
+    st: &mut ControlPanelState,
+    ui_state: &mut crate::ui::UiState,
+    layer_idx: usize,
+    just_opened: bool,
+) {
+    use crate::effects::IntentGroup::*;
+
+    let state_id = ui.id().with(("add_picker_state", layer_idx));
+    let mut state = ui
+        .data(|d| d.get_temp::<AddPickerState>(state_id))
+        .unwrap_or_default();
+
+    ui.set_max_width(ADD_PICKER_WIDTH);
+
+    // ---- Search --------------------------------------------------------
+    let prev_query = state.query.clone();
+    let prev_group = state.group_filter;
+    let search_resp = ui.add(
+        egui::TextEdit::singleline(&mut state.query)
+            .hint_text("Search effects\u{2026}")
+            .desired_width(f32::INFINITY),
+    );
+    if just_opened || !state.focused_once {
+        search_resp.request_focus();
+        state.focused_once = true;
+    }
+
+    // ---- Group filter chips: All · Warp · Color · Texture · Compose ·
+    // Animate · Generative --------------------------------------------------
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(state.group_filter.is_none(), "All")
+            .clicked()
+        {
+            state.group_filter = None;
+        }
+        for group in [Warp, Color, Texture, Compose, Animate, Generative] {
+            let name = intent_group_name(group);
             if ui
-                .selectable_label(false, *preset_label)
-                .on_hover_text(hint)
+                .selectable_label(state.group_filter == Some(group), name)
                 .clicked()
             {
-                // Seed params from descriptors so headline slider has a value
-                let mut params = std::collections::HashMap::new();
-                for d in crate::render::treatments::param_descriptors(preset_id) {
-                    params.insert(d.key.to_string(), d.default);
-                }
-                let new_node = EffectNode {
-                    enabled: true,
-                    effect: Effect::Treatment {
-                        id: preset_id.to_string(),
-                        params,
-                        overlay_path: None,
-                        collage_paths: vec![],
-                    },
-                };
-
-                // T1.32 — smart-fill: SDF-keyed preset + empty mask_polygon
-                // → SetLayerEffectsAndMask (single undo step).
-                let needs_sdf = cap.requires_sdf;
-                let mask_empty = project.layers[layer_idx].warp.mask_polygon.is_empty();
-                if needs_sdf && mask_empty {
-                    let mut new_effects = project.layers[layer_idx].effects.clone();
-                    new_effects.push(new_node);
-                    st.pending_mutations
-                        .push(project.set_layer_effects_and_mask_mutation(
-                            layer_idx,
-                            new_effects,
-                            full_quad_polygon(),
-                        ));
-                    // TODO(004-T1.32): zone-fill deferred — cap.requires_zone &&
-                    // zone_role.is_none() → SetLayerEffectsAndMask doesn't carry
-                    // zone_role; zone-role assignment is a separate field not
-                    // covered by a combined mutation in v1.
-                } else {
-                    add_node_to_chain(new_node, project, st, layer_idx);
-                }
-                ui.close();
+                state.group_filter = Some(group);
             }
         }
+    });
+    ui.separator();
 
-        ui.add_space(2.0);
+    // A search/filter change re-aims the highlight at the first match, so
+    // Enter always adds "the first visible match" until the operator
+    // arrows away from it.
+    if state.query != prev_query || state.group_filter != prev_group {
+        state.highlight = 0;
     }
+
+    let entries = all_picker_entries();
+    let filtered = filter_entries(&state.query, state.group_filter, &entries);
+    if !filtered.is_empty() && state.highlight >= filtered.len() {
+        state.highlight = filtered.len() - 1;
+    }
+
+    // ---- Keyboard nav: arrows move the highlight, Enter adds it ------------
+    let (arrow_down, arrow_up, enter) = ui.input(|i| {
+        (
+            i.key_pressed(egui::Key::ArrowDown),
+            i.key_pressed(egui::Key::ArrowUp),
+            i.key_pressed(egui::Key::Enter),
+        )
+    });
+    if !filtered.is_empty() {
+        if arrow_down {
+            state.highlight = (state.highlight + 1).min(filtered.len() - 1);
+        }
+        if arrow_up {
+            state.highlight = state.highlight.saturating_sub(1);
+        }
+    }
+    let mut chosen = enter
+        .then_some(state.highlight)
+        .filter(|_| !filtered.is_empty());
+
+    // ---- Body: scrollable 2-column grid -------------------------------
+    let show_headers = state.group_filter.is_none();
+    let max_h = ADD_PICKER_MAX_HEIGHT.min(ui.available_height().max(160.0));
+    egui::ScrollArea::vertical()
+        .max_height(max_h)
+        .show(ui, |ui| {
+            if filtered.is_empty() {
+                ui.weak("No matches.");
+                return;
+            }
+            egui::Grid::new(state_id.with("grid"))
+                .num_columns(2)
+                .spacing(egui::vec2(10.0, 8.0))
+                .min_col_width(TILE_W)
+                .show(ui, |ui| {
+                    for row in layout_grid_rows(&filtered, show_headers) {
+                        match row {
+                            GridRow::Header(group) => {
+                                let (glyph, color) = intent_group_glyph(group);
+                                ui.label(
+                                    RichText::new(format!("{glyph} {}", intent_group_name(group)))
+                                        .color(color)
+                                        .strong(),
+                                );
+                                ui.end_row();
+                            }
+                            GridRow::Tiles(a, b) => {
+                                draw_tile(
+                                    ui,
+                                    &filtered,
+                                    a,
+                                    state.highlight,
+                                    project,
+                                    layer_idx,
+                                    &mut chosen,
+                                );
+                                if let Some(b) = b {
+                                    draw_tile(
+                                        ui,
+                                        &filtered,
+                                        b,
+                                        state.highlight,
+                                        project,
+                                        layer_idx,
+                                        &mut chosen,
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                        }
+                    }
+                });
+        });
+
+    if let Some(idx) = chosen {
+        let entry = *filtered[idx];
+        apply_picker_entry(&entry, project, st, ui_state, layer_idx);
+        ui.close();
+    }
+
+    ui.data_mut(|d| d.insert_temp(state_id, state));
 }
 
 /// Append `new_node` to the chain and dispatch `SetLayerEffects`.
@@ -1299,57 +1746,54 @@ fn intent_group_name(g: IntentGroup) -> &'static str {
     }
 }
 
-/// One Effect variant entry in the add-picker. `(display_label, hover_text, factory_fn)`.
-type EffectPickerEntry = (&'static str, &'static str, Box<dyn Fn() -> Effect>);
+/// One Effect variant entry in the add-picker. `(display_label, description,
+/// factory_fn)`. The factory is a plain `fn() -> Effect` — every entry below
+/// is a literal struct constructor with no captured state, so it coerces
+/// from a closure without boxing (007-T1.8: [`PickerEntry`] needs `Copy`).
+type EffectPickerEntry = (&'static str, &'static str, fn() -> Effect);
 
 /// Non-Treatment Effect variants belonging to a given IntentGroup.
 fn non_treatment_variants_for_group(group: IntentGroup) -> Vec<EffectPickerEntry> {
     match group {
-        IntentGroup::Warp => vec![(
-            "Transform",
-            "Translate, rotate, scale the layer",
-            Box::new(|| Effect::Transform {
+        IntentGroup::Warp => vec![("Transform", "Translate, rotate, scale the layer", || {
+            Effect::Transform {
                 translate: [0.0, 0.0],
                 rotate_deg: Modulator::Static(0.0),
                 scale_x: Modulator::Static(1.0),
                 scale_y: Modulator::Static(1.0),
-            }) as Box<dyn Fn() -> Effect>,
-        )],
+            }
+        })],
         IntentGroup::Color => vec![
             (
                 "Color grade",
                 "Hue shift, saturation, brightness, contrast",
-                Box::new(|| Effect::Color {
+                || Effect::Color {
                     hue: Modulator::Static(0.0),
                     saturation: Modulator::Static(1.0),
                     brightness: Modulator::Static(0.0),
                     contrast: Modulator::Static(1.0),
-                }) as Box<dyn Fn() -> Effect>,
+                },
             ),
             (
                 "Tint",
-                "Overlay a solid color tint on the layer",
-                Box::new(|| Effect::Tint {
+                "Solid colour wash \u{2014} multiply, add, or screen blend",
+                || Effect::Tint {
                     rgba: [1.0, 1.0, 1.0, 1.0],
                     amount: Modulator::Static(0.0),
                     mode: crate::effects::tint::TintMode::Multiply,
-                }) as Box<dyn Fn() -> Effect>,
+                },
             ),
         ],
-        IntentGroup::Texture => vec![(
-            "Blur",
-            "Gaussian blur",
-            Box::new(|| Effect::Blur {
-                radius_px: Modulator::Static(0.0),
-            }) as Box<dyn Fn() -> Effect>,
-        )],
+        IntentGroup::Texture => vec![("Blur", "Gaussian blur", || Effect::Blur {
+            radius_px: Modulator::Static(0.0),
+        })],
         IntentGroup::Animate => vec![(
             "Feedback",
-            "Trails / motion smear \u{2014} blends previous frame into current",
-            Box::new(|| Effect::Feedback {
+            "Trails / echo with decay \u{2014} blends the previous frame back in",
+            || Effect::Feedback {
                 decay: Modulator::Static(0.0),
                 offset: [0.0, 0.0],
-            }) as Box<dyn Fn() -> Effect>,
+            },
         )],
         IntentGroup::Compose | IntentGroup::Generative => vec![],
     }
@@ -1534,5 +1978,141 @@ mod tests {
             collage_paths: vec![],
         };
         assert_eq!(effect_display_name(&no_underscore), "Blur");
+    }
+
+    // -----------------------------------------------------------------------
+    // 007-T1.8 — add-picker registry, search filter, grid layout
+    // -----------------------------------------------------------------------
+
+    fn dummy_entry(
+        group: IntentGroup,
+        name: &'static str,
+        description: &'static str,
+    ) -> PickerEntry {
+        PickerEntry {
+            group,
+            name,
+            description,
+            action: PickerAction::Effect(|| Effect::Blur {
+                radius_px: Modulator::Static(0.0),
+            }),
+        }
+    }
+
+    #[test]
+    fn filter_entries_matches_name_and_description_case_insensitively() {
+        let entries = vec![
+            dummy_entry(
+                IntentGroup::Warp,
+                "Ripple lens",
+                "Concentric refraction rings",
+            ),
+            dummy_entry(IntentGroup::Color, "Tint", "Solid colour wash"),
+        ];
+
+        // Name match, any case.
+        let by_name = filter_entries("RIPPLE", None, &entries);
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].name, "Ripple lens");
+
+        // Description match.
+        let by_desc = filter_entries("colour", None, &entries);
+        assert_eq!(by_desc.len(), 1);
+        assert_eq!(by_desc[0].name, "Tint");
+
+        // Empty query matches everything.
+        assert_eq!(filter_entries("", None, &entries).len(), 2);
+
+        // No match.
+        assert!(filter_entries("nonexistent", None, &entries).is_empty());
+    }
+
+    #[test]
+    fn filter_entries_restricts_by_group() {
+        let entries = vec![
+            dummy_entry(IntentGroup::Warp, "Transform", "Translate, rotate, scale"),
+            dummy_entry(IntentGroup::Color, "Color grade", "Hue, sat, brightness"),
+        ];
+
+        let warp_only = filter_entries("", Some(IntentGroup::Warp), &entries);
+        assert_eq!(warp_only.len(), 1);
+        assert_eq!(warp_only[0].name, "Transform");
+
+        assert_eq!(filter_entries("", None, &entries).len(), 2);
+    }
+
+    #[test]
+    fn layout_grid_rows_pairs_tiles_and_inserts_headers_on_group_change() {
+        let entries = [
+            dummy_entry(IntentGroup::Warp, "A", "d"),
+            dummy_entry(IntentGroup::Warp, "B", "d"),
+            dummy_entry(IntentGroup::Warp, "C", "d"),
+            dummy_entry(IntentGroup::Color, "D", "d"),
+        ];
+        let refs: Vec<&PickerEntry> = entries.iter().collect();
+
+        let rows = layout_grid_rows(&refs, true);
+        assert_eq!(
+            rows,
+            vec![
+                GridRow::Header(IntentGroup::Warp),
+                GridRow::Tiles(0, Some(1)),
+                GridRow::Tiles(2, None), // odd tile flushed before the next header
+                GridRow::Header(IntentGroup::Color),
+                GridRow::Tiles(3, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn layout_grid_rows_omits_headers_when_a_single_group_is_filtered() {
+        let entries = [
+            dummy_entry(IntentGroup::Warp, "A", "d"),
+            dummy_entry(IntentGroup::Warp, "B", "d"),
+        ];
+        let refs: Vec<&PickerEntry> = entries.iter().collect();
+
+        let rows = layout_grid_rows(&refs, false);
+        assert_eq!(rows, vec![GridRow::Tiles(0, Some(1))]);
+    }
+
+    /// Acceptance (007-T1.8): every entry in the picker's full registry has
+    /// a non-empty, ≤ 90-char description and a unique name — the 006 §B0
+    /// complaint was "no descriptions, no search" over ~30 entries with no
+    /// guardrail keeping them honest or distinguishable.
+    #[test]
+    fn every_registry_entry_has_a_description_and_unique_name() {
+        let entries = all_picker_entries();
+        assert!(
+            entries.len() >= 25,
+            "expected ~30 registry entries, got {}",
+            entries.len()
+        );
+
+        let mut seen_names = std::collections::HashSet::new();
+        for entry in &entries {
+            assert!(
+                !entry.description.is_empty(),
+                "{} has an empty description",
+                entry.name
+            );
+            assert!(
+                entry.description.chars().count() <= 90,
+                "{} description is {} chars, over the 90-char cap: {:?}",
+                entry.name,
+                entry.description.chars().count(),
+                entry.description
+            );
+            assert_ne!(
+                entry.description, "No description available",
+                "{} fell through to the placeholder description",
+                entry.name
+            );
+            assert!(
+                seen_names.insert(entry.name),
+                "duplicate picker entry name: {}",
+                entry.name
+            );
+        }
     }
 }

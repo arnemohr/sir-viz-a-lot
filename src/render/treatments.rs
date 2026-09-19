@@ -365,6 +365,52 @@ pub fn is_registered(preset_id: &str) -> bool {
     registry().iter().any(|(id, _)| *id == preset_id)
 }
 
+/// One honest, operator-facing line for the named preset — what it *does*,
+/// not its internal mechanism. 007-T1.8: the add-picker grid shows this
+/// under every tile's name, in place of the pre-007 flat list's bare label
+/// with no description (006 §B0). Every id in [`registry`] must have a
+/// non-empty entry here ≤ 90 chars — enforced by
+/// `windows::look_chain::tests::every_registry_entry_has_a_description`.
+/// Unregistered / future ids fall back to a neutral placeholder rather than
+/// panicking, matching [`param_descriptors`]'s degrade-gracefully policy.
+pub fn description(preset_id: &str) -> &'static str {
+    match preset_id {
+        FLUID_WARP_PRESET_ID => {
+            "Bounded fluid velocity field \u{2014} the source ripples like it's underwater"
+        }
+        FLUID_WARP_FULL_PRESET_ID => {
+            "Unbounded fluid warp for any source, no mask polygon required"
+        }
+        RIPPLE_LENS_PRESET_ID => "Concentric refraction rings ripple outward from the mask edge",
+        EDGE_LENS_PRESET_ID => "N refraction bumps orbit and travel along the mask edge",
+        FIELD_ADVECT_PRESET_ID => {
+            "Vector-field advection drifts the source like smoke in a current"
+        }
+        ZONE_BRIGHTEN_PRESET_ID => "Boosts luminance inside the zone window, dims outside it",
+        ZONE_LENS_PRESET_ID => "UV lens warp at the zone window's edge",
+        SPOTLIGHTS_PRESET_ID => "Particle spotlights lift luminance in Gaussian pools of light",
+        DRIFT_PINHOLES_PRESET_ID => "Drifting pinhole particles mask the source into peepholes",
+        DRIFT_BRUSHSTROKES_PRESET_ID => {
+            "Motion-blurred brushstroke particles trail across the source"
+        }
+        EDGE_SPARKS_PRESET_ID => "Sparks spawn at the mask edge and fade like embers",
+        COLLISION_RIPPLES_PRESET_ID => "Bouncing particles ripple the mask on collision",
+        PORTAL_WARP_PRESET_ID => "Drifting particles smear source UVs like ghosting through a room",
+        DISPLACEMENT_RIPPLE_PRESET_ID => "Displacement-map ripple warp of the source",
+        REFRACTION_PRESET_ID => "Refraction warp bends the source through a lens map",
+        IDENTITY_PRESET_ID => "Passthrough \u{2014} no change; a placeholder slot in the chain",
+        TONE_MAP_PRESET_ID => "Exposure, contrast and highlight-rolloff grading",
+        LUMINANCE_REVEAL_PRESET_ID => {
+            "Reveals or masks by luminance threshold, with softness and invert"
+        }
+        BLUR_MASK_PRESET_ID => "Gaussian blur gated by distance to the mask edge",
+        TEXTURE_OVERLAY_PRESET_ID => "Composites an external texture over the layer",
+        PALETTE_EXTRACT_PRESET_ID => "Posterizes to a reduced colour palette",
+        COLLAGE_PRESET_ID => "Tiles up to four source slots into a 2\u{00D7}2 collage",
+        _ => "No description available",
+    }
+}
+
 /// Param descriptors for the named preset. Returns an empty slice for
 /// unknown presets and for presets with no tunable parameters (identity).
 #[allow(dead_code)] // consumed by the `windows::controls` picker
