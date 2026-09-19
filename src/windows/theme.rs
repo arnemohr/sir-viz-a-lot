@@ -148,6 +148,44 @@ pub fn section_frame() -> egui::Frame {
         .corner_radius(egui::CornerRadius::same(4))
 }
 
+// ── Fonts (007-T4.3 glyph audit) ─────────────────────────────────────────────
+//
+// egui's default `Proportional` family only falls back to the emoji fonts
+// (`NotoEmoji-Regular`, `emoji-icon-font`) after `Ubuntu-Light`, so a large
+// slice of the plain geometric/dingbat glyphs `src/ui/**` uses for kind and
+// selection icons — box-drawing arrows, `⌫`, `≡`, `▸`, `▾`, `◈`, `●`, … —
+// render as tofu even though the *bundled* `Hack` monospace font already
+// covers them (it's egui's `Monospace` family's primary font today). This is
+// not "an icon font" in the sense spec §8 rules out — no new asset is added —
+// it is widening the fallback chain of a font already shipped in the binary
+// so the same glyph renders the same whether a label happens to be
+// proportional or monospace. `primitives::UI_GLYPHS`'s test asserts the
+// glyphs actually in use render after this fallback is installed; anything
+// that still doesn't (checked against `egui::FontDefinitions::default()`
+// with this fallback, in that test) gets a different glyph or a word instead,
+// not left to chance.
+/// The `FontDefinitions` rmap actually paints with: egui's defaults, with
+/// `Hack` widened into the `Proportional` family's fallback chain. Exposed
+/// (not just called from [`install`]) so
+/// `primitives::tests::every_ui_glyph_has_a_font_glyph` checks glyph coverage
+/// against the *real* fallback chain instead of a second copy of it that
+/// could silently drift from what the app actually installs.
+pub(crate) fn glyph_fallback_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(chain) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        if let Some(pos) = chain.iter().position(|name| name == "Ubuntu-Light") {
+            chain.insert(pos + 1, "Hack".to_owned());
+        } else {
+            chain.push("Hack".to_owned());
+        }
+    }
+    fonts
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(glyph_fallback_definitions());
+}
+
 // ── Theme hook ────────────────────────────────────────────────────────────────
 
 /// Apply rmap's egui theme to `ctx`. Call once, immediately after
@@ -160,6 +198,8 @@ pub fn section_frame() -> egui::Frame {
 /// the control-window panels stop feeling cramped under the dense
 /// Treatment / Effect-chain rows.
 pub fn install(ctx: &egui::Context) {
+    install_fonts(ctx);
+
     let mut style: egui::Style = (*ctx.global_style()).clone();
 
     // ── Visuals ────────────────────────────────────────────────────────

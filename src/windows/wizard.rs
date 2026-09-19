@@ -304,7 +304,7 @@ fn draw_media_step(ui: &mut egui::Ui, template: &SceneTemplate, choices: &mut Wi
                         }
                     }
                     if choices.media_slots.contains_key(&slot.name)
-                        && ui.small_button("✕").clicked()
+                        && ui.small_button("×").clicked()
                     {
                         choices.media_slots.remove(&slot.name);
                     }

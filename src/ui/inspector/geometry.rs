@@ -41,7 +41,7 @@ impl InspectorSection for GeometrySection {
         "Geometry"
     }
     fn glyph(&self) -> &'static str {
-        "\u{2723}" // ✣
+        "\u{2316}" // ⌖ (007-T4.3: ✣ is tofu; ◆ collides with Content; matches Selection::WarpCorner)
     }
     fn applies(&self, sel: &Selection, p: &Project) -> bool {
         match sel {
@@ -592,7 +592,7 @@ fn actions_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         {
             let resp = ui
                 .button("Reset corner")
-                .on_hover_text("Keyboard: \u{2318}\u{232B}");
+                .on_hover_text("Keyboard: \u{2318} Backspace"); // 007-T4.3: ⌫ is tofu
             if resp.clicked() {
                 let warp = &cx.project.layers[layer].warp;
                 let target = corner_reset_target(warp.rows, warp.cols, r, c);

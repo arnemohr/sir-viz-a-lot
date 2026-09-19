@@ -398,7 +398,7 @@ impl PresetBrowserWindow {
                 .hint_text("filter by name or id…")
                 .desired_width(200.0)
                 .show(ui);
-            if ui.button("✕").on_hover_text("Clear search").clicked() {
+            if ui.button("×").on_hover_text("Clear search").clicked() {
                 self.filter_query.clear();
             }
         });
@@ -590,7 +590,7 @@ impl PresetBrowserWindow {
                             if is_user {
                                 if let BrowserPreset::User(_, path) = preset {
                                     if ui
-                                        .small_button("✕")
+                                        .small_button("×")
                                         .on_hover_text("Delete this user preset")
                                         .clicked()
                                     {

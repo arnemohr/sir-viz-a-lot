@@ -271,15 +271,19 @@ fn show_transport_cluster(
     ui.add_space(theme::SP_2);
 
     // ── Test pattern ─────────────────────────────────────────────────
+    // 007-T4.3: was `theme::ACCENT` on activation — accent means selection
+    // and focus only (spec §8). An active toggle that isn't a selection
+    // reads the same as Freeze's own active state: a WARNING outline.
     {
-        let text_color = if snap.test_pattern_active {
-            theme::ACCENT
+        let stroke = if snap.test_pattern_active {
+            Stroke::new(2.0, theme::WARNING)
         } else {
-            theme::TEXT_PRIMARY
+            Stroke::NONE
         };
         let resp = ui
             .add(
-                egui::Button::new(RichText::new("Test").color(text_color))
+                egui::Button::new("Test")
+                    .stroke(stroke)
                     .min_size(Vec2::new(60.0, NEIGHBOUR_H)),
             )
             .on_hover_text("Keyboard: T");
@@ -314,26 +318,33 @@ fn show_transport_cluster(
                     .unwrap_or_else(|| format!("Output {i}"))
             })
             .collect();
+        // 007-T4.3: the per-output entries used to all fire the same
+        // `Command::CycleTestPattern` regardless of which one was clicked —
+        // a clickable non-op that contradicted its own disclaimer label
+        // ("BenQ only" did not, in fact, target only BenQ). Fewer dead
+        // controls: one honest action, plus a disabled hint naming what's
+        // not there yet, not a menu of buttons that lie about scope.
         ui.menu_button(RichText::new("\u{02C7}").small(), |ui| {
             ui.label(
-                RichText::new("Today: one pattern for every output")
+                RichText::new("Pattern applies to all outputs")
                     .small()
                     .italics()
                     .color(theme::TEXT_TERTIARY),
             );
-            if ui.button("All outputs").clicked() {
+            if !output_names.is_empty() {
+                ui.label(
+                    RichText::new(format!("({})", output_names.join(", ")))
+                        .small()
+                        .color(theme::TEXT_TERTIARY),
+                );
+            }
+            if ui.button("Cycle test pattern").clicked() {
                 out = Some(Command::CycleTestPattern);
                 ui.close();
             }
-            for name in &output_names {
-                if ui.button(format!("{name} only")).clicked() {
-                    out = Some(Command::CycleTestPattern);
-                    ui.close();
-                }
-            }
         })
         .response
-        .on_hover_text("Choose which output(s) Test targets");
+        .on_hover_text("Today: one test pattern for every output");
     }
 
     out

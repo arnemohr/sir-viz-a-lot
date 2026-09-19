@@ -1,6 +1,6 @@
 //! 007-T2.6 — the browser's **Rig** section.
 //!
-//! Tree: one row per universe (`⌁ Universe n`, `used/512 ch`, an Art-Net dot
+//! Tree: one row per universe (`≡ Universe n`, `used/512 ch`, an Art-Net dot
 //! when it has a destination) with its patched fixtures nested underneath
 //! (glyph, name, `{px} px · U{u} ch {start}`). Fixtures whose `patch.universe`
 //! doesn't name a universe in `Rig::universes` render under a pseudo
@@ -155,9 +155,10 @@ fn universe_row(ui: &mut Ui, cx: &mut SectionCx, uid: u16) {
         egui::pos2(name_right.max(name_left), rect.bottom()),
     );
     let display_name = if universe.label.is_empty() {
-        format!("\u{2301} Universe {uid}")
+        // 007-T4.3: ⌁ is tofu; ≡ matches Selection::Universe's glyph elsewhere.
+        format!("\u{2261} Universe {uid}")
     } else {
-        format!("\u{2301} {}", universe.label)
+        format!("\u{2261} {}", universe.label)
     };
 
     let renaming_key = ui.id().with("browser_universe_renaming");

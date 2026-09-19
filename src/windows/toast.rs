@@ -264,7 +264,7 @@ pub fn toast_strip(ui: &mut egui::Ui, queue: &mut ToastQueue) -> Option<Command>
                                     }
                                 }
                             });
-                            if ui.small_button("✕").clicked() {
+                            if ui.small_button("×").clicked() {
                                 dismiss_idx = Some(idx);
                             }
                         });

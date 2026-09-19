@@ -297,6 +297,89 @@ pub fn drag_row(
     committed
 }
 
+/// The staged-commit decision behind [`optional_drag_row`] — pure, like
+/// [`resolve_row_edit`], so it's unit-testable without an `egui::Ui`.
+///
+/// * `checkbox_toggled_to` — `Some(now_enabled)` the frame the row's
+///   checkbox changes; `None` otherwise.
+/// * `inherited` — the value to seed the override with the instant the
+///   operator ticks the checkbox on (spec: "unticked means inherit, and the
+///   inherited value is shown").
+/// * `inner_committed` — `Some(v)` the frame the inner drag value commits
+///   (only meaningful while the row is already enabled — a disabled row has
+///   no inner widget to commit from).
+///
+/// Returns `Some(Option<f32>)` — the new `Option<f32>` field value — exactly
+/// once per commit: toggling the checkbox always wins over a same-frame
+/// inner commit (there can't be one — the inner widget doesn't exist the
+/// frame the checkbox flips — but the precedence mirrors
+/// `resolve_row_edit`'s "reset beats release" rule for the same reason: a
+/// structural change should never be shadowed by a value one).
+pub fn resolve_optional_drag_row(
+    checkbox_toggled_to: Option<bool>,
+    inherited: f32,
+    inner_committed: Option<f32>,
+) -> Option<Option<f32>> {
+    if let Some(now_enabled) = checkbox_toggled_to {
+        return Some(now_enabled.then_some(inherited));
+    }
+    inner_committed.map(Some)
+}
+
+/// `label` (as a checkbox) · value+unit, for a per-object override of a
+/// show-wide default (007-T1.9 loose end — `output.rs`'s gamma/brightness/
+/// contrast overrides and edge-blend overlap hand-rolled this before).
+///
+/// Unticked: the row shows `"inherits {inherited}"` in `TEXT_TERTIARY`, no
+/// editable value — there is nothing to scrub because there is no override.
+/// Ticked: the value column becomes the usual scrubbable [`egui::DragValue`]
+/// (via the same [`value_cell`] every other row uses), seeded with
+/// `inherited` the instant the checkbox turns on so the operator edits from
+/// "what it would otherwise be", not a bare 0.
+///
+/// Returns `Some(new)` — the new `Option<f32>` for the field — on a
+/// checkbox flip or a value commit; see [`resolve_optional_drag_row`] for
+/// the exactly-once-per-frame contract.
+pub fn optional_drag_row(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    value: Option<f32>,
+    inherited: f32,
+    range: std::ops::RangeInclusive<f32>,
+    unit: &str,
+) -> Option<Option<f32>> {
+    let mut enabled = value.is_some();
+    let mut checkbox_toggled_to = None;
+    let mut inner_committed = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        let resp = ui.add_sized(
+            [LABEL_COL_W, theme::ROW_H],
+            egui::Checkbox::new(&mut enabled, label),
+        );
+        if resp.changed() {
+            checkbox_toggled_to = Some(enabled);
+        }
+        ui.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| match value {
+                Some(v) => {
+                    inner_committed = value_cell(ui, id, v, range.clone(), unit, None, false, 0.0);
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new(format!("inherits {}", format_value(inherited, unit)))
+                            .small()
+                            .color(theme::TEXT_TERTIARY),
+                    );
+                }
+            },
+        );
+    });
+    resolve_optional_drag_row(checkbox_toggled_to, inherited, inner_committed)
+}
+
 /// Boolean row: `label` left, checkbox right. Same fixed label column as
 /// every other row so a toggle sits flush with the sliders above/below it.
 pub fn toggle_row(
@@ -911,6 +994,83 @@ pub fn kbd(ui: &mut Ui, key: &str) -> egui::Response {
 // System-font glyphs only — spec §8 rules out an icon font. Each one is
 // chosen to be legible at 13 pt in the browser rows and the inspector header.
 
+/// Every non-ASCII glyph `src/ui/**` and `src/windows/**` actually paints
+/// (007-T4.3 glyph audit). Kept as flat one-`char` strings, not the sentences
+/// they sometimes sit inside — `tests::every_ui_glyph_has_a_font_glyph` walks
+/// this list against `egui::FontDefinitions::default()` (as widened by
+/// `theme::install`'s `install_fonts`) so a future glyph addition that
+/// doesn't render gets caught here instead of in a driven screenshot.
+///
+/// Excluded on purpose: `keymap.rs::chord_label`'s arrow/`⌫` glyphs — that
+/// function only builds `specs/keyboard-accelerators.md` markdown text, never
+/// an egui `Label`, so font coverage is irrelevant to it.
+#[allow(dead_code)] // consumed by tests::every_ui_glyph_has_a_font_glyph; not by non-test code
+pub const UI_GLYPHS: &[&str] = &[
+    "\u{A7}",
+    "\u{B0}",
+    "\u{B7}",
+    "\u{D7}",
+    "\u{E9}",
+    "\u{F7}",
+    "\u{2C7}",
+    "\u{2013}",
+    "\u{2014}",
+    "\u{2022}",
+    "\u{2026}",
+    "\u{203A}",
+    "\u{2190}",
+    "\u{2191}",
+    "\u{2192}",
+    "\u{2193}",
+    "\u{2194}",
+    "\u{21B3}",
+    "\u{21E7}",
+    "\u{2212}",
+    "\u{221E}",
+    "\u{2248}",
+    "\u{2261}",
+    "\u{2265}",
+    "\u{229E}",
+    "\u{2316}",
+    "\u{2318}",
+    "\u{2504}",
+    "\u{25A0}",
+    "\u{25A3}",
+    "\u{25A4}",
+    "\u{25A6}",
+    "\u{25A7}",
+    "\u{25A9}",
+    "\u{25AA}",
+    "\u{25B6}",
+    "\u{25B8}",
+    "\u{25BE}",
+    "\u{25C0}",
+    "\u{25C6}",
+    "\u{25C7}",
+    "\u{25C8}",
+    "\u{25C9}",
+    "\u{25CB}",
+    "\u{25CD}",
+    "\u{25CE}",
+    "\u{25CF}",
+    "\u{25FC}",
+    "\u{2600}",
+    "\u{2605}",
+    "\u{2606}",
+    "\u{2669}",
+    "\u{266A}",
+    "\u{266B}",
+    "\u{26A0}",
+    "\u{2728}",
+    "\u{27F2}",
+    "\u{27F3}",
+    "\u{1F300}",
+    "\u{1F30A}",
+    "\u{1F3A8}",
+    "\u{1F441}",
+    "~",
+];
+
 /// Glyph for a layer kind. The operator's first question about a browser row
 /// is "what *is* this?" (006 §B2). Shared by every section that lists layers
 /// (`ui/browser/layers.rs`, 007-T1.2) so the mapping lives in exactly one
@@ -919,7 +1079,7 @@ pub fn kind_glyph(kind: &LayerKind) -> &'static str {
     match kind {
         LayerKind::Image { .. } => "\u{25A3}",   // ▣ framed square
         LayerKind::Video { .. } => "\u{25B6}",   // ▶
-        LayerKind::Svg { .. } => "\u{2726}",     // ✦
+        LayerKind::Svg { .. } => "\u{25C7}",     // ◇ open diamond (007-T4.3: ✦ is tofu)
         LayerKind::FxLayer { .. } => "\u{25C8}", // ◈
         LayerKind::Ndi { .. } => "\u{25CE}",     // ◎
     }
@@ -935,12 +1095,12 @@ pub fn layer_glyph(layer: &LayerConfig) -> &'static str {
 /// Glyph for whatever the inspector header is describing.
 pub fn selection_glyph(sel: Selection) -> &'static str {
     match sel {
-        Selection::None => "\u{2637}",                   // ☷ the show itself
+        Selection::None => "\u{229E}",                   // ⊞ the show itself
         Selection::Layer(_) => "\u{25A3}",               // ▣
-        Selection::WarpCorner { .. } => "\u{2723}",      // ✣
-        Selection::BezierHandle { .. } => "\u{223F}",    // ∿
-        Selection::MaskVertex { .. } => "\u{2B21}",      // ⬡
-        Selection::MaskGraphVertex { .. } => "\u{2B21}", // ⬡
+        Selection::WarpCorner { .. } => "\u{2316}",      // ⌖ (007-T4.3: ✣ is tofu; ◆ collides with Content)
+        Selection::BezierHandle { .. } => "~",           // ~ (007-T4.3: ∿ is tofu)
+        Selection::MaskVertex { .. } => "\u{25C9}",      // ◉ (007-T4.3: ⬡ is tofu)
+        Selection::MaskGraphVertex { .. } => "\u{25C9}", // ◉
         Selection::EffectNode { .. } => "\u{25C8}",      // ◈
         Selection::Cue(_) => "\u{25B8}",                 // ▸
         Selection::Output(_) => "\u{25A7}",              // ▧
@@ -1000,6 +1160,48 @@ mod tests {
             resolve_row_edit(None, Some(0.42), true, Some(1.0)),
             Some(1.0)
         );
+    }
+
+    // -- resolve_optional_drag_row ---------------------------------------------
+
+    #[test]
+    fn checkbox_ticked_on_seeds_the_override_with_inherited() {
+        assert_eq!(
+            resolve_optional_drag_row(Some(true), 2.2, None),
+            Some(Some(2.2))
+        );
+    }
+
+    #[test]
+    fn checkbox_ticked_off_clears_the_override() {
+        assert_eq!(
+            resolve_optional_drag_row(Some(false), 2.2, None),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn checkbox_toggle_wins_over_a_same_frame_inner_commit() {
+        // Can't happen in practice (the inner widget doesn't exist the frame
+        // the checkbox flips), but the precedence should still be the safe
+        // one if it ever did — mirrors `resolve_row_edit`'s reset-beats-release.
+        assert_eq!(
+            resolve_optional_drag_row(Some(true), 2.2, Some(0.9)),
+            Some(Some(2.2))
+        );
+    }
+
+    #[test]
+    fn inner_value_commits_while_enabled() {
+        assert_eq!(
+            resolve_optional_drag_row(None, 2.2, Some(1.4)),
+            Some(Some(1.4))
+        );
+    }
+
+    #[test]
+    fn idle_optional_row_emits_nothing() {
+        assert_eq!(resolve_optional_drag_row(None, 2.2, None), None);
     }
 
     // -- format_value ---------------------------------------------------------
@@ -1107,5 +1309,34 @@ mod tests {
             "MIDI CC 21 \u{00B7} ch 1"
         );
         assert!(crate::ui::inspector::bindings::chip_label(&Modulator::Static(0.0)).is_none());
+    }
+
+    // -- UI_GLYPHS coverage (007-T4.3) ----------------------------------------
+
+    /// Every glyph `src/ui/**` / `src/windows/**` actually paints must have a
+    /// glyph in the font chain rmap installs (`theme::glyph_fallback_definitions`)
+    /// — otherwise the operator sees a tofu box, not the icon. This is the
+    /// check a driven screenshot can only catch after the fact; this test
+    /// catches it at `cargo test` time, for the `Proportional` family every
+    /// row/label/button uses unless it opts into `.monospace()`.
+    #[test]
+    fn every_ui_glyph_has_a_font_glyph() {
+        let defs = theme::glyph_fallback_definitions();
+        let mut fonts = egui::text::Fonts::new(egui::epaint::text::TextOptions::default(), defs);
+        let font_id = egui::FontId::proportional(13.5);
+        let mut missing = Vec::new();
+        for glyph in UI_GLYPHS {
+            for c in glyph.chars() {
+                if !fonts.has_glyph(&font_id, c) {
+                    missing.push((*glyph, c));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "these UI_GLYPHS entries have no glyph in the installed font chain \
+             (tofu on screen): {missing:?} — pick a different glyph or a \
+             painter-drawn shape, per the 007-T4.3 glyph audit"
+        );
     }
 }

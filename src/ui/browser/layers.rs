@@ -605,7 +605,7 @@ mod tests {
                 LayerKind::Svg {
                     svg_path: PathBuf::from("a.svg"),
                 },
-                "\u{2726}",
+                "\u{25C7}",
             ),
             (
                 schema::layer_from_image_path("i", PathBuf::from("a.png")).kind,

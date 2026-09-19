@@ -52,8 +52,10 @@ pub(crate) fn intent_group_glyph(g: IntentGroup) -> (&'static str, Color32) {
     match g {
         IntentGroup::Warp => ("\u{1F300}", Color32::from_rgb(0x7B, 0x9E, 0xFF)), // 🌀 soft blue
         IntentGroup::Color => ("\u{1F3A8}", Color32::from_rgb(0xFF, 0xA0, 0x60)), // 🎨 amber
-        IntentGroup::Texture => ("\u{1F9F1}", Color32::from_rgb(0xA0, 0xC8, 0x80)), // 🧱 sage
-        IntentGroup::Compose => ("\u{1F9E9}", Color32::from_rgb(0xCC, 0xCC, 0xCC)), // 🧩 grey
+        // 007-T4.3: 🧱/🧩 have no glyph in egui's bundled fonts (tofu) — a
+        // fill pattern reads as "texture" / "composed layers" without one.
+        IntentGroup::Texture => ("\u{25A9}", Color32::from_rgb(0xA0, 0xC8, 0x80)), // ▩ sage
+        IntentGroup::Compose => ("\u{25A6}", Color32::from_rgb(0xCC, 0xCC, 0xCC)), // ▦ grey
         IntentGroup::Animate => ("\u{1F30A}", Color32::from_rgb(0x80, 0xE0, 0xD0)), // 🌊 teal
         IntentGroup::Generative => ("\u{2728}", Color32::from_rgb(0xE0, 0xC0, 0xFF)), // ✨ lavender
     }

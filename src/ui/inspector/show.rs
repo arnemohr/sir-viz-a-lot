@@ -34,7 +34,7 @@ impl InspectorSection for ShowSection {
         "Show"
     }
     fn glyph(&self) -> &'static str {
-        "\u{2637}" // ☷
+        "\u{229E}" // ⊞ (007-T4.3: ☷ is tofu; matches Selection::None)
     }
     fn applies(&self, sel: &Selection, _p: &Project) -> bool {
         sel.is_none()
