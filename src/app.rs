@@ -463,12 +463,14 @@ struct EditingState {
     /// Extension-pass lookup for [`Effect::External`] (T-M7-07). Empty in
     /// stock v1; populated by future plugins or in-tree extensions.
     external_registry: ExternalRegistry,
-    /// RAII guard for the optional cpal input stream (T-M7-03). Held on
-    /// the main thread so dropping `EditingState` stops capture; the
-    /// underlying `cpal::Stream` is `!Send`, so it cannot live inside
-    /// `Arc<dyn AudioProvider>` shared via the audio module's static.
+    /// Handle for the background audio-init thread (007-T0.6). Audio
+    /// capture starts off-thread (see `modulators::audio::spawn_start_default`)
+    /// so the macOS microphone TCC prompt can't stall startup before a
+    /// window exists; the `cpal::Stream` itself is `!Send` and lives on
+    /// that thread for the process lifetime, so this handle is kept only
+    /// as an equivalent-shaped ownership marker, not to join or cancel it.
     #[cfg(feature = "audio")]
-    _audio_capture: Option<crate::modulators::audio::AudioCaptureGuard>,
+    _audio_capture: Option<std::thread::JoinHandle<()>>,
     /// Optional MIDI input source (T-M7-05). Polled per frame alongside
     /// keyboard. Drop stops all `midir` subscriptions.
     #[cfg(feature = "midi")]
@@ -1940,7 +1942,7 @@ fn init_render_graph(
 struct InputsBundle {
     keyboard: KeyboardSource,
     #[cfg(feature = "audio")]
-    audio_capture: Option<crate::modulators::audio::AudioCaptureGuard>,
+    audio_capture: Option<std::thread::JoinHandle<()>>,
     #[cfg(feature = "midi")]
     midi: Option<crate::controls::midi::MidiSource>,
     #[cfg(feature = "osc")]
@@ -1953,18 +1955,21 @@ struct InputsBundle {
 fn init_inputs() -> InputsBundle {
     let keyboard = KeyboardSource::new();
 
-    // T-M7-03: audio capture provider; failure to open the input
-    // device is non-fatal — a event venue without a mic still
-    // wants the projector running.
+    // T-M7-03 / 007-T0.6: audio capture starts on a background thread —
+    // `start_default()` can stall on the macOS microphone TCC prompt, and
+    // this runs before any window exists. Spawning returns immediately;
+    // the spawned thread installs the provider (or leaves a pending-notice
+    // toast) once it knows the outcome. Failure to open the input device
+    // is non-fatal either way — an event venue without a mic still wants
+    // the projector running.
     #[cfg(feature = "audio")]
-    let audio_capture = match crate::modulators::audio::start_default() {
-        Ok((provider, guard)) => {
-            crate::modulators::audio::install(std::sync::Arc::new(provider));
-            tracing::info!("audio capture started; Modulator::Audio bands live");
-            Some(guard)
-        }
+    let audio_capture = match crate::modulators::audio::spawn_start_default() {
+        Ok(handle) => Some(handle),
         Err(err) => {
-            tracing::warn!(?err, "audio init failed; Modulator::Audio will read 0.0");
+            tracing::warn!(
+                ?err,
+                "failed to spawn audio-init thread; Modulator::Audio will read 0.0"
+            );
             None
         }
     };
@@ -4966,6 +4971,19 @@ fn handle_editing_window_event(
                         state.toast_queue.push(crate::windows::toast::Toast::new(
                             crate::windows::toast::ToastKind::Warn,
                             "MIDI-learn timed out (30 s).",
+                        ));
+                    }
+                    // 007-T0.6: surface a background audio-init failure (no
+                    // input device, mic permission denied, cpal stream
+                    // error). The init thread has no borrow-safe path into
+                    // `ControlPanelState::pending_toasts`, so it leaves the
+                    // message in a small static the audio module owns;
+                    // drain it here, once per frame, like the poll above.
+                    #[cfg(feature = "audio")]
+                    if let Some(message) = crate::modulators::audio::take_pending_notice() {
+                        state.toast_queue.push(crate::windows::toast::Toast::new(
+                            crate::windows::toast::ToastKind::Warn,
+                            message,
                         ));
                     }
                 }

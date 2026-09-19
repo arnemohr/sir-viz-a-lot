@@ -40,7 +40,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   app still runs. Accept: app boots and edits as before; `cargo doc` renders the traits;
   doc comment in `src/ui/mod.rs` explains how to add a section (≤ 2 files).
 
-- [ ] **007-T0.6 (S)** Audio capture must not block startup. `crate::modulators::audio::start_default()`
+- [x] **007-T0.6 (S)** Audio capture must not block startup. `crate::modulators::audio::start_default()`
   is called synchronously in `init_running_app` (`app.rs:~1960`); with `audio` default-on
   the macOS microphone TCC prompt appears before any window exists and the app stalls.
   Start capture on a background thread, install the provider when ready, degrade to

@@ -13,7 +13,7 @@
 //! design" for the event-scale target.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "audio")]
 use std::sync::RwLock;
@@ -116,6 +116,42 @@ pub fn is_audio_active() -> bool {
     PROVIDER.get().is_some()
 }
 
+/// 007-T0.6: one-shot cross-thread notice from the background audio-init
+/// thread (`cpal_impl::spawn_start_default`) to the UI thread.
+///
+/// Audio capture now starts on a dedicated `rmap-audio-init` thread so the
+/// macOS microphone TCC prompt (triggered somewhere inside `cpal`'s device
+/// open, not exposed as its own async step) can't stall the main thread
+/// before a window exists. That thread has no borrow-safe path into
+/// `ControlPanelState::pending_toasts` (UI state, only ever touched from
+/// the main/event-loop thread), so a failure (no input device, permission
+/// denied, stream error) is left here instead. The UI drains it once per
+/// frame at the existing toast-drain site in `app.rs`, alongside
+/// `ToastQueue::drain_expired` and the MIDI-learn timeout poll.
+///
+/// Deliberately minimal: a single slot, last-write-wins. Audio init only
+/// ever runs once per process, so there is at most one notice to deliver.
+static PENDING_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Queue a one-shot notice for the UI to surface as a toast. Called from
+/// the background audio-init thread; overwrites any unread notice, since
+/// only the latest (and, in practice, only) failure matters.
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+fn set_pending_notice(message: impl Into<String>) {
+    if let Ok(mut slot) = PENDING_NOTICE.lock() {
+        *slot = Some(message.into());
+    }
+}
+
+/// Take the pending notice, if any, clearing it. Called once per frame
+/// from the UI thread's toast-drain site. Always compiles (even with
+/// `audio` off) so `app.rs` doesn't need to cfg-gate the call site
+/// differently from the rest of the per-frame poll block; with `audio`
+/// off nothing ever calls `set_pending_notice`, so this is always `None`.
+pub fn take_pending_notice() -> Option<String> {
+    PENDING_NOTICE.lock().ok().and_then(|mut slot| slot.take())
+}
+
 #[cfg(feature = "audio")]
 mod cpal_impl {
     use super::*;
@@ -208,6 +244,52 @@ mod cpal_impl {
         Ok((CpalAudioProvider { bands }, AudioCaptureGuard { stream }))
     }
 
+    /// 007-T0.6: non-blocking entry point. Spawns a dedicated
+    /// `rmap-audio-init` thread that calls [`start_default`] and, on
+    /// success, [`super::install`]s the provider — the calling thread
+    /// (main/event-loop) returns immediately and reaches window creation
+    /// without waiting on the macOS microphone TCC prompt, which can
+    /// otherwise stall `start_default()` for as long as the operator takes
+    /// to answer it.
+    ///
+    /// `AudioCaptureGuard` wraps a `cpal::Stream`, which is `!Send`
+    /// (see the struct doc above), so it cannot be moved back to the
+    /// caller or stored in any `Send`-bounded shared state. Instead the
+    /// spawned thread keeps the guard alive on its own stack for the
+    /// process lifetime, parking rather than exiting once capture starts;
+    /// dropping the returned `JoinHandle` does not stop capture — it is
+    /// returned only so the caller has an equivalent-shaped handle to
+    /// hold onto (mirroring how `audio_capture` was held on `EditingState`
+    /// before this change), not as a way to join or cancel the thread.
+    ///
+    /// On failure (no input device, permission denied, cpal stream
+    /// error), logs one `warn!` and leaves one message in
+    /// [`super::take_pending_notice`] for the UI to surface as a toast.
+    pub fn spawn_start_default() -> std::io::Result<thread::JoinHandle<()>> {
+        thread::Builder::new()
+            .name("rmap-audio-init".into())
+            .spawn(|| match start_default() {
+                Ok((provider, guard)) => {
+                    super::install(Arc::new(provider));
+                    tracing::info!("audio capture started; Modulator::Audio bands live");
+                    // Keep the !Send stream guard alive on this thread for
+                    // the process lifetime. `thread::park` blocks without
+                    // spinning; nothing ever unparks it, which is fine —
+                    // the thread exits only when the process does.
+                    let _guard = guard;
+                    loop {
+                        thread::park();
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "audio init failed; Modulator::Audio will read 0.0");
+                    super::set_pending_notice(
+                        "Audio input unavailable — audio-reactive parameters read 0",
+                    );
+                }
+            })
+    }
+
     /// FFT worker: drains the channel, accumulates samples up to a 1024
     /// window, runs `rustfft`, computes log-spaced band magnitudes,
     /// one-pole-smooths into the shared bands table.
@@ -298,7 +380,10 @@ mod cpal_impl {
 }
 
 #[cfg(feature = "audio")]
-pub use cpal_impl::{AudioCaptureGuard, start_default};
+pub use cpal_impl::spawn_start_default;
+// `start_default` and `AudioCaptureGuard` are no longer named outside this
+// module (007-T0.6): the only caller is `spawn_start_default`, which starts
+// capture on a background thread and never hands the `!Send` guard back.
 // `CpalAudioProvider` is constructed inside `start_default` and erased into
 // the `Arc<dyn AudioProvider>` registered with `install`; no external caller
 // names the type, so there is no re-export.
@@ -371,5 +456,36 @@ mod tests {
                 "band({i}) must match canned[{i}]"
             );
         }
+    }
+
+    /// 007-T0.6: `take_pending_notice` starts empty, returns a queued
+    /// message exactly once, then clears back to empty.
+    ///
+    /// Single test covering all three states rather than three separate
+    /// tests: `PENDING_NOTICE` is a process-wide static, and this file's
+    /// only writer to it is `set_pending_notice`; keeping every step in
+    /// one test avoids any risk of interleaving with a `cargo test`
+    /// (thread-parallel, single-process) run, independent of whether the
+    /// project's normal runner (`cargo nextest`, process-per-test) would
+    /// have needed it.
+    #[test]
+    fn pending_notice_drains_once() {
+        assert_eq!(
+            take_pending_notice(),
+            None,
+            "no notice queued yet at start of this test"
+        );
+
+        set_pending_notice("audio input unavailable");
+        assert_eq!(
+            take_pending_notice().as_deref(),
+            Some("audio input unavailable"),
+            "queued notice must be returned"
+        );
+        assert_eq!(
+            take_pending_notice(),
+            None,
+            "notice must be cleared after being taken (drain semantics)"
+        );
     }
 }

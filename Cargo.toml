@@ -171,6 +171,25 @@ codegen-units = 1
 panic         = "abort"
 strip         = true
 
+# macOS `.app` bundling via `cargo bundle` (`make bundle`, `cargo-bundle` 0.10).
+# 007-T0.6 — `audio` defaulting on means `make bundle` output opens the
+# macOS microphone TCC prompt on first run; without a usage-description
+# string in the bundle's Info.plist, macOS shows a blank/generic reason (or
+# on stricter minor versions, silently denies without prompting at all).
+# `identifier`/`name` are the minimum cargo-bundle needs to produce an osx
+# bundle at all; `osx_info_plist_exts` is cargo-bundle's escape hatch for
+# arbitrary additional Info.plist entries — verified against the installed
+# `cargo-bundle` 0.10.0 binary (its `--help` and embedded metadata-key
+# strings; no other supported mechanism for a custom plist key in this
+# version).
+[package.metadata.bundle]
+name = "rmap"
+identifier = "com.circuskitchens.rmap"
+osx_info_plist_exts = """
+    <key>NSMicrophoneUsageDescription</key>
+    <string>rmap uses the microphone for audio-reactive effects.</string>
+"""
+
 [features]
 # P0.1.3 — `osc` and `midi` flip to default-on now that v0.4's binding
 # picker (P0.2.3a/b/c) makes both transports operator-facing.
