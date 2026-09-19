@@ -23,7 +23,7 @@ use crate::effects::Effect;
 use crate::modulators::Modulator;
 use crate::project::schema::{LayerConfig, Project, WarpMesh};
 use crate::windows::theme::{
-    ACCENT, ACCENT_DIM, HANDLE_ACTIVE, HANDLE_DEFAULT, HANDLE_OUTLINE, LAYER_PALETTE, MASK_EDGE,
+    ACCENT, ACCENT_DIM, GHOST_ALPHA, HANDLE_ACTIVE, HANDLE_DEFAULT, HANDLE_OUTLINE, MASK_EDGE,
     MESH_LINE, TEXT_SECONDARY,
 };
 
@@ -57,6 +57,25 @@ const MASK_EDGE_HIT_PX: f32 = 7.0;
 const WARP_SNAP_RADIUS_PX: f32 = 10.0;
 /// The four framebuffer corners a warp grid vertex can snap to.
 const FRAMEBUFFER_CORNERS: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+
+/// 007-T1.4 — hit-test radius for a stage handle, in **screen pixels**,
+/// independent of stage zoom.
+///
+/// `MASK_HANDLE_HIT_PX` / `WARP_HANDLE_HIT_PX` are already screen-space
+/// constants, not something to divide by `zoom`: `fit_rect`'s `zoom` scales
+/// the *frame* (and everything painted in it, `to_screen`-mapped against
+/// that same frame), and the pointer position handed to `hit_mask_vertex` /
+/// `hit_warp_corner` is a real screen coordinate in that same post-zoom
+/// space. So a fixed screen-px radius already tracks zoom correctly — a
+/// handle painted at a constant screen size (`MASK_HANDLE_DRAW_PX`,
+/// `WARP_HANDLE_DRAW_PX`) keeps a constant screen-px hit target. Shrinking
+/// the radius by `zoom` would be backwards: it would make a zoomed-in handle
+/// *harder* to grab exactly when the operator zoomed in to make it easier.
+/// This function is the identity — its job is to give that invariant a name
+/// and a test, not to change behaviour.
+fn handle_hit_radius_px(base_px: f32) -> f32 {
+    base_px
+}
 
 /// 003-T3.10 — return the closest framebuffer corner if `pos` is
 /// within `WARP_SNAP_RADIUS_PX` (measured in screen pixels). `None`
@@ -389,7 +408,8 @@ pub fn hit_mask_vertex(
             preview_rect.top() + n[1] * preview_rect.height(),
         )
     };
-    let r2 = MASK_HANDLE_HIT_PX * MASK_HANDLE_HIT_PX;
+    let radius = handle_hit_radius_px(MASK_HANDLE_HIT_PX);
+    let r2 = radius * radius;
     // P1.UX: pick the *closest* vertex within the hit radius, not the
     // first one walked. With the new 14-px hit radius two adjacent
     // vertices on a tight polygon edge can both be in range; first-
@@ -500,7 +520,8 @@ pub fn hit_warp_corner(
             preview_rect.top() + n[1] * preview_rect.height(),
         )
     };
-    let r2 = WARP_HANDLE_HIT_PX * WARP_HANDLE_HIT_PX;
+    let radius = handle_hit_radius_px(WARP_HANDLE_HIT_PX);
+    let r2 = radius * radius;
     let mut best: Option<(f32, usize, usize)> = None;
     for (r, row) in warp.grid.iter().enumerate() {
         for (c, p) in row.iter().enumerate() {
@@ -595,6 +616,56 @@ pub fn handle_scene_input(
         };
         if let Some(c) = cursor {
             response.ctx.set_cursor_icon(c);
+        }
+    }
+
+    // 007-T1.4 — a plain click (press+release with no movement) never fires
+    // `drag_started()`: egui only sets that once the pointer crosses its
+    // drag threshold (see `Response::drag_started_by`'s doc — "this will
+    // only become true if the pointer has moved a bit" for a
+    // click-and-drag-sensing widget). Before this, only the browser rows
+    // could change `Selection`; a click on the stage that didn't turn into
+    // a drag did nothing (006 §B3 / 007-T1.3 report). `clicked()` and
+    // `dragged()` are mutually exclusive for the same gesture, so this
+    // never double-fires against the drag-start branch below.
+    //
+    // Skip the gesture entirely on a double-click (mask edge insert,
+    // `handle_mask_gestures`) or a shift-click (mask vertex delete, same
+    // function) — both already resolved this click; re-running the hit
+    // test here would re-select whatever the deleted/inserted vertex used
+    // to be, since the pushed `Mutation` hasn't touched `project` yet this
+    // frame.
+    if response.clicked() && !response.double_clicked() && !modifiers.shift {
+        if let Some(pos) = pointer {
+            // Mirrors the drag-start hit-test priority: warp corner (Warp
+            // mode, only the already-selected layer's corners) → mask
+            // vertex (any mode — clicking one always jumps into Mask mode,
+            // spec §3.3) → layer body → empty stage clears the selection.
+            let warp_layer_idx = if scene.mode == EditMode::Warp {
+                scene.selected.layer_index()
+            } else {
+                None
+            };
+            let warp_hit = warp_layer_idx.and_then(|idx| {
+                hit_warp_corner(project, idx, pos, preview_rect).map(|rc| (idx, rc))
+            });
+
+            if let Some((layer_idx, corner)) = warp_hit {
+                scene.selected = Selection::WarpCorner {
+                    layer: layer_idx,
+                    corner,
+                };
+            } else if let Some((w_idx, v_idx)) = hit_mask_vertex(project, pos, preview_rect) {
+                scene.mode = EditMode::Mask;
+                scene.selected = Selection::MaskVertex {
+                    layer: w_idx,
+                    vertex: v_idx,
+                };
+            } else if let Some(idx) = hit_layer(project, pos, preview_rect) {
+                scene.selected = Selection::Layer(idx);
+            } else {
+                scene.selected = Selection::None;
+            }
         }
     }
 
@@ -1034,6 +1105,13 @@ pub fn capability_hint(ctx: &HintContext) -> Option<&'static str> {
 ///
 /// P4.7.1: also renders a capability-availability hint below the primary copy
 /// when the current context matches one of the hint conditions.
+///
+/// 007-T1.4: no longer called from the stage — `ui::stage::paint_stage_banner`
+/// renders the persistent banner *under* the frame instead (spec §3.2), from
+/// the same `mode_banner_copy` / `capability_hint` this wraps. Kept, like
+/// [`mode_banner_wizard`], for the `SceneWizard` context this two-line stacked
+/// form still suits.
+#[allow(dead_code)] // no call site until the wizard context wires it back up
 pub fn mode_banner(ui: &mut egui::Ui, scene: &mut SceneEditorState) {
     mode_banner_with_hint(ui, scene, false);
 }
@@ -1090,19 +1168,54 @@ pub fn cursor_for_mode(mode: EditMode) -> egui::CursorIcon {
     }
 }
 
-/// Distinct, deterministic per-layer outline color. Cycles through an
-/// 8-entry palette by layer index. The palette is hand-picked for high
-/// contrast against typical projection content (mid-grey to dark
-/// backgrounds) and against each other on screen.
-pub fn layer_color(idx: usize) -> egui::Color32 {
-    LAYER_PALETTE[idx % LAYER_PALETTE.len()]
+/// 007-T1.4 — how prominently a layer's *mode-specific* stage geometry
+/// (today: the mask polygon + its vertex handles) should render.
+///
+/// Spec §8's "accent = selection only" replaces 006 §B3's "polygon soup" —
+/// every layer's mask painted in one purple, every frame, regardless of
+/// mode or selection. Mask geometry only exists to look at while editing
+/// masks: outside Mask mode every layer's mask is [`Emphasis::Hidden`],
+/// selected or not (this also covers "in Layer mode draw no mask
+/// vertices" — Layer mode hides masks entirely, vertices included). Inside
+/// Mask mode the selected layer is [`Emphasis::Selected`] (full accent,
+/// vertex handles visible); every other layer is [`Emphasis::Ghost`] (25%
+/// alpha per [`crate::windows::theme::GHOST_ALPHA`], edges only, no
+/// handles) so the operator still sees where other masks sit without
+/// mistaking one for the one being edited.
+///
+/// Layer *outlines* don't use this — they have no mode-gated "hidden"
+/// state (every enabled layer's bounding box is always visible, selected or
+/// ghosted); see the inline selected/ghost split in
+/// [`paint_layer_outlines`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Emphasis {
+    /// The thing the operator is working on — full accent, handles visible.
+    Selected,
+    /// Present for context, not the focus — dimmed, no interactive handles.
+    Ghost,
+    /// Not drawn at all in this mode.
+    Hidden,
 }
 
-/// Paint a colored, rotation-aware outline for every enabled layer.
-/// Each layer gets a deterministic per-index color (see [`layer_color`])
-/// so the operator can tell which preview rectangle belongs to which
-/// layer in the sidebar list. The currently selected layer is drawn
-/// thicker so it pops without changing its color.
+/// Pure decision function behind [`Emphasis`] — see its docs for the rules.
+/// Free of egui/painter types so it's unit-testable without a GPU.
+pub fn emphasis_for(layer_idx: usize, selection: Selection, mode: EditMode) -> Emphasis {
+    if mode != EditMode::Mask {
+        return Emphasis::Hidden;
+    }
+    if selection.layer_index() == Some(layer_idx) {
+        Emphasis::Selected
+    } else {
+        Emphasis::Ghost
+    }
+}
+
+/// Paint a rotation-aware outline for every enabled layer. The selected
+/// layer (spec §3.3: any `Selection` variant whose `layer_index()` names it,
+/// not just `Selection::Layer`) is drawn in `ACCENT`; every other layer is
+/// ghosted — a neutral outline at [`GHOST_ALPHA`] (007-T1.4 replaces the
+/// per-layer `LAYER_PALETTE` colouring 006 §B3 flagged as "three unrelated
+/// visual languages" with the one selection-emphasis scheme).
 ///
 /// The rect math mirrors what the shader does: the unit quad in NDC
 /// spans (-1, 1), is scaled by `(scale_x, scale_y)`, rotated around the
@@ -1144,8 +1257,12 @@ pub fn paint_layer_outlines(
             let ry = lx * sin_r + ly * cos_r;
             to_screen([center[0] + rx, center[1] + ry])
         });
-        let selected = matches!(scene.selected, Selection::Layer(i) if i == idx);
-        let color = layer_color(idx);
+        let selected = scene.selected.layer_index() == Some(idx);
+        let color = if selected {
+            ACCENT
+        } else {
+            TEXT_SECONDARY.linear_multiply(GHOST_ALPHA)
+        };
         let stroke_w = if selected { 2.5 } else { 1.25 };
         let stroke = egui::Stroke::new(stroke_w, color);
         for i in 0..4 {
@@ -1281,6 +1398,7 @@ pub fn paint_warp_snap_indicator(
 pub fn paint_mask_overlays(
     project: &Project,
     scene: &SceneEditorState,
+    mode: EditMode,
     painter: &egui::Painter,
     inner: egui::Rect,
 ) {
@@ -1290,29 +1408,46 @@ pub fn paint_mask_overlays(
             inner.top() + n[1] * inner.height(),
         )
     };
-    let edge_stroke = egui::Stroke::new(1.5, MASK_EDGE);
     for (w_idx, layer) in project.layers.iter().enumerate() {
+        let emphasis = emphasis_for(w_idx, scene.selected, mode);
+        if emphasis == Emphasis::Hidden {
+            continue;
+        }
         let warp = &layer.warp;
         let n = warp.mask_polygon.len();
         if n < 2 {
             continue;
         }
+        // Selected layer's mask reads as "yours" — full-alpha ACCENT, same
+        // as the outline. Every other layer visible in Mask mode is a
+        // dimmed, violet (§8: mask = violet) hint of where it sits, never
+        // mistakable for the one being edited.
+        let edge_color = if emphasis == Emphasis::Selected {
+            ACCENT
+        } else {
+            MASK_EDGE.linear_multiply(GHOST_ALPHA)
+        };
+        let edge_stroke = egui::Stroke::new(1.5, edge_color);
         for i in 0..n {
             let a = to_screen(warp.mask_polygon[i]);
             let b = to_screen(warp.mask_polygon[(i + 1) % n]);
             painter.line_segment([a, b], edge_stroke);
         }
+        // Ghosted layers get edges only — no vertex handles to grab.
+        if emphasis != Emphasis::Selected {
+            continue;
+        }
         for (v_idx, p) in warp.mask_polygon.iter().enumerate() {
             let center = to_screen(*p);
-            let is_selected = matches!(
+            let is_selected_vertex = matches!(
                 scene.selected,
                 Selection::MaskVertex { layer, vertex }
                     if layer == w_idx && vertex == v_idx
             );
-            let (fill, stroke) = if is_selected {
+            let (fill, stroke) = if is_selected_vertex {
                 (HANDLE_ACTIVE, egui::Stroke::new(2.0, egui::Color32::WHITE))
             } else {
-                (MASK_EDGE, egui::Stroke::new(1.0, HANDLE_OUTLINE))
+                (HANDLE_DEFAULT, egui::Stroke::new(1.0, HANDLE_OUTLINE))
             };
             painter.circle(center, MASK_HANDLE_DRAW_PX, fill, stroke);
         }
@@ -1399,6 +1534,119 @@ mod tests {
         project.layers.push(top);
         let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
         assert_eq!(hit_layer(&project, egui::pos2(50.0, 50.0), rect), Some(0));
+    }
+
+    // ── 007-T1.4: emphasis_for ───────────────────────────────────────────
+
+    /// Outside Mask mode every layer's mask is `Hidden`, selected or not —
+    /// this is "masks not drawn at all unless in Mask mode" *and* "in Layer
+    /// mode draw no mask vertices" in one rule.
+    #[test]
+    fn emphasis_for_hides_masks_outside_mask_mode() {
+        let selected = Selection::Layer(1);
+        for mode in [EditMode::Layer, EditMode::Warp, EditMode::Rig] {
+            assert_eq!(emphasis_for(0, selected, mode), Emphasis::Hidden);
+            assert_eq!(emphasis_for(1, selected, mode), Emphasis::Hidden);
+        }
+    }
+
+    /// In Mask mode, the selected layer pops; every other layer is ghosted,
+    /// never hidden — the operator can still see where other masks sit.
+    #[test]
+    fn emphasis_for_marks_only_the_selected_layer_in_mask_mode() {
+        let selected = Selection::Layer(2);
+        assert_eq!(
+            emphasis_for(2, selected, EditMode::Mask),
+            Emphasis::Selected
+        );
+        assert_eq!(emphasis_for(0, selected, EditMode::Mask), Emphasis::Ghost);
+        assert_eq!(emphasis_for(5, selected, EditMode::Mask), Emphasis::Ghost);
+    }
+
+    /// A `MaskVertex` selection (not `Selection::Layer`) still names its
+    /// owning layer as "selected" — `layer_index()` covers every intra-layer
+    /// variant, and `emphasis_for` must use it, not match on `Layer` alone.
+    #[test]
+    fn emphasis_for_reads_layer_index_not_just_selection_layer() {
+        let selected = Selection::MaskVertex {
+            layer: 3,
+            vertex: 1,
+        };
+        assert_eq!(
+            emphasis_for(3, selected, EditMode::Mask),
+            Emphasis::Selected
+        );
+        assert_eq!(emphasis_for(0, selected, EditMode::Mask), Emphasis::Ghost);
+    }
+
+    /// Nothing selected in Mask mode ghosts every layer — there is no
+    /// "selected" without a selection.
+    #[test]
+    fn emphasis_for_no_selection_ghosts_every_layer_in_mask_mode() {
+        assert_eq!(
+            emphasis_for(0, Selection::None, EditMode::Mask),
+            Emphasis::Ghost
+        );
+        assert_eq!(
+            emphasis_for(4, Selection::None, EditMode::Mask),
+            Emphasis::Ghost
+        );
+    }
+
+    // ── 007-T1.4: hit radius is screen-px, not zoom-scaled ──────────────
+
+    #[test]
+    fn handle_hit_radius_px_does_not_shrink_with_zoom() {
+        // The radius is a screen-px constant; "zoom" lives entirely in how
+        // big `preview_rect` is, never as a parameter here. An earlier draft
+        // considered dividing by zoom — this pins the correct (identity)
+        // behaviour so that regresses loudly.
+        assert_eq!(handle_hit_radius_px(MASK_HANDLE_HIT_PX), MASK_HANDLE_HIT_PX);
+        assert_eq!(handle_hit_radius_px(WARP_HANDLE_HIT_PX), WARP_HANDLE_HIT_PX);
+    }
+
+    /// End-to-end: a click `MASK_HANDLE_HIT_PX - 4` screen px from a vertex
+    /// hits it whether the preview rect is small ("zoomed out") or large
+    /// ("zoomed in") — the same *screen* offset, not the same *normalized*
+    /// offset, must decide the hit in both cases.
+    #[test]
+    fn hit_mask_vertex_radius_is_constant_in_screen_px_across_preview_rect_sizes() {
+        let mut project = Project::default();
+        let mut layer = dummy_layer("a", [0.0, 0.0], [1.0, 1.0]);
+        layer.warp.mask_polygon = vec![[0.5, 0.5]];
+        project.layers.push(layer);
+
+        let offset = MASK_HANDLE_HIT_PX - 4.0;
+
+        // "Zoomed out": a 100×100 preview puts the vertex at screen (50,50).
+        let small_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+        let near_small = egui::pos2(50.0 + offset, 50.0);
+        assert_eq!(
+            hit_mask_vertex(&project, near_small, small_rect),
+            Some((0, 0))
+        );
+
+        // "Zoomed in": a 2000×2000 preview puts the same vertex at screen
+        // (1000,1000). The *same* screen-px offset must still hit — a
+        // radius that shrank with the bigger rect would miss here.
+        let big_rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(2000.0, 2000.0));
+        let near_big = egui::pos2(1000.0 + offset, 1000.0);
+        assert_eq!(hit_mask_vertex(&project, near_big, big_rect), Some((0, 0)));
+
+        // Just outside the radius misses in both cases.
+        let just_outside = MASK_HANDLE_HIT_PX + 4.0;
+        assert_eq!(
+            hit_mask_vertex(&project, egui::pos2(50.0 + just_outside, 50.0), small_rect),
+            None
+        );
+        assert_eq!(
+            hit_mask_vertex(
+                &project,
+                egui::pos2(1000.0 + just_outside, 1000.0),
+                big_rect
+            ),
+            None
+        );
     }
 
     /// `mutate_transform_effect` appends a default Transform effect when the

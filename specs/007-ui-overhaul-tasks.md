@@ -68,7 +68,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   the `Output` SidePanel, the legacy `Effect chain` section and `Advanced/Placement/Mapping`.
   Accept: every control reachable before is reachable in ≤ 2 clicks; no `egui::Window`
   remains except toasts and modals.
-- [ ] **007-T1.4 (S)** Stage: letterbox re-fit on any panel resize, `⌘0` fit, `⌘=`/`⌘-`
+- [x] **007-T1.4 (S)** Stage: letterbox re-fit on any panel resize, `⌘0` fit, `⌘=`/`⌘-`
   zoom; output-frame label (name · W×H · Hz); mode-tinted frame; persistent banner using
   `mode_banner_copy`; selected geometry in accent, others ghosted 25 %; masks only
   drawn for selected layer unless in Mask mode. Accept: driven captures in each mode.

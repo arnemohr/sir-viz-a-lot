@@ -92,22 +92,14 @@ pub const MASK_EDGE: egui::Color32 = egui::Color32::from_rgb(140, 100, 200);
 /// against any canvas content colour.
 pub const HANDLE_OUTLINE: egui::Color32 = egui::Color32::from_gray(40);
 
-// ── Per-layer outline palette ─────────────────────────────────────────────────
-
-/// 8-entry deterministic colour palette for layer bounding-box outlines.
-/// Cycles by layer index; same values as used in `scene_editor::layer_color`
-/// and `render::overlay::layer_color` (kept in those modules for the
-/// `[f32; 4]` path).
-pub const LAYER_PALETTE: [egui::Color32; 8] = [
-    egui::Color32::from_rgb(255, 110, 130), // pink
-    egui::Color32::from_rgb(110, 200, 255), // sky
-    egui::Color32::from_rgb(180, 240, 130), // lime
-    egui::Color32::from_rgb(255, 200, 90),  // amber
-    egui::Color32::from_rgb(190, 130, 245), // violet
-    egui::Color32::from_rgb(110, 230, 200), // teal
-    egui::Color32::from_rgb(245, 150, 80),  // orange
-    egui::Color32::from_rgb(180, 180, 220), // grey-violet
-];
+// ── 007-T1.4 ─────────────────────────────────────────────────────────────────
+//
+// The 8-entry per-layer `LAYER_PALETTE` that used to colour layer bounding-box
+// outlines (`scene_editor::layer_color`) is gone: §8's "accent = selection
+// only" replaced it with selected-in-`ACCENT` / everything-else-ghosted (see
+// `scene_editor::paint_layer_outlines`). `render::overlay::layer_color` — a
+// different, GPU-side outline pass unrelated to this egui stage — keeps its
+// own literal copy of the old palette values; it is out of scope here.
 
 // ── 007 §8 — spacing scale + semantic colours ────────────────────────────────
 //
@@ -138,6 +130,14 @@ pub const MASK: egui::Color32 = MASK_EDGE;
 /// Live / OK — **green**. Alias of [`SUCCESS`], named for what it means on
 /// the stage and in the cue list ("this is what the projector shows now").
 pub const LIVE: egui::Color32 = SUCCESS;
+
+/// 007-T1.4 — alpha applied to stage geometry that exists but isn't the
+/// current selection (spec §3.2: "the rest at 25% alpha"). Multiplied onto
+/// whatever colour the geometry would otherwise use — a ghosted mask stays
+/// recognisably violet, a ghosted outline stays neutral — so the mode's §8
+/// colour meaning still reads at a glance, just muted enough that the
+/// selected object is unambiguous.
+pub const GHOST_ALPHA: f32 = 0.25;
 
 /// Frame for one inspector / browser **section card**: `BG_DEEP` inset on
 /// `BG_PANEL`, per §8. Used by `ui::primitives::section_card`.

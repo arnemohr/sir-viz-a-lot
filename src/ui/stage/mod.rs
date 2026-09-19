@@ -79,12 +79,12 @@ pub fn fit_rect(avail: Rect, output_size: (u32, u32), zoom: f32, pan: Vec2) -> R
 
 /// Stage frame tint per edit mode (spec §3.1: "tinted 1 px stage frame").
 ///
-/// Follows the §8 meaning rules: blue = mesh, violet = mask, green = live
-/// pixels. Layer mode gets the dim accent — the neutral "you are arranging
-/// things" state.
+/// Follows the §8 meaning rules: accent = selection only (so the neutral
+/// Layer state gets the mode-agnostic `BORDER`, not an accent tint), blue =
+/// mesh, violet = mask, green = live pixels.
 pub fn mode_tint(mode: EditMode) -> egui::Color32 {
     match mode {
-        EditMode::Layer => theme::ACCENT_DIM,
+        EditMode::Layer => theme::BORDER,
         EditMode::Warp => theme::MESH,
         EditMode::Mask => theme::MASK,
         EditMode::Rig => theme::LIVE,
@@ -92,25 +92,40 @@ pub fn mode_tint(mode: EditMode) -> egui::Color32 {
     }
 }
 
+/// Height reserved at the bottom of the stage for the persistent mode
+/// banner (spec §3.2's layout: frame, then "banner: mode hint" underneath
+/// it — not above, where the pre-007 hint lived per 006 §B3).
+const BANNER_HEIGHT: f32 = 26.0;
+
 /// Render the stage into the central panel.
 ///
 /// `texture` is the live scene render target registered with egui; `None`
 /// while the output surface and the texture registration race the first paint,
 /// which is the "Connecting to projector…" state.
 pub fn show_stage(ui: &mut egui::Ui, cx: &mut SectionCx, texture: Option<egui::TextureId>) {
-    // Persistent mode banner (spec §3.2). Pre-007 this existed in code but
-    // only rendered above the canvas inside the scene tab (006 §B3).
-    scene_editor::mode_banner(ui, cx.scene);
-    ui.add_space(theme::SP_1);
-
     let Some(tex_id) = texture else {
         show_connecting(ui, cx);
+        ui.add_space(theme::SP_1);
+        paint_stage_banner(ui, cx);
         return;
     };
 
-    let avail = ui.available_size();
+    // Reserve `BANNER_HEIGHT` at the bottom for the banner so the frame's
+    // `fit_rect` sees the *true* remaining rect — this is the letterbox
+    // re-fit itself: any panel resize/collapse changes `ui.available_size()`
+    // and the very next frame's `fit_rect` call picks it up, so the output
+    // frame is never cropped (006 §B3's v3 bug).
+    let full = ui.available_size();
+    let avail = egui::vec2(full.x, (full.y - BANNER_HEIGHT).max(0.0));
     let (resp, painter) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
     let outer = resp.rect;
+
+    // View-navigation chords: ⌘0 fit, ⌘=/⌘- zoom, ⌘+wheel zoom about the
+    // cursor, space-drag / middle-drag pan. T1.10 centralises the whole
+    // window's keymap into one table; this is the stage's slice of it,
+    // kept local here because nothing else reads these chords yet.
+    let panning = handle_stage_view_input(ui, cx, &resp, outer);
+
     let frame = fit_rect(
         outer,
         cx.inputs.output_size,
@@ -119,9 +134,14 @@ pub fn show_stage(ui: &mut egui::Ui, cx: &mut SectionCx, texture: Option<egui::T
     );
 
     // Mode-aware cursor, only while the pointer is over the stage so leaving
-    // it restores the OS default.
+    // it restores the OS default. A live pan gesture overrides the mode
+    // cursor with the standard "grabbing" affordance.
     if resp.hovered() {
-        let icon = scene_editor::cursor_for_mode(cx.scene.mode);
+        let icon = if panning {
+            egui::CursorIcon::Grabbing
+        } else {
+            scene_editor::cursor_for_mode(cx.scene.mode)
+        };
         ui.output_mut(|out| out.cursor_icon = icon);
     }
 
@@ -172,12 +192,18 @@ pub fn show_stage(ui: &mut egui::Ui, cx: &mut SectionCx, texture: Option<egui::T
             }
         }
     }
-    for ov in overlays.iter_mut().rev() {
-        if !ov.active(cx.scene.mode, &cx.selection) {
-            continue;
-        }
-        if ov.input(&resp, frame, cx) {
-            break;
+    // A pan gesture (space-drag / middle-drag) already consumed this
+    // frame's drag above; offering it to the overlays too would let it fall
+    // through to `SceneInput`'s layer-body drag (`response.dragged()` there
+    // doesn't check which button/modifier started it).
+    if !panning {
+        for ov in overlays.iter_mut().rev() {
+            if !ov.active(cx.scene.mode, &cx.selection) {
+                continue;
+            }
+            if ov.input(&resp, frame, cx) {
+                break;
+            }
         }
     }
 
@@ -189,28 +215,166 @@ pub fn show_stage(ui: &mut egui::Ui, cx: &mut SectionCx, texture: Option<egui::T
         cx.scene.drag = None;
         cx.selection = crate::ui::Selection::None;
     }
+
+    ui.add_space(theme::SP_1);
+    paint_stage_banner(ui, cx);
 }
 
-/// `name · W×H`, bottom-left inside the frame — the answer to "what is the
-/// projector showing?" that 006 §B3 found missing entirely.
+/// View-navigation chords for the stage (spec §3.2: "`⌘0` fit, `⌘=`/`⌘-`
+/// zoom"; §B3: "no zoom / fit; dragging a mask vertex at 1280 px control-
+/// window width on a 4K target is 3 output px per screen px").
+///
+/// `⌘0` / `⌘=` / `⌘-` are queued as [`UiAction`]s (drained by `app.rs`,
+/// consistent with every other session-scoped request) since they're
+/// discrete, one-shot changes. `⌘`+wheel zoom-about-cursor and the
+/// space-drag / middle-drag pan write `cx.ui_state` directly instead: both
+/// need this frame's pointer position to compute a *compensating* pan
+/// alongside the zoom change, which doesn't fit `UiAction::ZoomStage`'s
+/// single-factor shape, and queuing a continuous per-frame gesture through
+/// the one-action-per-frame drain would fight anything else emitted the
+/// same frame.
+///
+/// Returns `true` when a pan gesture (space-drag or middle-drag) consumed
+/// this frame's drag, so the caller skips offering it to the scene-input
+/// overlay — a middle-button or space-drag must never fall through to a
+/// layer-transform drag, which doesn't check which button started it.
+fn handle_stage_view_input(
+    ui: &egui::Ui,
+    cx: &mut SectionCx,
+    resp: &egui::Response,
+    outer: Rect,
+) -> bool {
+    let (mac_cmd, fit, zoom_in, zoom_out, space_down, scroll_y, cursor) = ui.input(|i| {
+        (
+            i.modifiers.mac_cmd,
+            i.key_pressed(egui::Key::Num0),
+            i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus),
+            i.key_pressed(egui::Key::Minus),
+            i.key_down(egui::Key::Space),
+            i.smooth_scroll_delta.y,
+            i.pointer.hover_pos(),
+        )
+    });
+
+    if mac_cmd && fit {
+        cx.act(crate::ui::UiAction::FitStage);
+    } else if mac_cmd && zoom_in {
+        cx.act(crate::ui::UiAction::ZoomStage(1.25));
+    } else if mac_cmd && zoom_out {
+        cx.act(crate::ui::UiAction::ZoomStage(0.8));
+    }
+
+    // ⌘+wheel zooms about the cursor: solve for the pan that keeps the
+    // content point under the pointer fixed on screen as zoom changes.
+    // `fit_rect` centres the frame at `outer.center() + pan`; scaling that
+    // frame from `old_zoom` to `new_zoom` about its own centre moves the
+    // point under the cursor unless the centre also shifts by
+    // `(1 - new_zoom/old_zoom)` of the cursor's offset from `outer.center()`.
+    if resp.hovered() && mac_cmd && scroll_y.abs() > 0.0 {
+        if let Some(p) = cursor {
+            let old_zoom = cx.ui_state.zoom;
+            let factor = (1.0 + scroll_y * 0.002).clamp(0.5, 2.0);
+            let new_zoom = (old_zoom * factor).clamp(0.25, 8.0);
+            let k = new_zoom / old_zoom;
+            cx.ui_state.pan = cx.ui_state.pan * k + (p - outer.center()) * (1.0 - k);
+            cx.ui_state.zoom = new_zoom;
+        }
+    }
+
+    // Space-drag or middle-drag pans, meaningful once zoomed in (spec §3.2).
+    // Consumed unconditionally (regardless of zoom) so a middle-click never
+    // falls through as a layer-body drag; the pan itself only applies once
+    // `zoom > 1.0` — at fit, there's nothing off-screen to pan to.
+    let panning_gesture = resp.dragged_by(egui::PointerButton::Middle)
+        || (space_down && resp.dragged_by(egui::PointerButton::Primary));
+    if panning_gesture {
+        if cx.ui_state.zoom > 1.0 {
+            cx.ui_state.pan += resp.drag_delta();
+        }
+        return true;
+    }
+    false
+}
+
+/// A tab in the frame's top-left corner: `<output name> · W×H` — the answer
+/// to "what is the projector showing?" that 006 §B3 found missing entirely.
+/// No Hz — `ControlPanelInputs` doesn't carry a refresh rate today.
 fn paint_frame_label(painter: &egui::Painter, frame: Rect, cx: &SectionCx) {
-    let (w, h) = cx.inputs.output_size;
+    let (w, h) = cx
+        .project
+        .output_resolution
+        .unwrap_or(cx.inputs.output_size);
     if w == 0 || h == 0 {
         return;
     }
+    let fallback = cx.project.primary_output_target().fallback_index;
     let name = cx
         .inputs
         .monitor_names
-        .first()
+        .get(fallback)
         .cloned()
-        .unwrap_or_else(|| "Output".to_string());
-    painter.text(
-        frame.left_bottom() + egui::vec2(theme::SP_2, -theme::SP_1),
-        egui::Align2::LEFT_BOTTOM,
-        format!("{name} · {w}×{h}"),
-        egui::FontId::proportional(11.0),
-        theme::TEXT_TERTIARY,
+        .unwrap_or_else(|| "Output 0".to_string());
+    let text = format!("{name} \u{00B7} {w}\u{00D7}{h}");
+    let font = egui::FontId::proportional(11.0);
+    let galley = painter.layout_no_wrap(text, font, theme::TEXT_PRIMARY);
+    let pad = egui::vec2(theme::SP_2, theme::SP_1 * 0.5);
+    let tab_rect =
+        Rect::from_min_size(frame.left_top(), galley.size() + pad * 2.0).intersect(frame);
+    painter.rect_filled(
+        tab_rect,
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 4,
+            se: 4,
+        },
+        theme::BG_PANEL,
     );
+    painter.galley(tab_rect.min + pad, galley, theme::TEXT_PRIMARY);
+}
+
+/// One persistent line under the frame (spec §3.2's "banner: mode hint"; 006
+/// §B3: "Mode hints exist in code (`mode_banner_copy`) and are not surfaced
+/// persistently"). Replaces the old `scene_editor::mode_banner` call that
+/// used to render *above* the canvas — that call is removed from here so
+/// the hint isn't drawn twice.
+fn paint_stage_banner(ui: &mut egui::Ui, cx: &SectionCx) {
+    let has_selection = cx.scene.selected.is_some();
+    let copy = scene_editor::mode_banner_copy(cx.scene.mode, has_selection);
+    let hint = scene_editor::capability_hint(&scene_editor::HintContext {
+        mode: cx.scene.mode,
+        has_selection,
+        in_wizard: false,
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(copy)
+                .small()
+                .color(theme::TEXT_SECONDARY),
+        );
+        if let Some(hint) = hint {
+            ui.label(
+                egui::RichText::new(format!("\u{2014} {hint}"))
+                    .small()
+                    .italics()
+                    .color(theme::TEXT_SECONDARY.linear_multiply(0.7)),
+            );
+        }
+        ui.add_space(theme::SP_3);
+        crate::ui::primitives::kbd(ui, "\u{2318}0");
+        ui.label(
+            egui::RichText::new("fit")
+                .small()
+                .color(theme::TEXT_SECONDARY),
+        );
+        crate::ui::primitives::kbd(ui, "\u{2318}=/-");
+        ui.label(
+            egui::RichText::new("zoom")
+                .small()
+                .color(theme::TEXT_SECONDARY),
+        );
+    });
 }
 
 /// 003-T2.17 — "Connecting to projector…" with animated dots while the scene
@@ -349,5 +513,38 @@ mod tests {
         let avail = Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1200.0));
         let r = fit_rect(avail, (0, 0), 1.0, Vec2::ZERO);
         approx(r.width() / r.height(), 16.0 / 9.0);
+    }
+
+    /// 007-T1.4 — zoom and pan compose: a zoomed-in frame still centres on
+    /// `avail.center() + pan`, not on `avail.center()` alone. This is the
+    /// case `⌘`+wheel zoom-about-cursor depends on — it writes both fields
+    /// in the same frame and expects them to combine, not for one to reset
+    /// the other.
+    #[test]
+    fn fit_rect_composes_zoom_and_pan() {
+        let avail = Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1200.0));
+        let r = fit_rect(avail, (1920, 1080), 2.0, egui::vec2(100.0, 40.0));
+        let base = fit_rect(avail, (1920, 1080), 1.0, Vec2::ZERO);
+        approx(r.width(), base.width() * 2.0);
+        approx(r.height(), base.height() * 2.0);
+        approx(r.center().x, avail.center().x + 100.0);
+        approx(r.center().y, avail.center().y + 40.0);
+    }
+
+    /// `fit_rect` clamps `zoom` itself (not just `UiState::zoom_stage`,
+    /// which already clamps before the call) — a caller that hands it a raw,
+    /// unclamped value (a runaway wheel-zoom computation, a malformed
+    /// session restore) still gets a sane frame instead of an inverted or
+    /// enormous one.
+    #[test]
+    fn fit_rect_clamps_zoom_to_the_findable_range() {
+        let avail = Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1200.0));
+        let too_big = fit_rect(avail, (1920, 1080), 999.0, Vec2::ZERO);
+        let at_max = fit_rect(avail, (1920, 1080), 8.0, Vec2::ZERO);
+        approx(too_big.width(), at_max.width());
+
+        let too_small = fit_rect(avail, (1920, 1080), 0.001, Vec2::ZERO);
+        let at_min = fit_rect(avail, (1920, 1080), 0.25, Vec2::ZERO);
+        approx(too_small.width(), at_min.width());
     }
 }

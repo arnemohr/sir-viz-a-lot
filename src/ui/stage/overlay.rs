@@ -58,9 +58,9 @@ pub trait StageOverlay {
 // Placeholder overlays — thin wrappers over the pre-007 painters.
 // ---------------------------------------------------------------------------
 
-/// Per-layer coloured bounding boxes; the selected layer gets a thicker
-/// stroke. 007-T1.4 replaces the palette with "selected in accent, everything
-/// else ghosted at 25 %" per spec §3.2.
+/// Every enabled layer's bounding-box outline. 007-T1.4 replaced the
+/// per-layer `LAYER_PALETTE` colouring with spec §3.2's "selected in accent,
+/// everything else ghosted at 25%" — see `scene_editor::paint_layer_outlines`.
 pub struct LayerOutlines;
 
 impl StageOverlay for LayerOutlines {
@@ -78,9 +78,17 @@ impl StageOverlay for LayerOutlines {
     }
 }
 
-/// Mask polygons + vertices. Today this paints **every** layer's mask every
-/// frame — 006 §B3's "polygon soup". Preserved verbatim here so T0.5 changes
-/// no pixels; 007-T1.4 gates it on selection / Mask mode.
+/// Mask polygons + vertices. 007-T1.4 fixed 006 §B3's "polygon soup" (every
+/// layer's mask, one purple, every frame) via
+/// `scene_editor::emphasis_for`: outside Mask mode nothing is drawn; inside
+/// it the selected layer is full-accent with handles, everything else is a
+/// dimmed violet hint with no handles.
+///
+/// `active` stays `true` in every mode (not gated on `EditMode::Mask`) so
+/// `SceneInput`'s click-to-select still finds a mask vertex from Layer mode
+/// and jumps into Mask mode for it (spec §3.3) — that hit-test lives in
+/// `handle_scene_input`, independent of whether this overlay paints
+/// anything this frame.
 pub struct MaskOverlay;
 
 impl StageOverlay for MaskOverlay {
@@ -91,7 +99,7 @@ impl StageOverlay for MaskOverlay {
         true
     }
     fn paint(&self, painter: &Painter, frame: Rect, cx: &StageCx) {
-        scene_editor::paint_mask_overlays(cx.project, cx.scene, painter, frame);
+        scene_editor::paint_mask_overlays(cx.project, cx.scene, cx.mode, painter, frame);
     }
     fn input(&mut self, _resp: &Response, _frame: Rect, _cx: &mut SectionCx) -> bool {
         false
