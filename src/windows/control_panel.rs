@@ -279,10 +279,10 @@ pub struct ControlPanelInputs {
     /// 003-T3.4: `true` when `undo_stack` has redo entries — disables the
     /// Redo toolbar button when nothing has been undone yet.
     pub can_redo: bool,
-    /// 003-T3.23: snapshot of the four output-state booleans the show-day
-    /// strip reads. Populated from `state.output.state` at the call site in
+    /// 003-T3.23: snapshot of the four output-state booleans the perform bar
+    /// reads. Populated from `state.output.state` at the call site in
     /// `app.rs` so the UI never borrows `EditingState` directly.
-    pub output_state_snapshot: crate::windows::show_day_strip::OutputStateSnapshot,
+    pub output_state_snapshot: crate::ui::performbar::OutputStateSnapshot,
     /// 003-T4.9: display name derived from `project_file_path` file stem, or
     /// `"Untitled show"` when no file path is set. Derived at the call site
     /// in `app.rs` so it doesn't need to be stored on `EditingState`.

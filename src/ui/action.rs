@@ -96,10 +96,13 @@ pub enum UiAction {
     #[allow(dead_code)] // emitted by the top bar's `Perform ▶` button (T1.1 / T4.1)
     SetWorkspace(Workspace),
     /// 007-T1.6 — fire `UiState.next_cue` and advance the pointer (`Space` / GO).
-    #[allow(dead_code)] // emitted by the perform bar (T1.5) and the `Space` key (T1.10)
+    // Emitted by the perform bar's GO button and its in-panel `Space` check
+    // (T1.5); `app.rs`'s dispatch arm drains through `EditingState::fire_next_cue`
+    // (T1.6's quantize-aware scheduling path).
     FireNextCue,
     /// 007-T1.6 — arm a cue as "next" without firing it.
-    #[allow(dead_code)] // emitted by the browser Cues section (T1.6)
+    // Emitted by the perform bar's ◀ / ▶ transport (T1.5) and the browser
+    // Cues section (T1.6).
     SetNextCue(Option<usize>),
     /// 007-T1.4 — reset stage zoom/pan so the output frame fits the viewport (`⌘0`).
     #[allow(dead_code)] // emitted by the stage keymap (T1.4 / T1.10)

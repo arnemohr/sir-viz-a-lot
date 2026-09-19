@@ -16,6 +16,10 @@
 //! | V31.4.4  | Window menu via `setWindowsMenu`; Help menu (`rmap Help`   |
 //! |          | via `open_help_url`); App-submenu About + Quit; standard   |
 //! |          | about panel.                                               |
+//! | 007-T1.5 | View menu: "Editor overlay on projector" checkable item,    |
+//! |          | mirroring the `O` key / perform-bar `Command::ToggleEditorOverlay`. |
+//! |          | The bar itself dropped `Outlines` per 006 §B7 (same visual  |
+//! |          | weight as Blackout, 90 px away — too easy to mis-hit).      |
 //! | V31.4.5  | Audited cfg-gating across `src/macos/`. The parent module is |
 //! |          | `#[cfg(target_os = "macos")]`-gated at the declaration in    |
 //! |          | both `src/main.rs` and `src/lib.rs`, so children inherit the |
@@ -27,10 +31,10 @@
 //!
 //! ## Layout
 //!
-//! The installed menu bar has five top-level items:
+//! The installed menu bar has six top-level items:
 //!
 //! ```text
-//! [App]  File  Edit  Window  Help
+//! [App]  File  Edit  View  Window  Help
 //! ```
 //!
 //! The `[App]` (bold) submenu is included so that the system-provided
@@ -77,7 +81,8 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{ClassType, MainThreadMarker, define_class, sel};
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
-    NSAboutPanelOptionVersion, NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem,
+    NSAboutPanelOptionVersion, NSApplication, NSControlStateValueOff, NSControlStateValueOn,
+    NSEventModifierFlags, NSMenu, NSMenuItem,
 };
 use objc2_foundation::{NSDictionary, NSString};
 
@@ -99,6 +104,11 @@ pub enum MenuAction {
     LoadCalibration,
     /// P7.7.4 — File > Save Calibration…
     SaveCalibration,
+    /// 007-T1.5 — View > Editor overlay on projector. Routes through
+    /// `apply_command(state, Command::ToggleEditorOverlay)`, the same path
+    /// as the `O` key and the (now removed) show-day-strip button, so
+    /// telemetry sees one canonical event regardless of source.
+    ToggleEditorOverlay,
 }
 
 /// Process-wide pending-action queue.
@@ -192,6 +202,11 @@ define_class!(
         fn save_calibration_action(&self, _sender: *mut AnyObject) {
             push(MenuAction::SaveCalibration);
         }
+
+        #[unsafe(method(toggleEditorOverlayAction:))]
+        fn toggle_editor_overlay_action(&self, _sender: *mut AnyObject) {
+            push(MenuAction::ToggleEditorOverlay);
+        }
     }
 );
 
@@ -224,6 +239,44 @@ fn menu_target_ref() -> &'static AnyObject {
     // SAFETY: the pointer was created by `leak_menu_target` above, is non-null,
     // and lives for the process lifetime.
     unsafe { &*(*addr as *const AnyObject) }
+}
+
+// ── View menu checkable state (007-T1.5) ────────────────────────────────────
+
+/// Raw pointer to the View menu's "Editor overlay on projector" item.
+///
+/// Unlike `MENU_TARGET_PTR` (one target object, reused across every install),
+/// `install_main_menu` builds a **fresh** `NSMenuItem` on every call, and
+/// `setMainMenu` releases the previous menu tree — so this must be an
+/// `AtomicUsize` overwritten on each install, not a `OnceLock` latched to the
+/// first one. `install_main_menu` is documented idempotent and its own tests
+/// call it repeatedly in-process; a `OnceLock` here would dangle after the
+/// second call. 0 = unset.
+static VIEW_OVERLAY_ITEM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Sync the View menu's checkmark to `checked`.
+///
+/// Called every `about_to_wait` tick from `app.rs` (alongside `drain_pending`)
+/// so the menu reflects `OutputState::show_editor_overlay` however it was
+/// last toggled — a menu click, the `O` key, or (pre-007) the show-day-strip
+/// button — without the menu needing its own copy of that state. A no-op
+/// before `install_main_menu` has run.
+pub fn set_editor_overlay_checked(checked: bool) {
+    let addr = VIEW_OVERLAY_ITEM.load(std::sync::atomic::Ordering::Relaxed);
+    if addr == 0 {
+        return;
+    }
+    // SAFETY: `addr` was produced by `Retained::as_ptr` on an item owned by
+    // the currently-installed main menu (re-stored on every
+    // `install_main_menu` call, so it never outlives the menu tree it points
+    // into); called from the main thread only (`about_to_wait` runs on the
+    // winit main-thread event loop).
+    let item: &NSMenuItem = unsafe { &*(addr as *const NSMenuItem) };
+    item.setState(if checked {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
 }
 
 // ── Public entry point ────────────────────────────────────────────────────────
@@ -425,6 +478,43 @@ pub fn install_main_menu(mtm: MainThreadMarker) {
         menu_bar.addItem(&edit_item);
     }
 
+    // ── View submenu ───────────────────────────────────────────────────────
+    // 007-T1.5: "Editor overlay on projector" — a checkable mirror of the `O`
+    // key / `Command::ToggleEditorOverlay`. Moved here from the perform bar
+    // (née show-day strip) per spec §3.2 and 006 §B7: a debug overlay toggle
+    // does not belong at the same visual weight as Blackout.
+    //
+    // No key equivalent is set on the item itself — `O` (no modifier) is
+    // already a plain keyboard binding read by the output-window key handler
+    // in `app.rs`; giving the menu item the same bare key equivalent would
+    // race that handler (AppKit's menu key-equivalent dispatch vs. winit's
+    // raw key events) and could double-toggle. The title names the shortcut
+    // instead, so the binding stays singly-owned by the keyboard handler.
+    {
+        let view_item = NSMenuItem::new(mtm);
+        let view_title = NSString::from_str("View");
+        view_item.setTitle(&view_title);
+        let view_submenu = NSMenu::new(mtm);
+        view_submenu.setTitle(&view_title);
+
+        let target: &AnyObject = menu_target_ref();
+
+        let item = NSMenuItem::new(mtm);
+        item.setTitle(&NSString::from_str("Editor overlay on projector (O)"));
+        unsafe {
+            item.setTarget(Some(target));
+            item.setAction(Some(sel!(toggleEditorOverlayAction:)));
+        }
+        view_submenu.addItem(&item);
+        VIEW_OVERLAY_ITEM.store(
+            Retained::as_ptr(&item) as usize,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+
+        view_item.setSubmenu(Some(&view_submenu));
+        menu_bar.addItem(&view_item);
+    }
+
     // ── Window submenu ─────────────────────────────────────────────────────
     // V31.4.4: register via `setWindowsMenu` so AppKit auto-populates
     // Minimise, Zoom, and Bring All to Front.
@@ -577,7 +667,7 @@ mod tests {
             }
         }
 
-        for expected in &["File", "Edit", "Window", "Help"] {
+        for expected in &["File", "Edit", "View", "Window", "Help"] {
             assert!(
                 submenu_titles.iter().any(|t| t == expected),
                 "main menu is missing a submenu titled {:?}; found: {:?}",
@@ -881,5 +971,69 @@ mod tests {
             drain_pending().is_empty(),
             "queue must be empty after drain"
         );
+    }
+
+    /// 007-T1.5 acceptance: the View submenu carries exactly the checkable
+    /// "Editor overlay on projector" item, and `set_editor_overlay_checked`
+    /// flips its `NSControlStateValue` both ways.
+    #[test]
+    fn view_menu_has_editor_overlay_item_and_syncs_checked_state() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+
+        install_main_menu(mtm);
+
+        let app = NSApplication::sharedApplication(mtm);
+        let main_menu = app
+            .mainMenu()
+            .expect("mainMenu must be Some after install_main_menu");
+
+        let count = main_menu.numberOfItems();
+        let mut view_submenu = None;
+        for i in 0..count {
+            if let Some(item) = main_menu.itemAtIndex(i) {
+                if let Some(submenu) = item.submenu() {
+                    if submenu.title().to_string() == "View" {
+                        view_submenu = Some(submenu);
+                        break;
+                    }
+                }
+            }
+        }
+        let view_submenu = view_submenu.expect("View submenu must exist after install_main_menu");
+
+        assert_eq!(
+            view_submenu.numberOfItems(),
+            1,
+            "View submenu must have exactly one item"
+        );
+        let item = view_submenu
+            .itemAtIndex(0)
+            .expect("View submenu's item must exist");
+        assert_eq!(item.title().to_string(), "Editor overlay on projector (O)");
+        // No key equivalent — see the install-time comment: a bare `O` here
+        // would race the output window's own unmodified `O` key handler.
+        assert_eq!(item.keyEquivalent().to_string(), "");
+
+        set_editor_overlay_checked(true);
+        assert_eq!(item.state(), NSControlStateValueOn);
+        set_editor_overlay_checked(false);
+        assert_eq!(item.state(), NSControlStateValueOff);
+    }
+
+    /// `set_editor_overlay_checked` must not panic before any menu has been
+    /// installed (the pointer is unset — 0 — until `install_main_menu` runs).
+    ///
+    /// This only exercises the pre-install path meaningfully when it runs
+    /// before any other test in this file has called `install_main_menu`;
+    /// nextest may interleave test ordering, so the assertion is on
+    /// no-panic, not on a specific counter value.
+    #[test]
+    fn set_editor_overlay_checked_is_a_no_op_call() {
+        // Whether or not another test has already installed the menu in
+        // this process, this must never panic.
+        set_editor_overlay_checked(true);
+        set_editor_overlay_checked(false);
     }
 }

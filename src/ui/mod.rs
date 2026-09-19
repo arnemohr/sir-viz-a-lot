@@ -41,7 +41,7 @@
 //! │ registry │  letterboxed output frame + overlays  │ registry, filtered │
 //! │ 200–280  │  fit_rect(avail, output, zoom, pan)   │ by Selection       │
 //! │          │                                       │ 340–440 / 36 rail  │
-//! ├ BOTTOM ── cue strip · audio bands · show-day strip ───────────────────┤
+//! ├ BOTTOM ── cue strip · audio bands · perform bar ──────────────────────┤
 //! ```
 //!
 //! The inspector is **always present** — collapsible to a 36 px rail, never
@@ -64,6 +64,7 @@ pub mod action;
 pub mod browser;
 pub mod cues;
 pub mod inspector;
+pub mod performbar;
 pub mod primitives;
 pub mod selection;
 pub mod shell;

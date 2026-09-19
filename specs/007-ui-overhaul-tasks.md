@@ -72,7 +72,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   zoom; output-frame label (name · W×H · Hz); mode-tinted frame; persistent banner using
   `mode_banner_copy`; selected geometry in accent, others ghosted 25 %; masks only
   drawn for selected layer unless in Mask mode. Accept: driven captures in each mode.
-- [ ] **007-T1.5 (S)** Perform bar: Blackout `DESTRUCTIVE`, 1.5× height, leftmost; Freeze,
+- [x] **007-T1.5 (S)** Perform bar: Blackout `DESTRUCTIVE`, 1.5× height, leftmost; Freeze,
   Test; ◀ GO ▶ (Space) wired to next-cue fire; meters (fps, DMX ●, audio bands mini);
   `Outlines` → native View menu item. Accept: capture; `Space` fires next cue.
 - [x] **007-T1.6 (S)** Cue model UX: `UiState.next_cue`, idle/next/live states in browser

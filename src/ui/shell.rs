@@ -19,7 +19,7 @@
 //! below produces the spec §3.2 layout:
 //!
 //! 1. top bar — full width, above everything;
-//! 2. bottom strips (show-day, audio bands, cue strip, cue detail) — full
+//! 2. bottom strips (perform bar, audio bands, cue strip, cue detail) — full
 //!    width, so the perform bar spans under the browser and inspector too;
 //! 3. browser (left) and inspector (right) — between the bars;
 //! 4. stage — whatever is left.
@@ -195,9 +195,10 @@ fn show_inspector_panel(ui: &mut Ui, cx: &mut SectionCx) {
     cx.ui_state.inspector_width = resp.response.rect.width();
 }
 
-/// Show-day strip, audio bands, cue strip. 007-T1.5 replaces the show-day
-/// strip with the perform bar; 007-T1.3 already moved cue detail into the
-/// inspector's `cue.rs`, so the bottom edge is three strips, not four.
+/// Perform bar, audio bands, cue strip. 007-T1.5 replaced the show-day strip
+/// with the perform bar (`ui::performbar`); 007-T1.3 already moved cue
+/// detail into the inspector's `cue.rs`, so the bottom edge is three strips,
+/// not four.
 fn show_bottom_strips(
     ui: &mut Ui,
     project: &mut Project,
@@ -207,13 +208,12 @@ fn show_bottom_strips(
     inputs: &ControlPanelInputs,
     actions: &mut Vec<UiAction>,
 ) {
-    egui::TopBottomPanel::bottom("rmap_show_day_strip")
+    egui::TopBottomPanel::bottom("rmap_perform_bar")
         .resizable(false)
+        .exact_height(crate::ui::performbar::BAR_HEIGHT)
         .show_inside(ui, |ui| {
-            if let Some(cmd) =
-                crate::windows::show_day_strip::show(ui, &inputs.output_state_snapshot)
-            {
-                actions.push(UiAction::EmitCommand(cmd));
+            if let Some(action) = crate::ui::performbar::show(ui, project, ui_state, inputs) {
+                actions.push(action);
             }
         });
 

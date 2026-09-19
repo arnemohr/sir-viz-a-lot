@@ -4958,7 +4958,7 @@ fn handle_editing_window_event(
                     // most recent frame's values without an extra indirection.
                     output_state_snapshot: {
                         use crate::test_patterns::TestPattern;
-                        use crate::windows::show_day_strip::OutputStateSnapshot;
+                        use crate::ui::performbar::OutputStateSnapshot;
                         OutputStateSnapshot {
                             blackout: state.output_state.blackout,
                             freeze: state.output_state.freeze,
@@ -6869,7 +6869,26 @@ impl ApplicationHandler for App {
                             }
                         }
                     }
+                    // 007-T1.5 — View > Editor overlay on projector.
+                    MenuAction::ToggleEditorOverlay => {
+                        if let Some(state) = self.state.editing_mut() {
+                            let _ = apply_command(state, Command::ToggleEditorOverlay);
+                        }
+                        // else: silently no-op when not in Editing, same as
+                        // every other menu action above.
+                    }
                 }
+            }
+
+            // Sync the View menu's checkmark to the live state after
+            // draining, so it reflects the outcome of *any* path that could
+            // have changed it this tick — a menu click just handled above,
+            // but also the `O` key or the perform-bar button, both of which
+            // go through `apply_command` outside this loop.
+            if let Some(state) = self.state.editing_mut() {
+                crate::macos::menu::set_editor_overlay_checked(
+                    state.output_state.show_editor_overlay,
+                );
             }
         }
 
