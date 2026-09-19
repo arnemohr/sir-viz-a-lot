@@ -329,12 +329,38 @@ pub struct ControlPanelInputs {
     pub texture_upload_dropped: u64,
     /// P5.9.1 — `true` when the DMX lighting thread sent packets within the
     /// last ~2 s. Drives the DMX activity LED in the diagnostics strip.
+    ///
+    /// 007-T2.4: also `true` for rig traffic — the top-bar Art-Net chip
+    /// (T1.1) and the perform-bar meter (T1.5) light up whether the packets
+    /// came from the Phase-5 fixture-group path or the rig.
     #[cfg(feature = "lighting")]
     pub dmx_active: bool,
-    /// P5.9.2 — Art-Net packets sent per second by the lighting thread.
+    /// P5.9.2 — Art-Net packets sent per second. 007-T2.4: the sum of the
+    /// Phase-5 lighting thread's rate and the rig's per-universe senders.
     /// Displayed as "DMX: N pkt/s" next to the activity LED.
     #[cfg(feature = "lighting")]
     pub dmx_packet_rate: u64,
+    /// 007-T2.4 — per-universe "last packet queued" timestamps for the rig's
+    /// Art-Net senders. 007-T2.7 reads this for the per-universe DMX meter;
+    /// entries never expire, so compare against
+    /// `crate::rig::runtime::ACTIVITY_WINDOW` when rendering.
+    ///
+    /// Consumed by 007-T2.7; `allow(dead_code)` until that lands (the bin
+    /// crate warns on a field only the lib re-exports).
+    #[cfg(feature = "lighting")]
+    #[allow(dead_code)]
+    pub dmx_universe_activity: std::collections::HashMap<u16, std::time::Instant>,
+    /// 007-T2.4 — the frame the rig simulator produced this tick: every
+    /// enabled fixture's pixel positions + colours, plus the packed DMX
+    /// universes Art-Net was handed. `None` before the first tick (or with
+    /// an empty rig). The stage overlay (007-T2.5) draws *this* — the
+    /// simulator and the wire never diverge. Cheap to carry: cloning the
+    /// `Arc` is a refcount bump, and dropping it at the end of the frame
+    /// lets the runtime recycle the buffers in place.
+    ///
+    /// Consumed by 007-T2.5; `allow(dead_code)` until that lands.
+    #[allow(dead_code)]
+    pub rig_frame: Option<std::sync::Arc<crate::rig::runtime::RigFrame>>,
     /// P6.4.1 — snapshot of the transport state for three-state tile rendering.
     /// `None` when transport is not yet initialised or in a non-Editing state.
     pub transport: Option<crate::transport::TransportState>,

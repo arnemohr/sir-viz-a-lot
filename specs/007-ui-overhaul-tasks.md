@@ -106,7 +106,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   (serpentine/progressive, origin corner, reverse), `build_rig_frames(rig, colors) ->
   Vec<UniverseFrame>` (colour order, 170-px universe rollover, conflicts report).
   Tests: 16×16 serpentine ordering, rollover at 512 ch, GRB swap.
-- [ ] **007-T2.4 (O)** Rig runtime in `app.rs`: per-frame `RigFrame` compute (effects →
+- [x] **007-T2.4 (O)** Rig runtime in `app.rs`: per-frame `RigFrame` compute (effects →
   colours → frames), cached for the stage; send to `LightingThread` for universes with a
   dest; blackout/go-live via `LightSubscriber`; DMX activity counter for meters. Accept:
   frame cost < 1 ms for 1000 px in release; `tests/artnet_blackout.rs` extended.

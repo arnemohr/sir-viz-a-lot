@@ -33,6 +33,7 @@
 pub mod color;
 pub mod effects;
 pub mod mapper;
+pub mod runtime;
 pub mod schema;
 
 // These items are public library API (used by the lib crate and future

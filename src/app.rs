@@ -508,6 +508,16 @@ struct EditingState {
     /// in the same frame as the corresponding visual state change.
     #[cfg(feature = "lighting")]
     light_subscribers: crate::lighting::subscriber::SubscriberList,
+    /// 007-T2.4 — the rig simulator. Ticked once per frame in the
+    /// output-window redraw (`tick_rig`); the stage reads the resulting
+    /// `RigFrame` through `ControlPanelInputs::rig_frame` and Art-Net sends
+    /// the same frame's packed universes. See `src/rig/runtime.rs`.
+    rig_runtime: crate::rig::runtime::RigRuntime,
+    /// 007-T2.4 — one background Art-Net sender per configured universe
+    /// destination. Created lazily on first send, dropped (and joined) when
+    /// no universe names that destination any more.
+    #[cfg(feature = "lighting")]
+    rig_artnet: crate::rig::runtime::RigArtNet,
     /// One RAII `SleepAssertion` (IOPMAssertion) per active output window,
     /// index-aligned with `outputs`. Prevents display sleep on every
     /// connected projector during a session. The entry at index `k` is
@@ -772,6 +782,62 @@ impl EditingState {
             }
             None => SideEffect::None,
         }
+    }
+
+    /// 007-T2.4 — simulate the rig for this frame and hand the result to
+    /// both consumers (spec §5.1: "the stage draws the pixels … Art-Net
+    /// sends the same frames").
+    ///
+    /// Called once per frame from the *output* window's `RedrawRequested`
+    /// (`output_idx == 0` only), which is the one surface that redraws at
+    /// full vsync — the control window is throttled to ~30 fps by
+    /// `control_redraw_skip`, and Art-Net must not halve with it. It runs
+    /// after that frame's `apply_command` drain, so the blackout flag read
+    /// here is the one the operator just pressed.
+    ///
+    /// Blackout is synced from `output_state.blackout` rather than pushed
+    /// through `LightSubscriber::on_blackout`: the subscriber list is only
+    /// populated at Go-live and would need a second owner of the runtime
+    /// (`Rc<RefCell<…>>`), while reading the flag covers *every* blackout
+    /// path (key, MIDI, OSC, perform bar) with the same in-frame timing.
+    fn tick_rig(&mut self) {
+        // The clock's `elapsed` is monotonic since project load — the
+        // `t_secs` the effects registry (007-T2.2) expects.
+        let t_secs = self.clock.elapsed().as_secs_f32();
+        let bpm = self.clock.bpm().max(1.0);
+        let beats = t_secs * bpm / 60.0;
+        // Bars are 4/4 here, matching `crate::clock::bar_index`.
+        let bands = if crate::modulators::audio::is_audio_active() {
+            let b = crate::modulators::audio::current_bands_snapshot();
+            // 8 log-spaced FFT bands → the low/mid/high/level shape
+            // `rig::effects::AudioBands` exposes (energy_gradient, sparkle).
+            let mean = |s: &[f32]| s.iter().sum::<f32>() / s.len() as f32;
+            Some(crate::rig::effects::AudioBands {
+                low: mean(&b[0..3]),
+                mid: mean(&b[3..6]),
+                high: mean(&b[6..8]),
+                level: mean(&b[..]),
+            })
+        } else {
+            None
+        };
+        let input = crate::rig::effects::EffectInput {
+            t_secs,
+            beat_phase: beats.fract(),
+            bar_phase: (beats / 4.0).fract(),
+            bpm,
+            audio: bands.as_ref(),
+            // Per-fixture seeding happens inside `RigRuntime::tick`.
+            seed: 0,
+        };
+
+        self.rig_runtime.set_blackout(self.output_state.blackout);
+        let frame = self.rig_runtime.tick(&self.project.rig, &input);
+        #[cfg(feature = "lighting")]
+        self.rig_artnet
+            .send(&self.project.rig, &frame.report.frames);
+        #[cfg(not(feature = "lighting"))]
+        let _ = frame;
     }
 }
 
@@ -2373,6 +2439,10 @@ fn assemble_editing_state(
         lighting_tx: None,
         #[cfg(feature = "lighting")]
         light_subscribers: crate::lighting::subscriber::SubscriberList::default(),
+        // 007-T2.4 — empty simulator; the first `tick_rig` fills it.
+        rig_runtime: crate::rig::runtime::RigRuntime::new(),
+        #[cfg(feature = "lighting")]
+        rig_artnet: crate::rig::runtime::RigArtNet::new(),
         _sleep_assertions: output.sleep_assertions,
         project_file_path,
         crossfade: None,
@@ -5013,7 +5083,9 @@ fn handle_editing_window_event(
                         .lighting_thread
                         .as_ref()
                         .map(|t| t.dmx_active.load(std::sync::atomic::Ordering::Relaxed))
-                        .unwrap_or(false),
+                        .unwrap_or(false)
+                        // 007-T2.4 — rig traffic counts as DMX activity too.
+                        || state.rig_artnet.active(),
                     #[cfg(feature = "lighting")]
                     dmx_packet_rate: state
                         .lighting_thread
@@ -5022,7 +5094,19 @@ fn handle_editing_window_event(
                             t.packet_count_per_sec
                                 .load(std::sync::atomic::Ordering::Relaxed)
                         })
-                        .unwrap_or(0),
+                        .unwrap_or(0)
+                        // 007-T2.4 — rig universes send through their own
+                        // per-destination threads; fold their rate in so the
+                        // meter reads total Art-Net traffic.
+                        + state.rig_artnet.packet_rate(),
+                    // 007-T2.4 — per-universe rig activity for T2.7's meter.
+                    // Small map (one entry per sending universe); cloned
+                    // rather than borrowed so the UI never holds a borrow
+                    // into `EditingState`.
+                    #[cfg(feature = "lighting")]
+                    dmx_universe_activity: state.rig_artnet.activity().clone(),
+                    // 007-T2.4 — the frame the stage overlay draws.
+                    rig_frame: state.rig_runtime.last_arc(),
                     // P6.4.1 — transport state snapshot for 3-state cue tile rendering.
                     transport: Some(state.transport.clone()),
                 };
@@ -5870,6 +5954,14 @@ fn handle_editing_window_event(
                 if t >= 1.0 {
                     state.crossfade = None;
                 }
+            }
+
+            // 007-T2.4 — simulate the rig once per frame, after the command
+            // drain (so Blackout lands in this frame) and before the render.
+            // Output 0 only: this arm runs once per output window and the
+            // rig is global, not per-projector.
+            if output_idx == 0 {
+                state.tick_rig();
             }
 
             // Render-order priority per spec §3.6 / T-M2-09:
