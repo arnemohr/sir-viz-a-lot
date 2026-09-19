@@ -110,7 +110,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   colours → frames), cached for the stage; send to `LightingThread` for universes with a
   dest; blackout/go-live via `LightSubscriber`; DMX activity counter for meters. Accept:
   frame cost < 1 ms for 1000 px in release; `tests/artnet_blackout.rs` extended.
-- [ ] **007-T2.5 (S)** Rig stage overlay `ui/stage/rig.rs`: draw fixtures at placement with
+- [x] **007-T2.5 (S)** Rig stage overlay `ui/stage/rig.rs`: draw fixtures at placement with
   live colours (pixels as rounded rects, panels as grids); select on click; drag move,
   corner scale, ⌥ rotate, arrow nudge, edge snap; new fixtures spawn selected at centre
   with Rainbow. Accept: driven capture with strip + panel visibly animating.

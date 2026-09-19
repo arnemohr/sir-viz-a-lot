@@ -1208,7 +1208,14 @@ pub fn mode_banner_copy(mode: EditMode, has_layer_selected: bool) -> &'static st
                 "Select a layer first."
             }
         }
-        EditMode::Rig => "Rig mode \u{2014} click a fixture to patch \u{00B7} arrows nudge",
+        // 007-T2.5 — extended with the stage overlay's drag/scale/rotate
+        // grammar (spec §5.3): drag body to move, a corner handle to
+        // scale, ⌥-drag or the rotation handle to rotate; Shift constrains
+        // each (keep-aspect on scale, 15° snap on rotate) the same way it
+        // does everywhere else in the workspace.
+        EditMode::Rig => {
+            "Rig mode \u{2014} drag to move \u{00B7} corner to scale \u{00B7} \u{2325}-drag to rotate \u{00B7} \u{21e7} constrains \u{00B7} arrows nudge \u{00B7} right-click to add"
+        }
         EditMode::Inspect => "Click anything to inspect.",
     }
 }

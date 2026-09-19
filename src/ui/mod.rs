@@ -176,8 +176,15 @@ pub struct UiState {
     /// reads this to zero a universe's frame before sending; purely
     /// session state, never serialised.
     pub universe_blackout: std::collections::HashSet<u16>,
+    /// 007-T2.5 — "show rig pixels in Build" (View menu, spec §5.3: "the
+    /// operator always sees where the LEDs are"). `true` by default so a
+    /// project with a rig is legible without hunting for the toggle; the
+    /// rig stage overlay paints fixtures dimmed 40% outside Rig mode / a
+    /// fixture selection when this is set, and not at all when it isn't.
+    /// The View-menu checkbox itself lands with the rest of that menu.
+    pub show_rig_in_build: bool,
 
-    // ── Stage nudge (007-T3.3) ───────────────────────────────────────
+    // ── Stage nudge (007-T3.3) ─────────────────────────────────────────
     /// In-flight arrow-key nudge burst on the stage, for coalescing
     /// consecutive presses on the same warp corner / mask vertex into one
     /// undo step. See `ui::stage`'s `handle_corner_nudge`. `None` when no
@@ -204,6 +211,7 @@ impl Default for UiState {
             last_inspector_selection: Selection::None,
             identify: None,
             universe_blackout: std::collections::HashSet::new(),
+            show_rig_in_build: true,
             nudge_session: None,
         }
     }

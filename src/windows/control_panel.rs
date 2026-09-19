@@ -358,8 +358,7 @@ pub struct ControlPanelInputs {
     /// `Arc` is a refcount bump, and dropping it at the end of the frame
     /// lets the runtime recycle the buffers in place.
     ///
-    /// Consumed by 007-T2.5; `allow(dead_code)` until that lands.
-    #[allow(dead_code)]
+    /// Consumed by 007-T2.5's rig stage overlay (`ui::stage::rig`).
     pub rig_frame: Option<std::sync::Arc<crate::rig::runtime::RigFrame>>,
     /// P6.4.1 — snapshot of the transport state for three-state tile rendering.
     /// `None` when transport is not yet initialised or in a non-Editing state.

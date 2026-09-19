@@ -20,6 +20,7 @@
 //! interaction) is a new file plus one line — the shell never learns about it.
 
 pub mod overlay;
+pub mod rig;
 
 use egui::{Pos2, Rect, Vec2};
 
@@ -38,6 +39,10 @@ pub fn overlays() -> Vec<Box<dyn StageOverlay>> {
         Box::new(overlay::MaskOverlay),
         Box::new(overlay::WarpGrid),
         Box::new(overlay::SceneInput),
+        // 007-T2.5 — registered last so it is offered input *first*: in Rig
+        // mode a fixture hit-test must win over `SceneInput`'s layer-body
+        // drag. Painted last too, so live pixels sit on top of the scene.
+        Box::new(rig::RigOverlay),
     ]
 }
 
@@ -198,6 +203,7 @@ pub fn show_stage(ui: &mut egui::Ui, cx: &mut SectionCx, texture: Option<egui::T
     // Overlays: paint bottom-up, then offer input top-down.
     let mut overlays = overlays();
     {
+        let identify = crate::ui::identify_active(cx.ui_state, std::time::Instant::now());
         let stage_cx = StageCx {
             project: cx.project,
             scene: cx.scene,
@@ -205,6 +211,10 @@ pub fn show_stage(ui: &mut egui::Ui, cx: &mut SectionCx, texture: Option<egui::T
             mode: cx.scene.mode,
             zoom: cx.ui_state.zoom,
             pan: cx.ui_state.pan,
+            rig_frame: cx.inputs.rig_frame.clone(),
+            identify,
+            universe_blackout: &cx.ui_state.universe_blackout,
+            show_rig_in_build: cx.ui_state.show_rig_in_build,
         };
         for ov in overlays.iter() {
             if ov.active(stage_cx.mode, &stage_cx.selection) {
@@ -374,6 +384,10 @@ fn nudge_value(
             .mask_polygon
             .get(vertex)
             .copied(),
+        // 007-T2.5 — a selected fixture nudges its placement centre; see
+        // `handle_corner_nudge`'s `Selection::Fixture` arm for the delta
+        // (a stage-normalized fraction, not an output-px conversion).
+        crate::ui::Selection::Fixture(id) => project.rig_fixture(id).map(|f| f.placement.pos),
         _ => None,
     }
 }
@@ -411,6 +425,11 @@ fn set_nudge_value(
                 *p = [value[0].clamp(0.0, 1.0), value[1].clamp(0.0, 1.0)];
             }
         }
+        crate::ui::Selection::Fixture(id) => {
+            if let Some(f) = project.rig_fixture_mut(id) {
+                f.placement.pos = value;
+            }
+        }
         _ => {}
     }
 }
@@ -444,6 +463,26 @@ fn finalize_nudge(cx: &mut SectionCx) {
         crate::ui::Selection::MaskVertex { layer, vertex } => cx
             .project
             .set_layer_mask_vertex_mutation(layer, vertex, new),
+        crate::ui::Selection::Fixture(id) => {
+            // `set_nudge_value` above already reverted the live position to
+            // `session.old`, so `rig_fixture(id)` now holds the pre-burst
+            // placement — clone it and swap in the burst's final `new`
+            // position, matching `SetFixturePlacement`'s whole-struct
+            // Reverse (rule 1: variant/struct replacements snapshot the
+            // full old value, not just the field that moved).
+            let Some(old_placement) = cx.project.rig_fixture(id).map(|f| f.placement.clone())
+            else {
+                return;
+            };
+            let new_placement = crate::rig::schema::Placement {
+                pos: new,
+                ..old_placement
+            };
+            match cx.project.set_fixture_placement_mutation(id, new_placement) {
+                Some(m) => m,
+                None => return,
+            }
+        }
         _ => return,
     };
     cx.push_mutation(m);
@@ -485,7 +524,9 @@ fn handle_corner_nudge(ui: &egui::Ui, cx: &mut SectionCx) {
     let selection = cx.scene.selected;
     if !matches!(
         selection,
-        crate::ui::Selection::WarpCorner { .. } | crate::ui::Selection::MaskVertex { .. }
+        crate::ui::Selection::WarpCorner { .. }
+            | crate::ui::Selection::MaskVertex { .. }
+            | crate::ui::Selection::Fixture(_)
     ) {
         return;
     }
@@ -519,11 +560,26 @@ fn handle_corner_nudge(ui: &egui::Ui, cx: &mut SectionCx) {
     let Some(current) = nudge_value(cx.project, selection) else {
         return;
     };
-    let output = cx
-        .project
-        .output_resolution
-        .unwrap_or(cx.inputs.output_size);
-    let delta = nudge_delta(key, shift, output);
+    // 007-T2.5 — a fixture's placement is stage-normalised already (no
+    // output-resolution conversion the way a warp corner needs); nudge it
+    // by a flat 1% of the stage (5% with Shift) rather than `nudge_delta`'s
+    // output-px math.
+    let delta = if matches!(selection, crate::ui::Selection::Fixture(_)) {
+        let step = if shift { 0.05 } else { 0.01 };
+        match key {
+            egui::Key::ArrowLeft => [-step, 0.0],
+            egui::Key::ArrowRight => [step, 0.0],
+            egui::Key::ArrowUp => [0.0, -step],
+            egui::Key::ArrowDown => [0.0, step],
+            _ => [0.0, 0.0],
+        }
+    } else {
+        let output = cx
+            .project
+            .output_resolution
+            .unwrap_or(cx.inputs.output_size);
+        nudge_delta(key, shift, output)
+    };
     let new = [current[0] + delta[0], current[1] + delta[1]];
 
     let old = match cx.ui_state.nudge_session.as_ref() {

@@ -34,6 +34,24 @@ pub struct StageCx<'a> {
     pub zoom: f32,
     #[allow(dead_code)]
     pub pan: egui::Vec2,
+    /// 007-T2.5 — this frame's live rig simulation (`ControlPanelInputs::rig_frame`),
+    /// cloned once per frame (a refcount bump) so the rig overlay's paint
+    /// pass can read it without threading `ControlPanelInputs` through
+    /// `StageCx` wholesale. `None` before the first `RigRuntime::tick` or
+    /// with an empty rig.
+    pub rig_frame: Option<std::sync::Arc<crate::rig::runtime::RigFrame>>,
+    /// 007-T2.6/T2.5 — the fixture mid-"Identify"-flash this frame, if any
+    /// (already resolved through [`crate::ui::identify_active`] so the
+    /// overlay doesn't need a wall-clock read of its own).
+    pub identify: Option<crate::rig::schema::RigFixtureId>,
+    /// 007-T2.6/T2.5 — universes the operator has toggled to blackout from
+    /// the Universe inspector section; the rig overlay paints their
+    /// fixtures' pixels black regardless of the simulated colour.
+    pub universe_blackout: &'a std::collections::HashSet<u16>,
+    /// 007-T2.5 — "show rig pixels in Build" toggle (`UiState::show_rig_in_build`).
+    /// When `false`, the rig overlay paints nothing outside Rig mode /
+    /// a fixture selection.
+    pub show_rig_in_build: bool,
 }
 
 /// One drawable / grabbable layer of the stage.
