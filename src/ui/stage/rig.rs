@@ -344,22 +344,13 @@ impl StageOverlay for RigOverlay {
     }
 
     fn input(&mut self, resp: &Response, frame: Rect, cx: &mut SectionCx) -> bool {
-        // `Delete`/`⌫` on a selected fixture works regardless of the
-        // current mode — a fixture only stays selected while Rig mode is
-        // current (`Selection::implies_mode`), except for the deliberate
-        // "switch mode, keep selection" gesture the `V`/`W`/`M` mode pills
-        // allow, and the spec asks for delete to keep working there too.
-        if let Selection::Fixture(id) = cx.scene.selected {
-            let delete_pressed = resp
-                .ctx
-                .input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
-            if delete_pressed && !resp.ctx.egui_wants_keyboard_input() {
-                let m = cx.project.remove_rig_fixture_mutation(id);
-                cx.push_mutation(m);
-                cx.select(Selection::None);
-                return true;
-            }
-        }
+        // 007-T1.10 — `Delete`/`⌫` on a selected fixture used to be read
+        // here directly. It's now `ui::keymap::KeyAction::DeleteSelection`
+        // (gated on `When::Deletable`, which a `Selection::Fixture` satisfies
+        // regardless of `EditMode` — same "works wherever the selection
+        // survives" rule this used to implement locally), resolved and
+        // applied once, centrally, in `ui::shell::apply_key_action` before
+        // any overlay's `input` runs this frame.
 
         if cx.scene.mode != EditMode::Rig {
             return false;

@@ -134,10 +134,14 @@ pub fn show_stage(ui: &mut egui::Ui, cx: &mut SectionCx, texture: Option<egui::T
     let (resp, painter) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
     let outer = resp.rect;
 
-    // View-navigation chords: ⌘0 fit, ⌘=/⌘- zoom, ⌘+wheel zoom about the
-    // cursor, space-drag / middle-drag pan. T1.10 centralises the whole
-    // window's keymap into one table; this is the stage's slice of it,
-    // kept local here because nothing else reads these chords yet.
+    // Continuous stage gestures that aren't discrete keyboard chords, so
+    // they stay outside `ui::keymap`'s table: ⌘+wheel zoom about the
+    // cursor (needs this frame's cursor position to compute a compensating
+    // pan) and space-drag / middle-drag pan (needs `resp`/`outer`, and is a
+    // held-key + mouse-drag gesture, not a keypress). `⌘0`/`⌘=`/`⌘-` and the
+    // arrow-key nudge moved to `ui::keymap`'s table (007-T1.10) — resolved
+    // and applied once, centrally, in `ui::shell::apply_key_action` before
+    // this function ever runs.
     let panning = handle_stage_view_input(ui, cx, &resp, outer);
 
     let frame = fit_rect(
@@ -248,32 +252,29 @@ pub fn show_stage(ui: &mut egui::Ui, cx: &mut SectionCx, texture: Option<egui::T
         }
     }
 
-    // Esc on the stage drops the selection and any in-flight drag. The full
-    // escalation ladder (learn → selection → mode) lives in
-    // `scene_editor::escape_action` and is driven from `app.rs` (007-T0.2).
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        cx.scene.selected = crate::ui::Selection::None;
-        cx.scene.drag = None;
-        cx.selection = crate::ui::Selection::None;
-    }
+    // 007-T1.10 — `Escape` used to be read here (clear selection only, no
+    // ladder). The full escalation ladder (cancel draw → cancel learn →
+    // clear selection → leave mode; `scene_editor::escape_action`) now runs
+    // once, centrally, from `ui::shell::apply_key_action`, driven by
+    // `ui::keymap::dispatch_egui` at the top of `shell::show` — so the
+    // control window's `Escape` finally matches the output window's
+    // (`app.rs`) instead of being a strictly weaker "just deselect".
 
     ui.add_space(theme::SP_1);
     paint_stage_banner(ui, cx);
 }
 
-/// View-navigation chords for the stage (spec §3.2: "`⌘0` fit, `⌘=`/`⌘-`
-/// zoom"; §B3: "no zoom / fit; dragging a mask vertex at 1280 px control-
-/// window width on a 4K target is 3 output px per screen px").
+/// Continuous stage-view gestures (spec §3.2 / §B3) that stay outside
+/// `ui::keymap`'s table of discrete chords: `⌘`+wheel zoom-about-cursor and
+/// space-drag / middle-drag pan. Both need this frame's pointer position
+/// (zoom-about-cursor solves for a compensating pan; pan itself is a
+/// held-key + mouse-drag, not a keypress `resolve` could ever see).
 ///
-/// `⌘0` / `⌘=` / `⌘-` are queued as [`UiAction`]s (drained by `app.rs`,
-/// consistent with every other session-scoped request) since they're
-/// discrete, one-shot changes. `⌘`+wheel zoom-about-cursor and the
-/// space-drag / middle-drag pan write `cx.ui_state` directly instead: both
-/// need this frame's pointer position to compute a *compensating* pan
-/// alongside the zoom change, which doesn't fit `UiAction::ZoomStage`'s
-/// single-factor shape, and queuing a continuous per-frame gesture through
-/// the one-action-per-frame drain would fight anything else emitted the
-/// same frame.
+/// `⌘0`/`⌘=`/`⌘-` (fit / zoom in / zoom out), `⌘⌫` (reset the selected warp
+/// corner) and the arrow-key nudge used to live here too (007-T3.3); T1.10
+/// moved them into `ui::keymap`'s table, resolved and applied once, up front,
+/// in `ui::shell::apply_key_action` — before this function, or anything else
+/// this frame, ever runs.
 ///
 /// Returns `true` when a pan gesture (space-drag or middle-drag) consumed
 /// this frame's drag, so the caller skips offering it to the scene-input
@@ -285,60 +286,14 @@ fn handle_stage_view_input(
     resp: &egui::Response,
     outer: Rect,
 ) -> bool {
-    let (mac_cmd, fit, zoom_in, zoom_out, space_down, scroll_y, cursor) = ui.input(|i| {
+    let (mac_cmd, space_down, scroll_y, cursor) = ui.input(|i| {
         (
             i.modifiers.mac_cmd,
-            i.key_pressed(egui::Key::Num0),
-            i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus),
-            i.key_pressed(egui::Key::Minus),
             i.key_down(egui::Key::Space),
             i.smooth_scroll_delta.y,
             i.pointer.hover_pos(),
         )
     });
-
-    if mac_cmd && fit {
-        cx.act(crate::ui::UiAction::FitStage);
-    } else if mac_cmd && zoom_in {
-        cx.act(crate::ui::UiAction::ZoomStage(1.25));
-    } else if mac_cmd && zoom_out {
-        cx.act(crate::ui::UiAction::ZoomStage(0.8));
-    }
-
-    // 007-T3.3 — `⌘⌫` resets the selected warp corner to its identity
-    // position. Same math as the Geometry section's "Reset corner" button
-    // (`geometry::corner_reset_target`, shared so the two gestures can
-    // never disagree); gated on `mac_cmd` alongside the other stage chords
-    // above rather than plain Backspace, which egui text fields already own.
-    if mac_cmd && ui.input(|i| i.key_pressed(egui::Key::Backspace)) {
-        if let crate::ui::Selection::WarpCorner {
-            layer,
-            corner: (r, c),
-        } = cx.selection
-        {
-            if let Some(l) = cx.project.layers.get(layer) {
-                let target = crate::ui::inspector::geometry::corner_reset_target(
-                    l.warp.rows,
-                    l.warp.cols,
-                    r,
-                    c,
-                );
-                let m = cx
-                    .project
-                    .set_layer_warp_corner_mutation(layer, r, c, target);
-                cx.push_mutation(m);
-            }
-        }
-    }
-
-    // 007-T3.3 — arrow-key nudge for the selected warp corner / mask
-    // vertex. T1.10 will centralise all keyboard handling into one table;
-    // this is the interim per-object home the drag code above already
-    // establishes the pattern for. The keyboard-focus gate lives *inside*
-    // `handle_corner_nudge` (around the arrow-key read only) so a
-    // coalescing burst still flushes on schedule even if focus moves to a
-    // text field mid-pause.
-    handle_corner_nudge(ui, cx);
 
     // ⌘+wheel zooms about the cursor: solve for the pan that keeps the
     // content point under the pointer fixed on screen as zoom changes.
@@ -573,8 +528,21 @@ fn finalize_nudge(cx: &mut SectionCx) {
 /// value it had before the burst's first press, and when the last press
 /// landed; [`finalize_nudge`] commits it once the burst ends (a different
 /// selection, or the coalescing window elapsing).
-fn handle_corner_nudge(ui: &egui::Ui, cx: &mut SectionCx) {
-    use crate::windows::scene_editor::{nudge_delta, should_coalesce_nudge};
+/// 007-T1.10: `arrow` is the direction+big-step pair `ui::keymap::resolve`
+/// already decided (`KeyAction::Nudge`), resolved and consumed once at the
+/// top of `shell::show` — this function no longer reads keys or checks
+/// `egui_wants_keyboard_input` itself (both are `ui::keymap::When::Nudgeable`
+/// / `KeyCtx::text_focus`'s job now, evaluated *before* this ever runs).
+/// It keeps exactly the coalescing/target-tracking state machine 007-T3.3
+/// built, so the call site is the only thing that changed: `ui::shell`
+/// (Build workspace) instead of `handle_stage_view_input` (still per-frame,
+/// still needed even on an idle frame to flush a burst whose coalescing
+/// window elapsed — see the `should_coalesce_nudge` check below).
+pub(crate) fn handle_corner_nudge(
+    cx: &mut SectionCx,
+    arrow: Option<(crate::ui::keymap::Dir, bool)>,
+) {
+    use crate::windows::scene_editor::should_coalesce_nudge;
 
     // Flush a pending burst whose coalescing window has already elapsed,
     // even if nothing is pressed this frame — otherwise a burst that ends
@@ -587,11 +555,9 @@ fn handle_corner_nudge(ui: &egui::Ui, cx: &mut SectionCx) {
         }
     }
 
-    // Text fields / DragValues own arrow keys for cursor movement and
-    // increment/decrement; never steal them while one has focus.
-    if ui.ctx().egui_wants_keyboard_input() {
+    let Some((dir, shift)) = arrow else {
         return;
-    }
+    };
 
     let selection = cx.scene.selected;
     if !matches!(
@@ -603,21 +569,6 @@ fn handle_corner_nudge(ui: &egui::Ui, cx: &mut SectionCx) {
     ) {
         return;
     }
-
-    let (arrow, shift) = ui.input(|i| {
-        let arrow = [
-            egui::Key::ArrowLeft,
-            egui::Key::ArrowRight,
-            egui::Key::ArrowUp,
-            egui::Key::ArrowDown,
-        ]
-        .into_iter()
-        .find(|k| i.key_pressed(*k));
-        (arrow, i.modifiers.shift)
-    });
-    let Some(key) = arrow else {
-        return;
-    };
 
     // A different object than the in-flight session: commit the old one
     // first — never silently merge two corners' deltas into one mutation.
@@ -639,19 +590,18 @@ fn handle_corner_nudge(ui: &egui::Ui, cx: &mut SectionCx) {
     // output-px math.
     let delta = if matches!(selection, crate::ui::Selection::Fixture(_)) {
         let step = if shift { 0.05 } else { 0.01 };
-        match key {
-            egui::Key::ArrowLeft => [-step, 0.0],
-            egui::Key::ArrowRight => [step, 0.0],
-            egui::Key::ArrowUp => [0.0, -step],
-            egui::Key::ArrowDown => [0.0, step],
-            _ => [0.0, 0.0],
+        match dir {
+            crate::ui::keymap::Dir::Left => [-step, 0.0],
+            crate::ui::keymap::Dir::Right => [step, 0.0],
+            crate::ui::keymap::Dir::Up => [0.0, -step],
+            crate::ui::keymap::Dir::Down => [0.0, step],
         }
     } else {
         let output = cx
             .project
             .output_resolution
             .unwrap_or(cx.inputs.output_size);
-        nudge_delta(key, shift, output)
+        crate::windows::scene_editor::nudge_delta(dir_to_egui_key(dir), shift, output)
     };
     let new = [current[0] + delta[0], current[1] + delta[1]];
 
@@ -665,6 +615,18 @@ fn handle_corner_nudge(ui: &egui::Ui, cx: &mut SectionCx) {
         old,
     });
     set_nudge_value(cx.project, selection, new);
+}
+
+/// `nudge_delta` (`windows/scene_editor.rs`, untouched by this task —
+/// shared-file rule) still takes an `egui::Key`; this is the one-line
+/// adapter so `ui::keymap::Dir` doesn't need its own copy of that function.
+fn dir_to_egui_key(dir: crate::ui::keymap::Dir) -> egui::Key {
+    match dir {
+        crate::ui::keymap::Dir::Left => egui::Key::ArrowLeft,
+        crate::ui::keymap::Dir::Right => egui::Key::ArrowRight,
+        crate::ui::keymap::Dir::Up => egui::Key::ArrowUp,
+        crate::ui::keymap::Dir::Down => egui::Key::ArrowDown,
+    }
 }
 
 /// A tab in the frame's top-left corner: `<output name> · W×H` — the answer

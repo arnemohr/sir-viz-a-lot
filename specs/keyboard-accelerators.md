@@ -1,108 +1,177 @@
 # rmap keyboard accelerator audit
 
-**Task:** T4.18  
-**Status:** Documentation only — do not change behaviour.
+**Task:** T4.18 (original audit), superseded by 007-T1.10 (unification).
+**Status:** The table below is *generated* from `src/ui/keymap.rs`'s
+`BINDINGS` array — do not hand-edit the block between the markers. Run
 
-This document lists every keyboard binding wired in rmap, the command it
-triggers, and the file + line where the dispatch originates. It was produced
-by reading the source directly; it does not invent bindings.
+```
+cargo test --bin rmap ui::keymap::tests::regenerate_keyboard_accelerators_doc -- --ignored
+```
 
----
+after changing `BINDINGS`, then commit the result.
+`ui::keymap::tests::keyboard_doc_matches_table` fails CI if this file drifts
+from the table.
 
-## Plain-letter bindings (no modifier required)
+## One table, two windows
 
-Dispatched from the output-window `WindowEvent::KeyboardInput` handler in
-`handle_editing_window_event` (`src/app.rs:3402`). All use `physical_key`
-(layout-independent key codes), so the position on the keyboard is fixed
-regardless of the operator's locale.
+Before 007-T1.10, keys were read in seven-plus places — `app.rs`'s output-
+window `KeyboardInput` arm, `controls/keyboard.rs`, `ui/shell.rs`,
+`ui/stage/mod.rs`, `ui/performbar.rs`, `ui/stage/rig.rs`,
+`ui/browser/layers.rs` — each with its own idea of when a chord fires. Now
+there is exactly one: `src/ui/keymap.rs`'s `BINDINGS`, resolved by the pure
+`resolve(KeyInput, &KeyCtx) -> Option<KeyAction>`. Both windows build a
+`KeyInput` from whatever they natively receive and call it:
 
-| Key | Command | Effect |
-|-----|---------|--------|
-| `B` | `Command::Blackout` | Toggle projector black. Source: `src/app.rs:3404` |
-| `F` | `Command::Freeze` | Hold current frame on projector. Source: `src/app.rs:3409` |
-| `T` | `Command::CycleTestPattern` | Cycle through test patterns. Source: `src/app.rs:3412` |
-| `O` | `Command::ToggleEditorOverlay` | Toggle warp/mask handles on projector. Source: `src/app.rs:3415` |
-| `L` | `EditingTransition::{Enter,Exit}GoLive` | Toggle GoLive (fullscreen on projector). PCleanup.7.5 — peers to the UI "Go live" / "Stop" buttons. Routed outside `apply_command` because the AppState swap happens one level up in `App::window_event` via mem::replace. |
-| `Escape` | `scene_editor::escape_action` ladder | Cancel MIDI-learn → deselect → back to Layer mode. Never quits the app. 007-T0.2. Source: `src/app.rs:5401`, `src/windows/scene_editor.rs` |
+- **Control window** (`ui/shell.rs::show`) — `keymap::dispatch_egui` runs
+  once, at the very top of the frame, *before* the top bar, perform bar or
+  stage render. It consumes every matched key off the egui `Context` before
+  any widget can react to it — see "the focused-button bug" below for why
+  order (not just consumption) matters — and returns the resolved
+  `KeyAction`s for `apply_key_action` to carry out.
+- **Output window** (`app.rs`'s `KeyboardInput` arm) — `keymap::resolve_winit`
+  resolves the same table against the raw winit key + modifiers, and
+  `apply_output_window_key_action` carries it out against `EditingState`
+  directly (no egui surface to consume from).
 
-### Scene recall (output-window focus)
+So "does `B` blackout" has exactly one answer regardless of which window has
+OS focus.
 
-Dispatched via `KeyboardSource::push_winit_key` (`src/controls/keyboard.rs:37`)
-which is polled each frame by `InputState`. The key events are buffered and
-drained on the next poll cycle.
+**`Escape` never quits.** It is the one binding scoped `Always`: cancel an
+in-progress mask draw → cancel MIDI-learn → clear the selection → leave a
+non-Layer mode → do nothing (`windows/scene_editor.rs::escape_action`, the
+same ladder for both windows now — the control window used to only clear the
+selection). Quit is `⌘Q`, via the OS app menu only.
 
-| Keys | Command | Effect |
-|------|---------|--------|
-| `1`–`9` | `Command::SceneRecall(0..8)` | Recall scene slot 0–8 (zero-indexed). Source: `src/controls/keyboard.rs:42–50` |
-| `Space` | `Command::TapTempo` | Tap tempo for BPM-linked modulators. Source: `src/controls/keyboard.rs:39` |
+## The focused-button bug (found by T2.5, generalised by T3.2)
 
----
+egui 0.34 converts `Space`/`Enter` on a **focused** click widget into a
+synthetic click (`context.rs` ~1404). A widget keeps focus after being
+clicked, so clicking the `Rig` mode pill and then pressing `Space` to fire
+GO also "clicked" the pill, flipping the mode back to whatever `Space`'s
+target button happened to be. T3.2 hit the same thing with `Enter`: closing
+a mask-draw polygon re-triggered the top bar's last-focused Undo button.
 
-## Cmd-modified accelerators (v3 feature, output-window focus)
+Fixed two ways, and either alone is not enough: (1) `dispatch_egui` consumes
+a matched key before any widget renders this frame, and (2) every top-bar /
+perform-bar button and the mode pills call `response.surrender_focus()`
+right after `.clicked()`, so nothing stays focused to hijack the *next*
+`Space`/`Enter` a binding doesn't happen to claim that frame.
 
-Wired in the same `KeyboardInput` arm as the plain-letter bindings. Only
-dispatched when `state.modifiers.super_key()` (macOS Cmd) or
-`state.modifiers.control_key()` (Linux/Windows Ctrl) is also held.
-`state.modifiers` is updated by `WindowEvent::ModifiersChanged`
-(`src/app.rs:3390`).
+## What's *not* unified, on purpose
 
-| Chord | Command | Effect | Source |
-|-------|---------|--------|--------|
-| `Cmd-Z` | `undo_stack.undo()` | Undo last mutation. | `src/app.rs:3418–3458` |
-| `Cmd-Shift-Z` | `undo_stack.redo()` | Redo last undone mutation. | `src/app.rs:3418–3458` |
+- **`Space` in the output window** still means `Command::TapTempo`
+  (`controls/keyboard.rs`), which doubles as `CueGo` when
+  `TransportState::armed_cue` is set (P6.4.2) — an older "what fires next"
+  pointer than `UiState.next_cue` (007-T1.6). `resolve_winit` does resolve
+  plain `Space` to `KeyAction::FireNextCue` there too, but
+  `apply_output_window_key_action` declines it unconditionally, falling
+  back to the legacy TapTempo/CueGo path — picking one of the two live
+  cue-pointer systems silently is a product decision, not a keyboard-
+  plumbing one. The control window's `Space` (this table, via the perform
+  bar) already fires `next_cue`.
+- **Arrows / `Delete` / `⌫` / `Enter` from the output window** fall back to
+  their pre-007-T1.10 meaning (`ArrowRight`/`ArrowLeft`/`Backspace` →
+  `CueArmNext`/`CueArmPrev`/`CueBackStep`, `controls/keyboard.rs`) whenever
+  `KeyAction::Nudge` / `DeleteSelection` / `ResetCorner` / `ConfirmDraw`
+  would otherwise apply — the output window shows the live projector feed,
+  not the control window's stage handles, so nudging/deleting/confirming a
+  draw with nothing to see it happen to is not a real workflow from there.
 
-### Same chords from the control window (egui focus)
+## Unified keymap (generated)
 
-When the **control window** is focused instead of the output window, winit
-`KeyboardInput` events are swallowed by egui. The undo/redo chords are
-re-detected inside egui's input state after the `ctrl.render(…)` call using
-`ui.input(|i| i.key_pressed(egui::Key::Z))`. Same semantics as the output-
-window path.
+<!-- BEGIN GENERATED: ui::keymap::BINDINGS (007-T1.10, do not hand-edit) -->
 
-| Chord | Command | Effect | Source |
-|-------|---------|--------|--------|
-| `Cmd-Z` (control window focused) | `undo_stack.undo()` | Undo last mutation. | `src/app.rs:3143–3167` |
-| `Cmd-Shift-Z` (control window focused) | `undo_stack.redo()` | Redo last undone mutation. | `src/app.rs:3143–3167` |
-| `Cmd-Backspace` (control window focused) | `Mutation::RemoveLayer { idx: selected_layer }` | Delete the selected layer; restore via Cmd-Z. | `src/app.rs:4444–4471` |
+| Chord | Action | Scope | Effect |
+|-------|--------|-------|--------|
+| `V` | `SetMode(Layer)` | Build | Layer mode |
+| `W` | `SetMode(Warp)` | Build | Warp mode |
+| `M` | `SetMode(Mask)` | Build | Mask mode |
+| `R` | `SetMode(Rig)` | Build | Rig mode |
+| `Esc` | `Escape` | Both | Cancel draw → cancel learn → deselect → Layer mode. Never quits. |
+| `Space` | `FireNextCue` | Both | GO — fire the next cue |
+| `B` | `Blackout` | Both | Blackout |
+| `F` | `Freeze` | Both | Freeze |
+| `T` | `TestPattern` | Both | Cycle test pattern |
+| `O` | `ToggleOverlay` | Both | Toggle warp/mask handles on the projector |
+| `L` | `ToggleLive` | Both | Go live / stop (fullscreen on the projector) |
+| `⌘.` | `TogglePerformBuild` | Both | Back to Build |
+| `⌘0` | `FitStage` | Build | Fit the output frame to the stage viewport |
+| `⌘=` | `ZoomIn` | Build | Zoom stage in |
+| `⌘-` | `ZoomOut` | Build | Zoom stage out |
+| `⌘⌫` | `ResetCorner` | Build | Reset the selected warp corner to its identity position |
+| `⌘Z` | `Undo` | Both | Undo |
+| `⌘⇧Z` | `Redo` | Both | Redo |
+| `1` | `FireCue(1)` | Both | Fire cue 1 |
+| `2` | `FireCue(2)` | Both | Fire cue 2 |
+| `3` | `FireCue(3)` | Both | Fire cue 3 |
+| `4` | `FireCue(4)` | Both | Fire cue 4 |
+| `5` | `FireCue(5)` | Both | Fire cue 5 |
+| `6` | `FireCue(6)` | Both | Fire cue 6 |
+| `7` | `FireCue(7)` | Both | Fire cue 7 |
+| `8` | `FireCue(8)` | Both | Fire cue 8 |
+| `9` | `FireCue(9)` | Both | Fire cue 9 |
+| `←` | `Nudge(Left, false)` | Build | Nudge selection left 1 px / 1% |
+| `⇧←` | `Nudge(Left, true)` | Build | Nudge selection left 10 px / 5% |
+| `→` | `Nudge(Right, false)` | Build | Nudge selection right 1 px / 1% |
+| `⇧→` | `Nudge(Right, true)` | Build | Nudge selection right 10 px / 5% |
+| `↑` | `Nudge(Up, false)` | Build | Nudge selection up 1 px / 1% |
+| `⇧↑` | `Nudge(Up, true)` | Build | Nudge selection up 10 px / 5% |
+| `↓` | `Nudge(Down, false)` | Build | Nudge selection down 1 px / 1% |
+| `⇧↓` | `Nudge(Down, true)` | Build | Nudge selection down 10 px / 5% |
+| `Delete` | `DeleteSelection` | Build | Delete the selected layer / fixture / mask vertex (undoable) |
+| `⌫` | `DeleteSelection` | Build | Delete the selected layer / fixture / mask vertex (undoable) |
+| `Enter` | `ConfirmDraw` | Build | Close the mask-draw polygon in progress |
+<!-- END GENERATED: ui::keymap::BINDINGS -->
+
+`Scope` "Build" bindings do not fire in the Perform space (no modes, no
+stage, no selection there); "Both" bindings fire in either. `Nudge` and
+`DeleteSelection` additionally require a nudgeable/deletable selection
+(`ui::keymap::{nudgeable, deletable}`) — a warp corner, mask vertex, mask-
+graph vertex or fixture for `Nudge`, plus a whole layer in Layer mode
+(007-T3.4's whole-mesh nudge); a layer, fixture, mask vertex or mask-graph
+vertex for `DeleteSelection`. Digits additionally require that many cues to
+exist. `Enter` only resolves to `ConfirmDraw` while a mask-draw session
+(`UiState.mask_draw`) is open; otherwise it does nothing. While a text field
+has keyboard focus, only `Escape` fires — every other binding is suppressed
+so typing a digit, a letter or `Space` into a rename box or a `DragValue`
+never doubles as a show command.
 
 ---
 
 ## Bindings NOT yet wired as keyboard chords
 
 The following operations exist in the UI (toolbar buttons / menu items) but
-have no dedicated keyboard chord in the current codebase. They are called out
-here so a future native menu bar (T4.19) has a clear gap list.
+have no dedicated keyboard chord in the current codebase.
 
 | Operation | How to invoke today | Notes |
 |-----------|---------------------|-------|
-| Save (in place) | Toolbar "Save" button → `ControlPanelAction::RequestSave` | No `Cmd-S` chord. |
-| Save as… | Toolbar "Save as…" button → `ControlPanelAction::RequestSaveAs` | No `Cmd-Shift-S` chord. |
-| Open | Launcher window; no open-in-editor chord | No `Cmd-O` chord. |
-| Quit | `Cmd-Q` via the OS app menu only | Not wired in our `KeyboardInput` handler. `Escape` never quits (007-T0.2 escalation ladder: cancel learn → deselect → Layer mode); the control window's `CloseRequested` event drops the window without quitting either. |
+| Save (in place) | Native File menu (`src/macos/menu.rs`) | No `⌘S` chord. |
+| Save as… | Native File menu | No `⌘⇧S` chord. |
+| Open | Launcher window; no open-in-editor chord | No `⌘O` chord. |
+| Quit | `⌘Q` via the OS app menu only | Not wired in either `KeyboardInput` path. `Escape` never quits. |
 
 ---
 
 ## Conflicts: none
 
-`O` (EditorOverlay) and a hypothetical `Cmd-O` (Open) are **not** in conflict
-because they require different modifiers. Plain `O` fires only when no command
-modifier is held; a `Cmd-O` chord would only fire when the modifier is present.
-The two bindings occupy disjoint modifier levels.
-
-No other conflicts exist between the plain-letter bindings and the
-Cmd-modified bindings because the plain-letter path does not check for the
-absence of modifiers — the operator pressing `Cmd-Z` with the output window
-focused hits the `KeyCode::KeyZ` arm, where the modifier check then routes
-to undo/redo rather than any plain-letter command. There is no `KeyZ` plain
-binding.
+Every chord above is either scope-disjoint (`Build` vs `Both`, never
+`Build` vs `Perform` — nothing is `Perform`-exclusive today) or `when`-
+disjoint (a warp corner can't simultaneously be a fixture, so `⌘⌫`'s
+`ResetCorner` and plain `⌫`'s `DeleteSelection` never both apply to the same
+selection). `O` (`ToggleOverlay`) and a hypothetical `⌘O` (Open, unwired)
+would occupy disjoint modifier levels if `⌘O` is ever added.
 
 ---
 
 ## Index: dispatch sites
 
-| File | Line(s) | What |
-|------|---------|------|
-| `src/app.rs` | 3390 | `ModifiersChanged` → `state.modifiers` |
-| `src/app.rs` | 3402–3458 | Output-window `KeyboardInput` arm (plain letters + Cmd-Z) |
-| `src/app.rs` | 3143–3167 | Control-window egui input poll (Cmd-Z / Cmd-Shift-Z) |
-| `src/controls/keyboard.rs` | 37–56 | `KeyboardSource::push_winit_key` (Space, 1–9, B, F) |
+| File | What |
+|------|------|
+| `src/ui/keymap.rs` | The table (`BINDINGS`), pure `resolve`, `dispatch_egui` (control window, consumes matched keys), `resolve_winit` (output window). |
+| `src/ui/shell.rs` | `apply_key_action` — control-window application (`SectionCx`-based); called from `show`'s top-of-frame keyboard block. |
+| `src/app.rs` | `apply_output_window_key_action` — output-window application (`EditingState`-based); called from the `KeyboardInput` arm in `handle_editing_window_event`. |
+| `src/controls/keyboard.rs` | `KeyboardSource` — everything `ui::keymap` deliberately does not claim for the output window (`Space` TapTempo/CueGo, arrow-key cue-arm, Backspace cue-back-step). |
+| `src/ui/stage/mod.rs` | `handle_corner_nudge` — the nudge/coalescing state machine `KeyAction::Nudge` drives; `handle_stage_view_input` keeps only the continuous gestures outside the table (⌘+wheel zoom, space-drag/middle-drag pan). |
+| `src/ui/stage/mask_draw.rs` | `confirm_draw` — what `KeyAction::ConfirmDraw` (`Enter`) calls. |
+| `src/ui/topbar.rs` | `selection_for_mode` (`pub(crate)`, shared with `KeyAction::SetMode`'s application); `surrender_focus()` on mode pills / Undo / Redo / Build / Perform buttons. |
+| `src/ui/performbar.rs` | `surrender_focus()` on Blackout / Freeze / Test / ◀ / GO / ▶. |

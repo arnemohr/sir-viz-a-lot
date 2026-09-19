@@ -37,7 +37,6 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
-use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::WindowId;
 
@@ -5051,6 +5050,175 @@ fn wizard_commit(state: SceneWizardState) -> AppState {
     AppState::Editing(editing)
 }
 
+/// 007-T1.10 — apply one [`crate::ui::keymap::KeyAction`] resolved by
+/// `keymap::resolve_winit` against the output window's raw winit input.
+/// This is the output window's half of "one table, two windows"; the
+/// control window applies the same actions against a `SectionCx` in
+/// `ui::shell::apply_key_action`.
+///
+/// Returns `true` when the action was fully applied — the caller then skips
+/// buffering the raw key into `state.keyboard` too, since that would
+/// double-apply anything `KeyboardSource` also maps (`Space`, `B`/`F` before
+/// this task, digits). Returns `false` for the four stage-editing actions
+/// this window deliberately does not perform blind (`Nudge`,
+/// `DeleteSelection`, `ResetCorner`, `ConfirmDraw` — see `ui::keymap`'s
+/// module doc): the caller then still buffers the raw key, so arrows /
+/// `Delete` / `⌫` keep their existing `KeyboardSource` meaning (cue-arm /
+/// cue-back-step) exactly as before this task, regardless of what happens
+/// to be selected in the control window.
+fn apply_output_window_key_action(
+    state: &mut EditingState,
+    action: crate::ui::keymap::KeyAction,
+    is_go_live: bool,
+    editing_transition: &mut Option<EditingTransition>,
+) -> bool {
+    use crate::ui::keymap::KeyAction;
+
+    match action {
+        KeyAction::SetMode(mode) => {
+            if state.scene_editor.mode != mode {
+                state.scene_editor.selected =
+                    crate::ui::topbar::selection_for_mode(state.scene_editor.selected, mode);
+                state.scene_editor.previous_mode = Some(state.scene_editor.mode);
+                state.scene_editor.mode = mode;
+            }
+            true
+        }
+        KeyAction::Escape => {
+            // 007-T4.1: the Perform space has no mode, selection or learn
+            // session to cancel — same gate `apply_command`'s Escape path
+            // used before this task existed.
+            if state.ui_state.workspace != crate::ui::Workspace::Perform {
+                use crate::windows::scene_editor::{EscapeAction, escape_action};
+                let ladder = escape_action(
+                    state.ui_state.mask_draw.is_some(),
+                    crate::controls::midi_learn::is_active(),
+                    state.scene_editor.selected.is_some(),
+                    state.scene_editor.mode,
+                );
+                match ladder {
+                    EscapeAction::CancelDraw => state.ui_state.mask_draw = None,
+                    EscapeAction::CancelLearn => crate::controls::midi_learn::cancel(),
+                    EscapeAction::ClearSelection => {
+                        state.scene_editor.selected = crate::ui::Selection::None;
+                        state.scene_editor.drag = None;
+                    }
+                    EscapeAction::LeaveMode => {
+                        state.scene_editor.mode = crate::windows::scene_editor::EditMode::Layer;
+                    }
+                    EscapeAction::Nothing => {}
+                }
+            }
+            true
+        }
+        KeyAction::Blackout => {
+            let _ = apply_command(state, Command::Blackout);
+            true
+        }
+        KeyAction::Freeze => {
+            let _ = apply_command(state, Command::Freeze);
+            true
+        }
+        KeyAction::TestPattern => {
+            let _ = apply_command(state, Command::CycleTestPattern);
+            true
+        }
+        KeyAction::ToggleOverlay => {
+            let _ = apply_command(state, Command::ToggleEditorOverlay);
+            true
+        }
+        KeyAction::FireNextCue => {
+            // `resolve_winit` does resolve plain `Space` to this (the table
+            // has no window-specific carve-out — see `ui::keymap`'s module
+            // doc). Declining it here, unconditionally, is *where* the
+            // carve-out actually lives: the output window's `Space` keeps
+            // its existing TapTempo/CueGo dual role
+            // (`transport.armed_cue`, `state.keyboard`'s buffered path)
+            // rather than switching to `UiState.next_cue` — two different,
+            // still-live cue-pointer systems, and picking one silently
+            // would be a product decision, not a keyboard-plumbing one.
+            false
+        }
+        KeyAction::FireCue(n) => {
+            match crate::ui::cues::fire_index_for_key(n, state.project.cues.len()) {
+                Some(idx) => {
+                    let side = apply_command(state, Command::SceneRecall(idx));
+                    if matches!(side, SideEffect::RebuildLayers) {
+                        rebuild_layers_for_state(state);
+                    }
+                    true
+                }
+                None => true, // resolved but out of range — consume the key anyway
+            }
+        }
+        KeyAction::ToggleLive => {
+            *editing_transition = Some(if is_go_live {
+                tracing::info!(target: "rmap::ux", event = "go_live_keybind_exit");
+                EditingTransition::ExitGoLive
+            } else {
+                tracing::info!(target: "rmap::ux", event = "go_live_keybind_enter");
+                EditingTransition::EnterGoLive(crate::controls::GoLiveTarget::Both)
+            });
+            true
+        }
+        KeyAction::TogglePerformBuild => {
+            if is_go_live {
+                tracing::info!(target: "rmap::ux", event = "build_keybind_exit_golive");
+                *editing_transition = Some(EditingTransition::ExitGoLive);
+            } else if state.ui_state.workspace == crate::ui::Workspace::Perform {
+                tracing::info!(target: "rmap::ux", event = "build_keybind_exit_windowed");
+                state.ui_state.workspace = crate::ui::Workspace::Build;
+            }
+            true
+        }
+        KeyAction::FitStage => {
+            state.ui_state.fit_stage();
+            true
+        }
+        KeyAction::ZoomIn => {
+            state.ui_state.zoom_stage(1.25);
+            true
+        }
+        KeyAction::ZoomOut => {
+            state.ui_state.zoom_stage(0.8);
+            true
+        }
+        KeyAction::Undo => {
+            let outcome = state.undo_stack.undo(&mut state.project);
+            let did = outcome.is_some();
+            if did {
+                state.dirty = true;
+                tracing::info!(target: "rmap::ux", event = "undo_invoked");
+            }
+            if matches!(outcome, Some(true)) {
+                rebuild_layers_for_state(state);
+            }
+            true
+        }
+        KeyAction::Redo => {
+            let outcome = state.undo_stack.redo(&mut state.project);
+            let did = outcome.is_some();
+            if did {
+                state.dirty = true;
+                tracing::info!(target: "rmap::ux", event = "undo_invoked");
+            }
+            if matches!(outcome, Some(true)) {
+                rebuild_layers_for_state(state);
+            }
+            true
+        }
+        // Stage-editing gestures the output window doesn't perform blind —
+        // see this function's doc comment. Falling back to `false` here
+        // restores exactly the pre-007-T1.10 `KeyboardSource` handling for
+        // these keys (arrow-key cue-arm, Backspace cue-back-step, Delete /
+        // Enter previously unmapped).
+        KeyAction::Nudge(..)
+        | KeyAction::DeleteSelection
+        | KeyAction::ResetCorner
+        | KeyAction::ConfirmDraw => false,
+    }
+}
+
 /// Handle a winit `WindowEvent` while the app is in `Editing` or
 /// `GoLive`. Pulled out of `App::window_event` (003-T1.3) so the
 /// top-level handler is a thin `match` on `AppState`. The body is
@@ -5304,7 +5472,6 @@ fn handle_editing_window_event(
                         ));
                     }
                 }
-                let mut undo_rebuild_after_render = false;
                 let mut toast_command: Option<Command> = None;
                 if let Some(ctrl) = state.control.as_mut() {
                     let result = ctrl.render(device, queue, |ui| {
@@ -5316,69 +5483,27 @@ fn handle_editing_window_event(
                             &mut state.scene_editor,
                             &inputs,
                         );
-                        // 003-T1.18 follow-up — handle Cmd-Z / Cmd-Shift-Z
-                        // when the control window is focused. The output
-                        // window's KeyboardInput arm catches the same chord
-                        // when output is focused; this branch covers the
-                        // (more common) case where the operator is inside
-                        // the control panel. egui's `command` modifier is
-                        // Cmd on macOS and Ctrl on Linux/Windows.
-                        {
-                            let undo_intent = ui.input(|i| {
-                                if (i.modifiers.command || i.modifiers.ctrl)
-                                    && i.key_pressed(egui::Key::Z)
-                                {
-                                    Some(i.modifiers.shift)
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some(redo) = undo_intent {
-                                let outcome = if redo {
-                                    state.undo_stack.redo(&mut state.project)
-                                } else {
-                                    state.undo_stack.undo(&mut state.project)
-                                };
-                                let did = outcome.is_some();
-                                tracing::info!(did, op = if redo { "redo" } else { "undo" });
-                                if did {
-                                    state.dirty = true;
-                                    tracing::info!(target: "rmap::ux", event = "undo_invoked");
-                                }
-                                if matches!(outcome, Some(true)) {
-                                    undo_rebuild_after_render = true;
-                                }
-                            }
-                        }
-                        // 004-P2-followup — Cmd-Backspace deletes the
-                        // currently selected layer (from `Selection::layer_index`).
-                        // Cmd-Z undoes it via the undo stack (RemoveLayer's
-                        // Reverse is AddLayer — the asymmetric exception).
-                        {
-                            let delete_layer_intent = ui.input(|i| {
-                                (i.modifiers.command || i.modifiers.ctrl)
-                                    && i.key_pressed(egui::Key::Backspace)
-                            });
-                            if delete_layer_intent {
-                                // 007-T0.5 — the deleted layer is whatever the
-                                // single `Selection` names, not a second
-                                // `selected_layer` field that could disagree
-                                // with the highlight on screen.
-                                if let Some(idx) = state.scene_editor.selected.layer_index() {
-                                    if idx < state.project.layers.len() {
-                                        let mutation =
-                                            crate::project::command::Mutation::RemoveLayer { idx };
-                                        state.undo_stack.push(mutation, &mut state.project);
-                                        state.dirty = true;
-                                        // Every index after `idx` shifted; the
-                                        // honest answer is "nothing is selected".
-                                        state.scene_editor.selected = crate::ui::Selection::None;
-                                        // Layer topology changed — rebuild GPU LayerState vec.
-                                        undo_rebuild_after_render = true;
-                                    }
-                                }
-                            }
-                        }
+                        // 007-T1.10 — `⌘Z`/`⌘⇧Z` (undo/redo) and `⌘⌫`
+                        // (delete the selected layer) used to be re-read
+                        // directly here, after `control_panel_show` already
+                        // ran, as a second, independent detection of the same chords
+                        // the output window's `KeyboardInput` arm also
+                        // caught (003-T1.18 / 004-P2-followup). That's gone:
+                        // `control_panel_show` → `ui::shell::show` now
+                        // resolves `⌘Z`/`⌘⇧Z` through `ui::keymap` at the top
+                        // of its own frame and returns `UiAction::RequestUndo`
+                        // / `RequestRedo` as `panel_action`, handled below
+                        // alongside the toolbar Undo/Redo buttons — reading
+                        // the chord a second time here would undo/redo
+                        // *twice* per keypress. Layer deletion moved from
+                        // `⌘⌫` to plain `Delete`/`⌫` (`KeyAction::DeleteSelection`,
+                        // generalised to fixtures/mask vertices too — see
+                        // `⌘⌫`'s new, sole meaning: reset the selected warp
+                        // corner, `KeyAction::ResetCorner`); both push
+                        // through `SectionCx::push_mutation`, drained via
+                        // `pending_mutations` below like any other section's
+                        // mutation, so there's no separate rebuild flag to
+                        // maintain here either.
                         // 003-T1.42 — render the toast strip in the
                         // canvas top-right after the control panel so it
                         // overlays on top. The Area widget anchors to
@@ -5397,9 +5522,12 @@ fn handle_editing_window_event(
                         tracing::warn!(?e, "control window render error");
                     }
                 }
-                if undo_rebuild_after_render {
-                    rebuild_layers_for_state(state);
-                }
+                // 007-T1.10 removed the `undo_rebuild_after_render` flag that
+                // used to live here: it was only ever set by the inline
+                // Cmd-Z / Cmd-Backspace block above, which is gone (see that
+                // removal's comment) — `RequestUndo`/`RequestRedo` below and
+                // the `pending_mutations` drain's `needs_rebuild_after_drain`
+                // already cover every rebuild case that block used to.
                 // 003-T2.24 — dispatch any Command emitted by a toast
                 // action click now that the control-window borrow is
                 // released. Today the only producer is
@@ -5734,160 +5862,41 @@ fn handle_editing_window_event(
         WindowEvent::KeyboardInput {
             event: key_event, ..
         } if key_event.state == ElementState::Pressed => {
-            // Use `physical_key` so the bindings are layout-
-            // independent: a French-AZERTY operator still hits the
-            // same physical keys for Blackout / Freeze / cycle Test
-            // Pattern. Letter keys arrive as `Key::Character` (not
-            // `Named`), so logical-key matching is not reliable for
-            // single letters across layouts.
-            match key_event.physical_key {
-                PhysicalKey::Code(KeyCode::Escape) => {
-                    // 007-T0.2: ESC is an escalation ladder — cancel MIDI-learn,
-                    // else clear the scene-editor selection, else back out to
-                    // Layer mode. It never quits the app; Quit is `⌘Q` only
-                    // (specs/007-ui-overhaul.md §7, §11.3).
-                    //
-                    // 007-T4.1: in the Perform space Esc does nothing at all
-                    // (spec §7) — there is no mode, no editing selection, and
-                    // no learn session to cancel from that surface, so the
-                    // ladder is simply never consulted.
-                    if state.ui_state.workspace != crate::ui::Workspace::Perform {
-                        use crate::windows::scene_editor::{EscapeAction, escape_action};
-                        let action = escape_action(
-                            state.ui_state.mask_draw.is_some(),
-                            crate::controls::midi_learn::is_active(),
-                            state.scene_editor.selected.is_some(),
-                            state.scene_editor.mode,
-                        );
-                        match action {
-                            // 007-T3.2 — cancel-draw is the ladder's first
-                            // rung (ahead of learn-cancel): clearing
-                            // `mask_draw` is enough, the overlay simply
-                            // stops drawing next frame.
-                            EscapeAction::CancelDraw => state.ui_state.mask_draw = None,
-                            EscapeAction::CancelLearn => crate::controls::midi_learn::cancel(),
-                            EscapeAction::ClearSelection => {
-                                state.scene_editor.selected = crate::ui::Selection::None;
-                                state.scene_editor.drag = None;
-                            }
-                            EscapeAction::LeaveMode => {
-                                state.scene_editor.mode =
-                                    crate::windows::scene_editor::EditMode::Layer;
-                            }
-                            EscapeAction::Nothing => {}
-                        }
-                    }
-                }
-                PhysicalKey::Code(KeyCode::KeyB) => {
-                    // 003-T1.32: route through apply_command so telemetry
-                    // sees one canonical event regardless of source.
-                    let _ = apply_command(state, Command::Blackout);
-                }
-                PhysicalKey::Code(KeyCode::KeyF) => {
-                    let _ = apply_command(state, Command::Freeze);
-                }
-                PhysicalKey::Code(KeyCode::KeyT) => {
-                    let _ = apply_command(state, Command::CycleTestPattern);
-                }
-                PhysicalKey::Code(KeyCode::KeyO) => {
-                    let _ = apply_command(state, Command::ToggleEditorOverlay);
-                }
-                // PCleanup.7.5 — "L for Live" toggle: enters GoLive when
-                // we're in Editing, exits when we're in GoLive. The
-                // AppState transition machinery lives one level up in
-                // App::window_event (mem::replace pattern); we signal
-                // intent here via `editing_transition`, identical to the
-                // ControlPanelAction::Request{Enter,Exit}GoLive paths
-                // around line 5352-5360. Routed outside `apply_command`
-                // because the latter holds only `&mut EditingState` and
-                // can't swap variants.
-                //
-                // KeyL chosen because it's unbound elsewhere in the
-                // keymap (B/F/T/O/Z/Space/digits/arrows/Backspace are
-                // taken) and reads mnemonic. Spec PCleanup.7.5 suggested
-                // Shift+Enter; the current keyboard surface in
-                // `controls/keyboard.rs` is modifier-agnostic, so a
-                // plain unmodified key avoids a wider keymap refactor.
-                PhysicalKey::Code(KeyCode::KeyL) => {
-                    editing_transition = Some(if is_go_live {
-                        tracing::info!(
-                            target: "rmap::ux",
-                            event = "go_live_keybind_exit"
-                        );
-                        EditingTransition::ExitGoLive
-                    } else {
-                        tracing::info!(
-                            target: "rmap::ux",
-                            event = "go_live_keybind_enter"
-                        );
-                        // "L for Live" keybind has no target picker — pick
-                        // the safe default (every output goes fullscreen).
-                        EditingTransition::EnterGoLive(crate::controls::GoLiveTarget::Both)
-                    });
-                }
-                // 007-T4.1 — `⌘.` returns to Build, mirroring the top bar's
-                // `Build ◼` affordance: exits `AppState::GoLive` when
-                // fullscreen, or just flips `ui_state.workspace` back for a
-                // windowed rehearsal. A no-op from Build (nothing to return
-                // from), so it's safe to leave unconditional here rather
-                // than gating it on workspace/is_go_live first.
-                PhysicalKey::Code(KeyCode::Period) if state.modifiers.super_key() => {
-                    if is_go_live {
-                        tracing::info!(target: "rmap::ux", event = "build_keybind_exit_golive");
-                        editing_transition = Some(EditingTransition::ExitGoLive);
-                    } else if state.ui_state.workspace == crate::ui::Workspace::Perform {
-                        tracing::info!(target: "rmap::ux", event = "build_keybind_exit_windowed");
-                        state.ui_state.workspace = crate::ui::Workspace::Build;
-                    }
-                }
-                PhysicalKey::Code(KeyCode::KeyZ) => {
-                    // 003-T1.18: Cmd-Z / Ctrl-Z = undo, +Shift = redo.
-                    // macOS uses super (Cmd); Linux / Windows use ctrl.
-                    // Accept either so the binding feels native on each
-                    // platform without a runtime branch.
-                    //
-                    // 003-T1.20: undo / redo now return Option<bool>
-                    // where Some(true) means the mutation invalidated
-                    // `state.layers` (layer-topology change). Field-edit
-                    // mutations (Some(false)) skip the rebuild because
-                    // the renderer reads project fields each frame.
-                    let mods = state.modifiers;
-                    if mods.super_key() || mods.control_key() {
-                        if mods.shift_key() {
-                            let outcome = state.undo_stack.redo(&mut state.project);
-                            let did = outcome.is_some();
-                            tracing::info!(did, "redo");
-                            if did {
-                                state.dirty = true;
-                                // 003-T1.46 — telemetry counts both undo
-                                // and redo as undo_invoked (the metric is
-                                // "operator reached for the safety net";
-                                // direction doesn't matter for the count).
-                                tracing::info!(target: "rmap::ux", event = "undo_invoked");
-                            }
-                            if matches!(outcome, Some(true)) {
-                                rebuild_layers_for_state(state);
-                            }
-                        } else {
-                            let outcome = state.undo_stack.undo(&mut state.project);
-                            let did = outcome.is_some();
-                            tracing::info!(did, "undo");
-                            if did {
-                                state.dirty = true;
-                                tracing::info!(target: "rmap::ux", event = "undo_invoked");
-                            }
-                            if matches!(outcome, Some(true)) {
-                                rebuild_layers_for_state(state);
-                            }
-                        }
-                    }
-                }
-                _ => {}
+            // 007-T1.10 — this arm used to hand-match `physical_key` for
+            // every binding individually (Escape's ladder, B/F/T/O, L,
+            // `⌘.`, `⌘Z`/`⌘⇧Z`), duplicating logic the control window's
+            // `keymap::dispatch_egui` also needed. Both now call the same
+            // pure `ui::keymap::resolve`, so "does `B` blackout" has one
+            // answer regardless of which window has OS focus — see that
+            // module's doc comment for what's *not* unified here (`Space`,
+            // and why arrows/`Delete`/`⌫`/`Enter` intentionally fall back to
+            // `state.keyboard`'s existing cue-nav/TapTempo path below rather
+            // than nudging/deleting/confirming a draw with no stage handles
+            // visible on the projector feed).
+            let key_ctx = crate::ui::keymap::KeyCtx {
+                workspace: state.ui_state.workspace,
+                mode: state.scene_editor.mode,
+                selection_kind: state.scene_editor.selected.into(),
+                text_focus: false, // no egui surface in the output window
+                drawing: state.ui_state.mask_draw.is_some(),
+                cues_len: state.project.cues.len(),
+            };
+            let resolved =
+                crate::ui::keymap::resolve_winit(key_event.physical_key, state.modifiers, &key_ctx);
+            let handled = resolved.is_some_and(|action| {
+                apply_output_window_key_action(state, action, is_go_live, &mut editing_transition)
+            });
+            if !handled {
+                // T-M4-10: buffer every pressed event into KeyboardSource for
+                // the source-based control path (Space/TapTempo, arrow-key
+                // cue-arm, Backspace cue-back-step). Unmapped keys are
+                // silently dropped inside push_winit_key; a key `resolve_winit`
+                // already applied above is deliberately not buffered again
+                // here (double-handling — see e.g. `KeyAction::Blackout`,
+                // which `KeyboardSource` no longer maps for exactly this
+                // reason).
+                state.keyboard.push_winit_key(key_event.physical_key);
             }
-            // T-M4-10: buffer every pressed event into KeyboardSource for
-            // the source-based control path. Unmapped keys (Escape, T, …)
-            // are silently dropped inside push_winit_key.
-            state.keyboard.push_winit_key(key_event.physical_key);
         }
         WindowEvent::Resized(new_size) => {
             // Use direct field access (split-borrow) so `&mut outputs` and

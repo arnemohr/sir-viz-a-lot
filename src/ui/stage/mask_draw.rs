@@ -128,6 +128,40 @@ fn commit(cx: &mut SectionCx, draw: &MaskDraw) -> Option<crate::project::schema:
     Some(new_id)
 }
 
+/// Close the in-progress draw, if any and if it has enough vertices
+/// (`MaskDraw::can_close`) — shared by the overlay's own double-click
+/// handling below and `ui::keymap`'s `Enter` (`KeyAction::ConfirmDraw`).
+///
+/// 007-T1.10: `Enter` used to be read directly in [`MaskDrawOverlay::input`]
+/// (`resp.ctx.input(|i| i.key_pressed(egui::Key::Enter))`), which is the same
+/// class of bug T2.5 found with `Space` and a focused mode pill — a
+/// previously-focused button (e.g. the top bar's Undo) converts that same
+/// `Enter` into a synthetic click before this overlay ever gets a look at
+/// it, since the top bar renders earlier in the frame. `keymap::dispatch_egui`
+/// now consumes `Enter` for `KeyAction::ConfirmDraw` at the very top of
+/// `shell::show`, ahead of every widget, and calls this function directly;
+/// the double-click path below is unaffected (a mouse gesture, not a key).
+pub(crate) fn confirm_draw(cx: &mut SectionCx) -> bool {
+    let can_close = cx
+        .ui_state
+        .mask_draw
+        .as_ref()
+        .is_some_and(MaskDraw::can_close);
+    if !can_close {
+        return false;
+    }
+    let Some(draw) = cx.ui_state.mask_draw.take() else {
+        return false;
+    };
+    if let Some(new_id) = commit(cx, &draw) {
+        cx.ui_state.selected_mask_node = Some(new_id);
+        cx.select(Selection::Layer(draw.layer));
+        true
+    } else {
+        false
+    }
+}
+
 /// The draw-on-stage overlay. Always "active" (like `MaskOverlay` /
 /// `SceneInput`) so it is offered a chance to look at `UiState.mask_draw`
 /// regardless of mode; it paints and consumes input only while a session is
@@ -184,22 +218,14 @@ impl StageOverlay for MaskDrawOverlay {
             return false;
         }
 
-        let enter_pressed = resp.ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        // `Enter` closes via `confirm_draw` from `ui::keymap`'s top-of-frame
+        // dispatch now (see that function's doc comment) — this overlay's
+        // own `input()` only needs to handle the mouse gesture.
         let double_clicked = resp.double_clicked();
         let plain_click = resp.clicked() && !double_clicked;
 
-        if (enter_pressed || double_clicked)
-            && cx
-                .ui_state
-                .mask_draw
-                .as_ref()
-                .is_some_and(MaskDraw::can_close)
-        {
-            let draw = cx.ui_state.mask_draw.take().expect("checked above");
-            if let Some(new_id) = commit(cx, &draw) {
-                cx.ui_state.selected_mask_node = Some(new_id);
-                cx.select(Selection::Layer(draw.layer));
-            }
+        if double_clicked {
+            confirm_draw(cx);
             return true;
         }
 

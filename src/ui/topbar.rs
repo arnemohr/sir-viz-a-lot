@@ -104,7 +104,12 @@ pub(crate) fn thumbnail_size(output_size: (u32, u32), thumb_height: f32) -> (f32
 /// makes sense once the operator switches mode via the pills — drop it to
 /// the owning layer (e.g. leaving Mask drops `MaskVertex` to `Layer(i)`), or
 /// to `None` when the selection has no owning layer (`Fixture`, `Universe`).
-fn selection_for_mode(sel: Selection, mode: EditMode) -> Selection {
+// 007-T1.10 — `pub(crate)` so `ui::keymap`'s key-action dispatch
+// (`shell.rs`) can apply the exact same reconciliation when `V`/`W`/`M`/`R`
+// arrive from the keyboard as `mode_pills` applies for a mouse click; a
+// second, drifted copy of this match is exactly the kind of desync
+// `src/ui/CLAUDE.md`'s "Selection is the single source of truth" warns about.
+pub(crate) fn selection_for_mode(sel: Selection, mode: EditMode) -> Selection {
     match sel.implies_mode() {
         Some(implied) if implied != mode => match sel.layer_index() {
             Some(i) => Selection::Layer(i),
@@ -255,20 +260,23 @@ fn file_group(ui: &mut Ui, inputs: &ControlPanelInputs, action: &mut Option<UiAc
         .on_hover_text(dot_tip);
     ui.label(&inputs.project_name);
     ui.add_space(theme::SP_2);
-    if ui
+    let undo_resp = ui
         .add_enabled(inputs.can_undo, egui::Button::new("\u{27F2}"))
-        .on_hover_text("Undo (\u{2318}Z)")
-        .clicked()
-    {
+        .on_hover_text("Undo (\u{2318}Z)");
+    if undo_resp.clicked() {
+        // 007-T1.10 — see `mode_pills`: a focused Undo button is exactly
+        // what T3.2 found `Enter` (closing a mask-draw polygon) fake-
+        // clicking. Surrender focus on every click, not only the pills.
+        undo_resp.surrender_focus();
         *action = Some(UiAction::RequestUndo);
     }
-    if ui
+    let redo_resp = ui
         .add_enabled(inputs.can_redo, egui::Button::new("\u{27F3}"))
         // `⇧` (U+21E7) has no glyph in egui's bundled fonts (tofu box); spelled
         // out instead of guessing at another symbol that might be missing too.
-        .on_hover_text("Redo (\u{2318} Shift Z)")
-        .clicked()
-    {
+        .on_hover_text("Redo (\u{2318} Shift Z)");
+    if redo_resp.clicked() {
+        redo_resp.surrender_focus();
         *action = Some(UiAction::RequestRedo);
     }
 }
@@ -288,9 +296,21 @@ fn mode_pills(ui: &mut Ui, scene: &mut SceneEditorState) {
         } else {
             egui::Color32::TRANSPARENT
         });
-        if ui.add(btn).clicked() && !selected {
-            scene.selected = selection_for_mode(scene.selected, mode);
-            scene.mode = mode;
+        let resp = ui.add(btn);
+        if resp.clicked() {
+            // 007-T1.10 — a clicked button keeps egui keyboard focus, which
+            // egui 0.34 converts into a synthetic click the next time the
+            // operator presses `Space`/`Enter` (see `ui::keymap`'s module
+            // doc — this is the "click Rig, then Space flips it back to
+            // Layer" bug T2.5 found). Surrendering focus right after the
+            // click is the belt half of the belt-and-suspenders fix; the
+            // suspenders are `keymap::dispatch_egui` consuming those keys
+            // before this button (or any other) renders next frame.
+            resp.surrender_focus();
+            if !selected {
+                scene.selected = selection_for_mode(scene.selected, mode);
+                scene.mode = mode;
+            }
         }
     }
 }
@@ -483,7 +503,9 @@ fn perform_group(
     // `right_to_left` renders children in the order added, right-most first —
     // add the Perform/Build button first so it lands at the true right edge.
     if inputs.is_go_live || windowed_perform {
-        if ui.button("Build \u{25FC}").clicked() {
+        let build_resp = ui.button("Build \u{25FC}");
+        if build_resp.clicked() {
+            build_resp.surrender_focus(); // 007-T1.10 — see `mode_pills`
             *action = Some(if inputs.is_go_live {
                 UiAction::RequestExitGoLive
             } else {
@@ -511,7 +533,9 @@ fn perform_group(
             egui::Button::new(egui::RichText::new("Perform \u{25B6}").color(theme::ACCENT))
                 .stroke(egui::Stroke::new(1.0, theme::ACCENT))
                 .fill(egui::Color32::TRANSPARENT);
-        if ui.add(perform).clicked() {
+        let perform_resp = ui.add(perform);
+        if perform_resp.clicked() {
+            perform_resp.surrender_focus(); // 007-T1.10 — see `mode_pills`
             *action = Some(UiAction::RequestEnterGoLive(GoLiveTarget::Both));
         }
     }

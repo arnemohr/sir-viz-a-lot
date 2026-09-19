@@ -44,12 +44,13 @@
 use egui::Ui;
 
 use crate::project::schema::Project;
+use crate::ui::keymap::{self, Dir, KeyAction, KeyCtx, SelectionKind};
 use crate::ui::{
     BROWSER_MAX_W, BROWSER_MIN_W, INSPECTOR_MAX_W, INSPECTOR_MIN_W, INSPECTOR_RAIL_W, SectionCx,
-    UiAction, UiState, browser, inspector, stage,
+    Selection, UiAction, UiState, Workspace, browser, inspector, stage,
 };
 use crate::windows::control_panel::{ControlPanelInputs, ControlPanelState};
-use crate::windows::scene_editor::SceneEditorState;
+use crate::windows::scene_editor::{EditMode, SceneEditorState};
 use crate::windows::theme;
 
 /// Render the Build workspace. Returns the single [`UiAction`] `app.rs` should
@@ -64,6 +65,65 @@ pub fn show(
     inputs: &ControlPanelInputs,
 ) -> UiAction {
     let mut actions: Vec<UiAction> = Vec::new();
+
+    // ── 0. Keyboard: one table, consumed before any widget sees it ──────
+    // 007-T1.10 — `ui::keymap::dispatch_egui` must run before the top bar
+    // (mode pills, Undo/Redo), the perform bar (Blackout/Freeze/Test/GO) or
+    // the stage render, or a previously-focused button can convert the
+    // `Space`/`Enter` this frame carries into a synthetic click of itself
+    // before the intended binding ever sees it — see that module's doc
+    // comment for the bug (found by T2.5, generalised by T3.2) and why
+    // ordering, not just consumption, is the fix.
+    //
+    // Builds a throwaway `SectionCx` from this function's own parameters —
+    // valid here because every field it borrows (`project`, `ui_state`,
+    // `panel`, `scene`, `actions`) is a plain `&mut` argument, not yet
+    // reborrowed by anything else this frame. The borrow ends with this
+    // block, well before the real `cx` further down needs the same fields.
+    let text_focus = ui.ctx().egui_wants_keyboard_input();
+    {
+        let key_ctx = KeyCtx {
+            workspace: ui_state.workspace,
+            mode: scene.mode,
+            selection_kind: SelectionKind::from(scene.selected),
+            text_focus,
+            drawing: ui_state.mask_draw.is_some(),
+            cues_len: project.cues.len(),
+        };
+        let key_actions = keymap::dispatch_egui(ui.ctx(), &key_ctx);
+
+        let selection = scene.selected;
+        let mut cx = SectionCx {
+            project,
+            ui_state,
+            selection,
+            inputs,
+            actions: &mut actions,
+            panel,
+            scene,
+        };
+        let mut arrow: Option<(Dir, bool)> = None;
+        for action in key_actions {
+            if let KeyAction::Nudge(dir, big) = action {
+                // Extracted rather than applied inline: `handle_corner_nudge`
+                // must run exactly once per frame regardless of whether an
+                // arrow fired (it also flushes a coalescing burst whose
+                // window elapsed on an otherwise idle frame — see its own
+                // doc comment), so the call below is unconditional.
+                arrow = Some((dir, big));
+            } else {
+                apply_key_action(action, &mut cx, text_focus);
+            }
+        }
+        // Build-only: the Perform space has no stage, no warp corners, no
+        // fixtures to nudge. `key_ctx.workspace` already kept `arrow` `None`
+        // there (`Nudge`'s scope is `Scope::Build`), but the flush must still
+        // be skipped outright in Perform since `cx.scene`/`cx.project` are
+        // still valid, just meaningless for this — cheaper to just gate here.
+        if key_ctx.workspace == Workspace::Build {
+            stage::handle_corner_nudge(&mut cx, arrow);
+        }
+    }
 
     // ── Modals (drawn on the context, claim no layout) ─────────────────
     // P2.8.1 — preset library browser. Take/put-back splits the borrow:
@@ -141,36 +201,6 @@ pub fn show(
 
     // ── Glossary (floating; 007-T4.3 turns it into `?` hovers) ─────────
     crate::windows::control_panel::show_glossary_window(ui.ctx(), &mut ui_state.glossary_open);
-
-    // 007-T1.6 — `1`–`9` fire cue n directly from the control window (spec
-    // §7), mirroring the output window's number-key handler
-    // (`controls/keyboard.rs`). Gated on `egui_wants_keyboard_input` so
-    // typing a digit into a rename box or a DragValue never fires a cue.
-    // T1.10 centralises every binding into one `keymap.rs` table consumed
-    // by both windows; this is the interim home.
-    if !ui.ctx().egui_wants_keyboard_input() {
-        const DIGIT_KEYS: [(egui::Key, u8); 9] = [
-            (egui::Key::Num1, 1),
-            (egui::Key::Num2, 2),
-            (egui::Key::Num3, 3),
-            (egui::Key::Num4, 4),
-            (egui::Key::Num5, 5),
-            (egui::Key::Num6, 6),
-            (egui::Key::Num7, 7),
-            (egui::Key::Num8, 8),
-            (egui::Key::Num9, 9),
-        ];
-        let len = project.cues.len();
-        for (key, digit) in DIGIT_KEYS {
-            if ui.input(|i| i.key_pressed(key)) {
-                if let Some(idx) = crate::ui::cues::fire_index_for_key(digit, len) {
-                    actions.push(UiAction::EmitCommand(
-                        crate::controls::Command::SceneRecall(idx),
-                    ));
-                }
-            }
-        }
-    }
 
     first_action(actions)
 }
@@ -341,4 +371,174 @@ fn first_action(actions: Vec<UiAction>) -> UiAction {
         tracing::debug!(dropped = extra, "more than one UiAction in a frame");
     }
     first
+}
+
+/// 007-T1.10 — apply one [`KeyAction`] resolved by `keymap::dispatch_egui`.
+/// This is the control window's half of "one table, two windows"; the
+/// output window applies the same actions against `EditingState` directly
+/// in `app.rs` (no `SectionCx` exists there).
+///
+/// `text_focus` is passed in rather than re-read from `cx` — `SectionCx` has
+/// no such field, and re-querying `egui::Context` here would be redundant
+/// with the snapshot `show` already took to build this frame's `KeyCtx`.
+fn apply_key_action(action: KeyAction, cx: &mut SectionCx, text_focus: bool) {
+    use crate::controls::Command;
+
+    match action {
+        KeyAction::SetMode(mode) => {
+            if cx.scene.mode != mode {
+                cx.scene.selected = crate::ui::topbar::selection_for_mode(cx.scene.selected, mode);
+                cx.scene.previous_mode = Some(cx.scene.mode);
+                cx.scene.mode = mode;
+                cx.selection = cx.scene.selected;
+            }
+        }
+        KeyAction::Escape => {
+            // A focused text widget (today: the browser's inline layer-
+            // rename box) owns `Escape` itself this frame — see
+            // `keymap::dispatch_egui`'s doc comment on why the key is left
+            // unconsumed for it. Running the ladder here too would also
+            // clear the scene selection/mode out from under an in-progress
+            // rename, which the text widget's own handling doesn't expect.
+            if text_focus {
+                return;
+            }
+            use crate::windows::scene_editor::{EscapeAction, escape_action};
+            let ladder = escape_action(
+                cx.ui_state.mask_draw.is_some(),
+                crate::controls::midi_learn::is_active(),
+                cx.scene.selected.is_some(),
+                cx.scene.mode,
+            );
+            match ladder {
+                EscapeAction::CancelDraw => cx.ui_state.mask_draw = None,
+                EscapeAction::CancelLearn => crate::controls::midi_learn::cancel(),
+                EscapeAction::ClearSelection => {
+                    cx.scene.selected = Selection::None;
+                    cx.scene.drag = None;
+                    cx.selection = Selection::None;
+                }
+                EscapeAction::LeaveMode => cx.scene.mode = EditMode::Layer,
+                EscapeAction::Nothing => {}
+            }
+        }
+        KeyAction::FireNextCue => cx.act(UiAction::FireNextCue),
+        KeyAction::FireCue(n) => {
+            if let Some(idx) = crate::ui::cues::fire_index_for_key(n, cx.project.cues.len()) {
+                cx.act(UiAction::EmitCommand(Command::SceneRecall(idx)));
+            }
+        }
+        KeyAction::Blackout => cx.act(UiAction::EmitCommand(Command::Blackout)),
+        KeyAction::Freeze => cx.act(UiAction::EmitCommand(Command::Freeze)),
+        KeyAction::TestPattern => cx.act(UiAction::EmitCommand(Command::CycleTestPattern)),
+        KeyAction::ToggleOverlay => cx.act(UiAction::EmitCommand(Command::ToggleEditorOverlay)),
+        KeyAction::ToggleLive => {
+            cx.act(if cx.inputs.is_go_live {
+                UiAction::RequestExitGoLive
+            } else {
+                UiAction::RequestEnterGoLive(crate::controls::GoLiveTarget::Both)
+            });
+        }
+        KeyAction::TogglePerformBuild => {
+            if cx.inputs.is_go_live {
+                cx.act(UiAction::RequestExitGoLive);
+            } else if cx.ui_state.workspace == Workspace::Perform {
+                cx.ui_state.workspace = Workspace::Build;
+            }
+        }
+        KeyAction::FitStage => cx.act(UiAction::FitStage),
+        KeyAction::ZoomIn => cx.act(UiAction::ZoomStage(1.25)),
+        KeyAction::ZoomOut => cx.act(UiAction::ZoomStage(0.8)),
+        KeyAction::ResetCorner => apply_reset_corner(cx),
+        KeyAction::Nudge(dir, big) => stage::handle_corner_nudge(cx, Some((dir, big))),
+        KeyAction::DeleteSelection => apply_delete_selection(cx),
+        KeyAction::Undo => cx.act(UiAction::RequestUndo),
+        KeyAction::Redo => cx.act(UiAction::RequestRedo),
+        KeyAction::ConfirmDraw => {
+            stage::mask_draw::confirm_draw(cx);
+        }
+    }
+}
+
+/// `⌘⌫` — reset the selected warp corner to its identity position. Moved
+/// here from `stage::handle_stage_view_input` (007-T1.10): same math as the
+/// Geometry section's "Reset corner" button
+/// (`inspector::geometry::corner_reset_target`), unchanged.
+fn apply_reset_corner(cx: &mut SectionCx) {
+    let Selection::WarpCorner {
+        layer,
+        corner: (r, c),
+    } = cx.selection
+    else {
+        return;
+    };
+    let Some(l) = cx.project.layers.get(layer) else {
+        return;
+    };
+    let target =
+        crate::ui::inspector::geometry::corner_reset_target(l.warp.rows, l.warp.cols, r, c);
+    let m = cx
+        .project
+        .set_layer_warp_corner_mutation(layer, r, c, target);
+    cx.push_mutation(m);
+}
+
+/// `Delete` / `⌫` — remove the selected layer / fixture / mask vertex
+/// (undoable). Generalises the fixture-only fast path that used to live in
+/// `stage::rig::RigOverlay::input` (007-T2.5) and the layer-only `⌘⌫` that
+/// used to live in `app.rs`'s post-render egui read (004-P2-followup) into
+/// one selection-kind-driven handler, per `KeyAction::DeleteSelection`'s
+/// gate (`keymap::deletable`): only these four selection kinds ever reach
+/// here.
+fn apply_delete_selection(cx: &mut SectionCx) {
+    use crate::project::command::Mutation;
+
+    match cx.selection {
+        Selection::Layer(idx) => {
+            if idx < cx.project.layers.len() {
+                cx.push_mutation(Mutation::RemoveLayer { idx });
+                cx.select(Selection::None);
+            }
+        }
+        Selection::Fixture(id) => {
+            let m = cx.project.remove_rig_fixture_mutation(id);
+            cx.push_mutation(m);
+            cx.select(Selection::None);
+        }
+        Selection::MaskVertex { layer, vertex } => {
+            let len = cx
+                .project
+                .layers
+                .get(layer)
+                .map(|l| l.warp.mask_polygon.len());
+            // Never remove below a triangle — same floor the mouse-driven
+            // shift-click removal in `stage::mod` enforces.
+            if len.is_some_and(|n| n > 3) {
+                cx.push_mutation(Mutation::RemoveLayerMaskVertex {
+                    layer_idx: layer,
+                    idx: vertex,
+                });
+                cx.select(Selection::None);
+            }
+        }
+        Selection::MaskGraphVertex {
+            layer,
+            node,
+            vertex,
+        } => {
+            if let Some(mut graph) = cx
+                .project
+                .layers
+                .get(layer)
+                .and_then(|l| l.mask_graph.clone())
+            {
+                if graph.remove_polygon_vertex(node, vertex) {
+                    let m = cx.project.set_layer_mask_graph_mutation(layer, Some(graph));
+                    cx.push_mutation(m);
+                    cx.select(Selection::None);
+                }
+            }
+        }
+        _ => {}
+    }
 }

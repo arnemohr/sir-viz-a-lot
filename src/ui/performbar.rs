@@ -21,7 +21,7 @@
 //! └────────────── left (natural) ──────────┘└────────── centre ──────────┘└──────────── right (meters) ───────────┘
 //! ```
 
-use egui::{Color32, Key, Layout, RichText, Stroke, Ui, Vec2};
+use egui::{Color32, Layout, RichText, Stroke, Ui, Vec2};
 
 use crate::controls::Command;
 use crate::project::schema::{Cue, Project};
@@ -127,18 +127,11 @@ pub fn show(
     inputs: &ControlPanelInputs,
 ) -> Option<UiAction> {
     let snap = &inputs.output_state_snapshot;
+    // 007-T1.10 — `Space` no longer read here: `ui::keymap::dispatch_egui`
+    // resolves and consumes it once, at the top of `shell::show`, before
+    // this bar (or anything else) renders — see that module's doc comment
+    // for why order matters (the focused-button fake-click bug).
     let mut action: Option<UiAction> = None;
-
-    // `Space` fires the next cue — as long as no text field has focus
-    // (`wants_keyboard_input`), so typing a space in a rename box or a
-    // DragValue never fires the show. Checked against the shared `Context`,
-    // so it applies regardless of which panel currently holds the pointer.
-    if !project.cues.is_empty()
-        && !ui.ctx().egui_wants_keyboard_input()
-        && ui.input(|i| i.key_pressed(Key::Space))
-    {
-        action = Some(UiAction::FireNextCue);
-    }
 
     egui::Frame::new()
         .fill(theme::BG_PANEL)
@@ -244,6 +237,7 @@ fn show_transport_cluster(
             .on_hover_text("Keyboard: B \u{2014} kills all output instantly");
         primitives::kbd(ui, "B");
         if resp.clicked() {
+            resp.surrender_focus(); // 007-T1.10 — see `ui::keymap`'s module doc
             out = Some(Command::Blackout);
         }
     }
@@ -269,6 +263,7 @@ fn show_transport_cluster(
             .on_hover_text("Keyboard: F");
         primitives::kbd(ui, "F");
         if resp.clicked() {
+            resp.surrender_focus();
             out = Some(Command::Freeze);
         }
     }
@@ -290,6 +285,7 @@ fn show_transport_cluster(
             .on_hover_text("Keyboard: T");
         primitives::kbd(ui, "T");
         if resp.clicked() {
+            resp.surrender_focus();
             out = Some(Command::CycleTestPattern);
         }
 
@@ -350,10 +346,9 @@ fn show_cue_transport(ui: &mut Ui, project: &Project, ui_state: &UiState) -> Opt
     let (prev_idx, next_idx) = prev_next(ui_state.next_cue, cues.len());
     let mut action = None;
 
-    if ui
-        .add_enabled(has_cues, egui::Button::new("\u{25C0}"))
-        .clicked()
-    {
+    let prev_resp = ui.add_enabled(has_cues, egui::Button::new("\u{25C0}"));
+    if prev_resp.clicked() {
+        prev_resp.surrender_focus(); // 007-T1.10 — see `ui::keymap`'s module doc
         action = Some(UiAction::SetNextCue(prev_idx));
     }
 
@@ -369,14 +364,18 @@ fn show_cue_transport(ui: &mut Ui, project: &Project, ui_state: &UiState) -> Opt
         go.on_disabled_hover_text("No cues in this show yet")
     };
     if go.clicked() {
+        // GO is the button most likely to still hold focus when `Space` is
+        // pressed again a moment later (it's the biggest target on the
+        // bar) — surrendering focus here is what keeps a second `Space`
+        // firing the *next* cue instead of re-clicking GO synthetically.
+        go.surrender_focus();
         action = Some(UiAction::FireNextCue);
     }
     primitives::kbd(ui, "Space");
 
-    if ui
-        .add_enabled(has_cues, egui::Button::new("\u{25B6}"))
-        .clicked()
-    {
+    let next_resp = ui.add_enabled(has_cues, egui::Button::new("\u{25B6}"));
+    if next_resp.clicked() {
+        next_resp.surrender_focus();
         action = Some(UiAction::SetNextCue(next_idx));
     }
 

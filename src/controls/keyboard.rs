@@ -2,18 +2,29 @@
 //! into [`Command`]s on `poll()`. T-M4-09.
 //!
 //! Wired by App::window_event: each `WindowEvent::KeyboardInput` pressed
-//! event is forwarded to `push_winit_key(physical_key)`. The buffered
-//! events drain on the next `InputState::poll()`.
+//! event is forwarded to `push_winit_key(physical_key)` **when
+//! `ui::keymap::resolve_winit` didn't already claim the key** (see
+//! `app.rs`'s `apply_output_window_key_action` and `ui::keymap`'s module
+//! doc). The buffered events drain on the next `InputState::poll()`.
 //!
 //! Mapping:
-//!   Space  -> TapTempo
-//!   1..9   -> SceneRecall(0..8)
-//!   B      -> Blackout
-//!   F      -> Freeze
+//!   Space       -> TapTempo (dual role: also CueGo when a cue is armed — apply_command)
+//!   ArrowRight  -> CueArmNext
+//!   ArrowLeft   -> CueArmPrev
+//!   Backspace   -> CueBackStep
 //!
-//! T-cycle test-pattern (M2) stays in the App's inline handling for now;
-//! this source doesn't emit a TestPattern event. T-M4-15 (control panel)
-//! may unify the input path later.
+//! 007-T1.10 removed `B`/`F`/`1`..`9` from this list: `Blackout`/`Freeze`/
+//! cue-fire-by-digit are unified into `ui::keymap`'s table now (`B`/`F` ->
+//! `KeyAction::Blackout`/`Freeze`; digits -> `KeyAction::FireCue`, gated on
+//! the live cue count rather than this module's old fixed `SceneRecall(0..8)`
+//! regardless of how many cues exist). What's left here is exactly the set
+//! `ui::keymap` deliberately does not claim for the output window: `Space`
+//! keeps its older TapTempo/CueGo dual role (a second, still-live
+//! cue-pointer system — see `ui::keymap`'s module doc), and arrows /
+//! `Backspace` keep meaning cue-navigation here rather than nudge/delete,
+//! since this window has no stage handles to nudge/delete blind.
+//!
+//! T-cycle test-pattern (M2) also moved to `ui::keymap` (`KeyAction::TestPattern`).
 
 use std::collections::VecDeque;
 
@@ -40,17 +51,6 @@ impl KeyboardSource {
             // Space → TapTempo (always); CueGo is dispatched from apply_command
             // when a cue is armed (Space has dual role: tap tempo + cue go).
             PhysicalKey::Code(KeyCode::Space) => Some(Command::TapTempo(TapSource::Keyboard)),
-            PhysicalKey::Code(KeyCode::KeyB) => Some(Command::Blackout),
-            PhysicalKey::Code(KeyCode::KeyF) => Some(Command::Freeze),
-            PhysicalKey::Code(KeyCode::Digit1) => Some(Command::SceneRecall(0)),
-            PhysicalKey::Code(KeyCode::Digit2) => Some(Command::SceneRecall(1)),
-            PhysicalKey::Code(KeyCode::Digit3) => Some(Command::SceneRecall(2)),
-            PhysicalKey::Code(KeyCode::Digit4) => Some(Command::SceneRecall(3)),
-            PhysicalKey::Code(KeyCode::Digit5) => Some(Command::SceneRecall(4)),
-            PhysicalKey::Code(KeyCode::Digit6) => Some(Command::SceneRecall(5)),
-            PhysicalKey::Code(KeyCode::Digit7) => Some(Command::SceneRecall(6)),
-            PhysicalKey::Code(KeyCode::Digit8) => Some(Command::SceneRecall(7)),
-            PhysicalKey::Code(KeyCode::Digit9) => Some(Command::SceneRecall(8)),
             // P6.4.2 — cue navigation.
             // CueGo: dispatched from the TapTempo handler in apply_command
             // when a cue is armed (dual role). Dedicated CueGo variant emitted
@@ -89,33 +89,31 @@ mod tests {
     }
 
     #[test]
-    fn b_and_f_emit_blackout_and_freeze() {
+    fn arrows_and_backspace_emit_cue_nav() {
         let mut src = KeyboardSource::new();
-        src.push_winit_key(PhysicalKey::Code(KeyCode::KeyB));
-        src.push_winit_key(PhysicalKey::Code(KeyCode::KeyF));
-        let events = src.poll();
-        assert_eq!(events.len(), 2);
-        assert!(matches!(events[0], Command::Blackout));
-        assert!(matches!(events[1], Command::Freeze));
-    }
-
-    #[test]
-    fn digits_emit_scene_recall_zero_indexed() {
-        let mut src = KeyboardSource::new();
-        for code in [KeyCode::Digit1, KeyCode::Digit5, KeyCode::Digit9] {
-            src.push_winit_key(PhysicalKey::Code(code));
-        }
+        src.push_winit_key(PhysicalKey::Code(KeyCode::ArrowRight));
+        src.push_winit_key(PhysicalKey::Code(KeyCode::ArrowLeft));
+        src.push_winit_key(PhysicalKey::Code(KeyCode::Backspace));
         let events = src.poll();
         assert_eq!(events.len(), 3);
-        assert!(matches!(events[0], Command::SceneRecall(0)));
-        assert!(matches!(events[1], Command::SceneRecall(4)));
-        assert!(matches!(events[2], Command::SceneRecall(8)));
+        assert!(matches!(events[0], Command::CueArmNext));
+        assert!(matches!(events[1], Command::CueArmPrev));
+        assert!(matches!(events[2], Command::CueBackStep));
     }
 
     #[test]
     fn unmapped_keys_ignored() {
         let mut src = KeyboardSource::new();
-        src.push_winit_key(PhysicalKey::Code(KeyCode::KeyT)); // T is M2 inline
+        // 007-T1.10 — B/F/T/digits are `ui::keymap`'s job now
+        // (`apply_output_window_key_action`); this source never sees them
+        // reach `push_winit_key` in practice (the caller only forwards a
+        // key here when `resolve_winit` didn't already claim it), but the
+        // mapping itself no longer knows about them either, belt-and-
+        // suspenders.
+        src.push_winit_key(PhysicalKey::Code(KeyCode::KeyB));
+        src.push_winit_key(PhysicalKey::Code(KeyCode::KeyF));
+        src.push_winit_key(PhysicalKey::Code(KeyCode::KeyT));
+        src.push_winit_key(PhysicalKey::Code(KeyCode::Digit1));
         src.push_winit_key(PhysicalKey::Code(KeyCode::Escape));
         src.push_winit_key(PhysicalKey::Code(KeyCode::KeyA));
         assert!(src.poll().is_empty());

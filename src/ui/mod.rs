@@ -65,6 +65,7 @@ pub mod browser;
 pub mod cues;
 pub mod fx_picker;
 pub mod inspector;
+pub mod keymap;
 pub mod perform;
 pub mod performbar;
 pub mod primitives;
