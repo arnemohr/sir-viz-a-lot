@@ -306,6 +306,32 @@ stated target.
 
 ## 5. Release + phase plan
 
+**Status 2026-09-19.** `specs/007-ui-overhaul.md` (the UI overhaul that
+turned rmap into a rig controller — see its own spec for the full
+object model and workspace) landed in parallel with, not as a numbered
+entry in, the phase table below; it is the biggest single UI change since
+v3.0 and resolves most of §6's M-rank punch list from the 2026-05-10
+review:
+
+- **Closed:** M1 (Blackout panic-grade — the Perform bar), M2 (Go-live has
+  a one-step confirm + a visible NEXT/LIVE state per cue tile), M3 (four
+  peer mode pills `V W M R`, Advanced demoted out of existence), M4
+  (selected object draws in accent, everything else ghosted), M5 (one
+  docked inspector replaces the Advanced rail + context panel), M7
+  (Transform's triple redundancy is gone — placement is the mesh, one
+  home in Geometry), M8 (mode pills are the only entry to Warp/Mask; the
+  context-panel buttons are deleted along with the panel itself).
+- **Still open:** M6 (the OS window title is still the literal string
+  `"rmap control"` — `src/windows/control.rs` — never flips to the
+  project filename; the top bar's in-UI project-name label with its `*`
+  dirty indicator is unchanged from pre-007 and was never what M6 asked
+  for).
+- Several I-rank items rode along as a side effect rather than being
+  independently verified: I6 (cue tile states), I7 (output status chips in
+  the top bar), I11 (mode-tinted stage frame). Nobody has re-run the I/N
+  list end-to-end against the new UI; treat anything not named above as
+  unassessed, not closed.
+
 Per-release and per-phase specs live in their own files; this section is
 the index. The 004-series covers everything from v3.1 onward.
 

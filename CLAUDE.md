@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`rmap` is a single-machine, single-projector projection-mapping tool (Rust + wgpu + egui) targeted at small live shows. v1 is **macOS-only** by design (objc2 family for display-sleep prevention, App Nap suppression, monitor names). The product direction in `specs/roadmap.md` deliberately constrains scope: photo-driven scene composition over generic media-server breadth.
+`rmap` is a single-machine **rig controller** (Rust + wgpu + egui) for small live shows: projection mapping onto reflective sculptures/architecture (one or two projectors, corner-pin/bezier warp, mask composition) and programming Art-Net LED strips/panels placed on a 2D stage plan, simulated on screen whether or not hardware is connected — one show file, one window, per `specs/007-ui-overhaul.md`. v1 is **macOS-only** by design (objc2 family for display-sleep prevention, App Nap suppression, monitor names). The product direction in `specs/roadmap.md` deliberately constrains scope: rig-first composition over generic media-server breadth.
 
-A spec-driven workflow is in active use. Numbered task IDs in commit messages (`T-MN-YY`, `003-T1.16`) refer to entries in `specs/00X-tasks*.md`. When picking up work, read the relevant `specs/` doc first — it usually documents the *why* and the acceptance criteria, not just the diff.
+A spec-driven workflow is in active use. Numbered task IDs in commit messages (`T-MN-YY`, `003-T1.16`, `007-T1.10`) refer to entries in `specs/00X-tasks*.md`. When picking up work, read the relevant `specs/` doc first — it usually documents the *why* and the acceptance criteria, not just the diff.
 
 ## Subdirectory guides — load-bearing
 
@@ -15,6 +15,7 @@ Nested `CLAUDE.md` files live next to the code they govern; Claude Code auto-loa
 - **`src/project/CLAUDE.md`** — scene snapshot invariants (`restore_scene` ≠ `restore`, `snapshots_share_layer_topology` gating); `Mutation` Reverse-storage rules (whole-enum, effects-vec, snapshot); the `Command` vs `Mutation` separation.
 - **`src/render/CLAUDE.md`** — GPU bring-up split (device before surface), per-frame render-graph order (including the Look chain — the per-layer `Vec<EffectNode>` that is the unified treatment + effects surface), surface-acquisition outcome mapping, the `panic_restore` frame wrapper, build-time WGSL validation.
 - **`src/ui/CLAUDE.md`** — the 007 workspace shell: the five regions and the panel-declaration order that produces them; the three registries (inspector section / browser section / stage overlay) and the "add a section in 2 files" recipe; `SectionCx`'s borrowing rules (mutations not field writes, `cx.select` not `scene.selected`); and the invariant that `Selection` is the single source of truth.
+- **`src/rig/CLAUDE.md`** — the Rig data/runtime/UI split; coherence rules (stage-normalised placement, wiring order = address order, universe-rollover pixel counts, colour order applied at pack time); what is and isn't wired (no GPU lighting tap yet; `LumaKey`/`ChromaKey` mask nodes are no-ops).
 
 ## Commands
 
@@ -62,23 +63,34 @@ Heavier checks (clippy `--all-features`, the full test suite, doctests) live in 
 
 ## Architecture (big picture)
 
-`src/main.rs` is intentionally thin (CLI + `tracing` setup → `App::run`). The interesting wiring lives in **`src/app.rs`** (~2k lines) — read it before making structural changes.
+`src/main.rs` is intentionally thin (CLI + `tracing` setup → `App::run`). The interesting wiring lives in **`src/app.rs`** (~8.4k lines — check `wc -l src/app.rs` before trusting this number, it only grows) — read it before making structural changes.
 
 ### State machine (`AppState` in `src/app.rs`)
 
-`Booting → Editing` is the only path that exists today; the other variants are scaffolded for Spec 003:
+Six variants, all live (none are unreached scaffolding today):
 
 - `Booting` — pre-`resumed`; CLI parsed, monitors not yet known.
-- `Launcher(LauncherState)` — first-run window flow (T-003-T2.\*; not yet populated).
-- `Editing(EditingState)` — control + output windows live; the bulk of runtime state hangs off `EditingState`.
-- `GoLive(EditingState)` — same payload as `Editing`, fullscreen on the projector (T-003-T4.16/17).
-- `Failed(FailureKind)` — project-load / audit-critical / render-init failures (T-003-T1.44).
+- `Launcher(LauncherState)` — first-run window: Recent shows / New show / Demos.
+- `Editing(EditingState)` — control + output windows live; the bulk of runtime state hangs off `EditingState`; the UI shell (`src/ui/`, below) renders inside it.
+- `GoLive(EditingState)` — same payload as `Editing`, fullscreen on the projector; also reachable windowed via the top bar's Perform space (`ui::Workspace::Perform`) without a state transition.
+- `SceneWizard(SceneWizardState)` — the five-step scene-template wizard overlay; `EditingState` is moved out of `Editing` on entry and back on commit/cancel.
+- `Failed(FailureKind)` — project-load / audit-critical / render-init failures.
 
-Per-state `ControlFlow`: `Editing`/`GoLive` use `Poll` (vsync-driven redraws); `Launcher`/`Failed` use `Wait` (idle, battery-friendly). macOS may fire `resumed` more than once; `AppState::is_running` guards the re-init path.
+Per-state `ControlFlow`: `Editing`/`GoLive`/`SceneWizard` use `Poll` (vsync-driven redraws, so the canvas keeps animating behind the wizard); `Launcher`/`Failed` use `Wait` (idle, battery-friendly). macOS may fire `resumed` more than once; `AppState::is_running` guards the re-init path.
 
 **For GPU lifecycle and the per-frame render graph, see `src/render/CLAUDE.md`.**
 
 **For scene snapshot invariants and `Mutation` Reverse-storage rules, see `src/project/CLAUDE.md`.** Both are auto-loaded when you work in those directories.
+
+### UI (`src/ui/`)
+
+The workspace shell (spec `007-ui-overhaul.md`): one window, five regions (top bar, browser, stage, inspector, perform bar), rendered inside `AppState::Editing`/`GoLive`. Three things you should know before touching it:
+
+- **Three registries, rebuilt every frame** — `InspectorSection` (`ui/inspector/registry.rs`), `BrowserSection` (`ui/browser/registry.rs`), `StageOverlay` (`ui/stage/mod.rs::overlays()`). A new capability is a new file plus one registry line; see `src/ui/CLAUDE.md` for the recipe.
+- **`Selection` is the single source of truth** (`ui/selection.rs`) — one value the browser, stage, and inspector all read and write; selecting a mask vertex or a fixture switches mode as a side effect (`Selection::implies_mode`).
+- **`UiAction`** (`ui/action.rs`) is how a section reaches outside its own borrow — GPU, windows, threads — since `SectionCx` cannot touch `EditingState` directly; `app.rs`'s dispatch match is exhaustive, so a new variant fails to compile until handled. Keyboard is unified the same way: `ui::keymap::BINDINGS` is the one binding table both windows resolve against (`specs/keyboard-accelerators.md` is generated from it).
+
+**For the Rig's own data/runtime/UI split, see `src/rig/CLAUDE.md`.**
 
 ### Live input
 
@@ -109,6 +121,6 @@ Logs land in `~/Library/Logs/rmap/rmap.log` (daily rolling); `RUST_LOG` override
 
 When implementing a numbered task:
 
-1. Read the matching spec section (e.g. `specs/003-tasks-phase-1.md` for `T-003-T1.*`).
-2. Match the commit-message style: `003-T1.17: proptest harness for Mutation Reverse-storage round-trip`.
+1. Read the matching spec section (e.g. `specs/007-ui-overhaul.md` for `007-T<wave>.<n>`).
+2. Match the commit-message style: `007-T2.3: rig pixel mapper + universe packer (rollover, colour order, conflicts)`.
 3. Acceptance criteria in the spec are part of the task — verify them, don't just "write the code that fits the title".

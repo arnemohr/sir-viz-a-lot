@@ -1,21 +1,28 @@
 # rmap
 
-rmap is a projection-mapping tool for small live shows — one laptop in the
-booth driving one or two projectors at a club, gallery, warehouse, or event.
-Drop in a photo, a video, or a logo; warp it to fit the wall; stack effects
-that move with the music; save the whole setup as a project file you can
-reload at the next gig.
+rmap is a rig controller for small live shows — one laptop driving a
+projector onto reflective sculptures or architecture, and/or a set of
+Art-Net LED strips and panels arranged around the room, from **one show
+file, in one window**. Drop in a photo or video, warp it onto the wall;
+place a strip or panel anywhere on the stage and give it a palette; save a
+cue; go live. No calibration rig, no second machine, no shader writing.
 
 If you've used VJ software or a media server before, the pieces will look
-familiar. If not, the guide below walks you from zero to a visually striking
-scene in about fifteen minutes — no coding, no shader writing.
+familiar. If not, [Your first show](#your-first-show) below walks you from
+zero to a warped image plus a running LED strip in about ten minutes.
 
 **Media supported today:** SVG, PNG, JPG; H.264 video (mp4 / mov / m4v).
+**Lighting supported today:** Art-Net DMX strips and panels, simulated live
+on screen whether or not real hardware is plugged in.
 
-See `specs/screenshots/2026-09-19-v4-launcher.jpg` for the launcher, and
-`specs/screenshots/2026-09-19-v4-demo-film-strip.jpg` /
-`specs/screenshots/2026-09-19-v4-demo-led-wall.jpg` for two of the bundled
-demos rendering on the stage.
+See `specs/screenshots/2026-09-19-v4-*.jpg` for the current UI: `launcher`,
+`topbar-wide` / `topbar-narrow`, `browser-layers`, `stage-layer` /
+`stage-warp` / `stage-mask`, `inspector-layer` / `inspector-output` /
+`inspector-show`, `rig-stage` / `rig-fixture` / `rig-universe`,
+`performbar`, `perform` / `perform-fired`, `cues`, `mask-graph`,
+`warp-cornerpin` / `warp-bezier` / `warp-nudge`, `look-picker` /
+`look-picker-search`, `add-fx-picker` / `add-fx-result`, `artnet-table` /
+`artnet-live`, and `demo-film-strip` / `demo-led-wall`.
 
 ## Getting rmap on your machine
 
@@ -27,7 +34,8 @@ There is no public prebuilt app yet. You'll need either:
   drag it into `/Applications` and launch it like any Mac app.
 
 macOS is the only supported platform in v1 — the live-show features
-(display-sleep prevention, app-nap suppression) are macOS-specific by design.
+(display-sleep prevention, App Nap suppression) are macOS-specific by
+design.
 
 ## Quick start
 
@@ -35,21 +43,111 @@ macOS is the only supported platform in v1 — the live-show features
    shows**, **New show**, and **Demos**.
 2. Pick a card in **Demos** — one of five built-in demos, each with a
    thumbnail and a one-line description:
-   - **Window Glow** — a lit architectural still.
-   - **Film Strip** — four photo layers in a 2×2 collage.
-   - **Test Grid** — alignment grid, useful for verifying the warp.
-   - **Ripple Wash** — animated ripple along a mask edge.
-   - **LED Wall** — two Art-Net strips and a 16×16 panel framing a photo,
-     the starting point for the Rig workflow (strips, panels, palettes).
+   - **Window Glow** — one warped photo layer, the smallest possible show.
+   - **Film Strip** — four photo layers composited into a 2×2 collage.
+   - **Test Grid** — SVG registration grid for projector alignment.
+   - **Ripple Wash** — a procedural FX layer: a mask-edge ripple wash.
+   - **LED Wall** — two Art-Net strips + a 16×16 panel framing a photo,
+     the starting point for the Rig workflow.
 3. To use your own visuals, pick a show from **Recent shows**, click
-   **Start a new show**, or drag a JPG, PNG, SVG, or MP4 onto the canvas
-   after a project is open.
-4. Drag the **warp corners** on the canvas until the image lines up with
-   the wall or screen.
-5. Tap **Save** in the toolbar — the project becomes a `.rmap.json` file
-   you can reload next time.
+   **New show**, or drag a JPG, PNG, SVG, or MP4 onto the stage once a
+   project is open.
+4. Press **W** for Warp mode and drag the corner handles until the image
+   lines up with the wall or screen.
+5. Save (top bar) — the project becomes a `.rmap.json` file you can reload
+   next time.
 
 That's the floor. Everything else is decoration.
+
+---
+
+## The workspace
+
+One window, two spaces, five regions:
+
+```
+┌ TOP BAR ─ file · undo/redo ┃ V W M R ┃ BPM · Cue n/N ┃ outputs ● ┃ Perform ▶ ┐
+├ BROWSER ─┬─ STAGE ─────────────────────────────────────┬─ INSPECTOR ────────┤
+│ Layers   │  the output frame, letterboxed to fit;      │ header: selection  │
+│ Rig      │  overlays change with the mode (outlines,   │ sections filtered  │
+│ Cues     │  warp handles, mask polygon, rig pixels)    │ by what's selected │
+├ PERFORM BAR ─ ■ BLACKOUT B · Freeze F · Test T ─── ◀ GO ▶ Space ─── meters ─┤
+```
+
+- **Top bar** — file actions and undo/redo on the left; the four mode
+  pills in the middle; BPM, tap tempo, and the current cue on the right of
+  that; output status chips; **Perform ▶** at the far right. Never wraps.
+- **Browser** (left) — three sections: **Layers**, **Rig**, **Cues**. Each
+  row shows a kind glyph and a name (double-click to rename); hovering
+  reveals state icons (eye / S / M for layers, universe/channel for
+  fixtures). Drag to reorder layers. A `+` at the bottom of each section
+  adds one.
+- **Stage** (centre) — the output frame, live. Only the selected object
+  draws at full opacity in the accent colour; everything else is ghosted.
+- **Inspector** (right) — always present (collapsible to a narrow rail,
+  never closable). Its header shows what's selected; the sections below it
+  come from the current selection — a layer shows Source · Look ·
+  Geometry · Mask · Bindings, a fixture shows Fixture · Content, a
+  universe shows Universe, a cue shows Cue, an output shows Output.
+  Select nothing and it shows **Show**: master trims, outputs, Art-Net,
+  project, diagnostics.
+- **Perform bar** (bottom) — Blackout (red, unmissable), Freeze, Test
+  pattern on the left; the cue transport (◀ GO ▶, bound to `Space`) in the
+  middle; fps / DMX / audio meters on the right.
+
+### Modes
+
+Four modes, one key each, shown as pills in the top bar:
+
+| Key | Mode | What it's for |
+|---|---|---|
+| `V` | **Layer** | Select, move, and scale layers as whole objects |
+| `W` | **Warp** | Drag corner-pin or bezier handles to fit a surface |
+| `M` | **Mask** | Draw and edit the polygon(s) that shape a layer |
+| `R` | **Rig** | Place and select LED fixtures on the stage |
+
+### Build vs. Perform
+
+**Build** is everything above — browser, stage with editing overlays,
+inspector. **Perform** swaps the same window into a running-the-show
+layout: numbered cue rows with timing and state (idle / next / live), a
+large **GO**, Blackout / Freeze, meters, and a live output thumbnail — no
+editing affordances at all. Reach it with the top bar's **Perform ▶**
+button, the `L` key, or `⌘.` to come back to Build. There is nothing to
+edit by accident once you're there.
+
+---
+
+## Your first show
+
+A ten-minute walkthrough that touches projection, masking, and the LED
+Rig in one pass.
+
+1. **New show** from the launcher, or drag a photo onto an empty stage —
+   it becomes your first layer.
+2. Press **W** (Warp mode) and drag the four corner handles until the
+   image lines up with your wall or screen.
+3. Press **M** (Mask mode), click to place a polygon around the part of
+   the image you want visible, and double-click to close it.
+4. Press **R** (Rig mode). In the browser's **Rig** section, click
+   `+` → **Add strip**, then `+` → **Add panel** and pick 16×16. Both
+   fixtures spawn selected, at stage centre, already animating with a
+   default look.
+5. Drag each fixture on the stage to place it around the image; drag a
+   corner to resize a panel's grid.
+6. With the strip selected, open the inspector's **Content** section and
+   pick the **Rainbow** effect.
+7. Select the panel and pick **Breathe** instead, so the two fixtures read
+   differently.
+8. Press **V** (Layer mode), select the image layer, and save the current
+   look as a cue from the browser's **Cues** section.
+9. Click **Perform ▶** (or press `L`). Press **Space** to fire the cue —
+   the row you saved goes live.
+10. Press **B** to Blackout everything — projector and LEDs in the same
+    frame — press **B** again to bring it back, then **⌘.** to return to
+    Build.
+
+No menu, no project file editing, no reading past this point required.
 
 ---
 
@@ -64,7 +162,7 @@ Tell rmap what you want; the recipe below tells you which buttons to click.
 | A logo that flashes on every beat | [Recipe 3](#recipe-3--beat-strobed-logo) |
 | Glowing particles drifting through a window or portal | [Recipe 4](#recipe-4--particles-on-architecture) |
 | A heavy, trippy, posterised colour-shift abstract | [Recipe 5](#recipe-5--trippy-colour-shift) |
-| A full immersive scene with one click | [Scene templates](#scene-templates--the-five-minute-stage-look) |
+| Strips and panels that fill a room without touching hardware | [Rig](#rig) |
 
 Each recipe is a short click sequence. None require coding or shader work.
 
@@ -72,22 +170,22 @@ Each recipe is a short click sequence. None require coding or shader work.
 
 ## Vocabulary primer
 
-Three words that matter:
-
 - **Layer** — one image, video, SVG, or generative element on the wall.
   A project can have many; they stack like Photoshop layers.
-- **Effect** — a process applied to *one* layer (Color, Blur, Transform,
-  Tint, Treatment, Feedback). Each layer has its own effect stack; they
-  run in order.
-- **Modulator** — what makes an effect parameter move on its own (BPM
-  tap, audio band, MIDI knob, internal sine LFO, …).
-- **Mask** — the polygon that defines where the layer is visible on the
-  wall. Outside the polygon, the layer is invisible.
+- **Effect / Treatment** — a process applied to *one* layer (Color, Blur,
+  Transform, Tint, Feedback, or an image-grammar Treatment such as
+  tone-map or posterize). Each layer has its own stack, run in order —
+  this is the inspector's **Look** section.
+- **Modulator** — what makes a parameter move on its own (BPM tap, an
+  audio band, MIDI CC, OSC, or an internal LFO).
+- **Mask** — the polygon(s) that define where a layer is visible on the
+  wall. Outside it, the layer is invisible.
+- **Fixture** — one Rig object (a strip or a panel of pixels) placed on
+  the stage and patched to a DMX universe. See [Rig](#rig).
 
-Whenever a slider supports a modulator, there is a small combobox next to
-it (showing "fixed value" by default). Click that combobox to change the
-source — "fixed value" / "sine" / "tri" / "noise" / "bpm" / "audio" /
-"osc" / "midi".
+Any modulatable parameter shows a small chip at the right edge of its row.
+Click it to pick a source — fixed value / sine / tri / noise / bpm /
+audio / osc / midi. Right-click the row's label to arm MIDI-learn directly.
 
 ---
 
@@ -95,122 +193,84 @@ source — "fixed value" / "sine" / "tri" / "noise" / "bpm" / "audio" /
 
 ### Recipe 1 — Photo that breathes with the beat
 
-1. Drag a PNG or JPG onto the canvas. The image becomes a layer in the
-   left rail with a default effect stack (Color → Blur → Transform — all
-   inert at default values).
-2. Click the layer to select it. The right panel shows its effects.
-3. Find the **Transform** effect. Next to the **Scale X** slider, change
-   the modulator combobox from "fixed value" to **bpm**.
-4. The picker reveals three numbers: **divisor**, **amp**, **offset**.
-   Set `offset = 1.0`, `amp = 0.05`, `divisor = 1` — meaning one full
-   breath cycle per beat, centred at scale 1.0, breathing ±5 %.
-5. Repeat for **Scale Y**.
-6. Tap the tempo: press **Space** four times in time with the kick. The
-   BPM HUD in the top chrome shows the tempo and the tap source ("Space").
-   Or feed in MIDI Clock from your DJ controller — see [Sync to
-   music](#sync-to-music).
+1. Drag a PNG or JPG onto the stage. It becomes a layer with an empty
+   Look chain.
+2. Select it (`V` mode) and open the inspector's **Look** section.
+3. Click **+** to add a **Transform** effect. Click its Scale X row's
+   binding chip and choose **bpm**.
+4. Set `offset = 1.0`, `amp = 0.05`, `divisor = 1` — one full breath per
+   beat, centred at scale 1.0, breathing ±5 %. Repeat for Scale Y.
+5. Tap tempo: press **Space** four times in time with the kick, or feed
+   in MIDI Clock from a DJ controller.
 
-Push `amp` higher for stronger pulses; raise `divisor` to slow it down
-(2 = one cycle every 2 beats).
+Push `amp` higher for stronger pulses; raise `divisor` to slow it down.
 
-**Watch out for:** if the image has straight edges, large `amp` will
-bleed past the mask boundary visibly. Use `Cover` fit (see Source fit
-below) and a tight mask polygon to hide it.
+**Watch out for:** large `amp` on a straight-edged image can bleed past
+the mask. Draw a tight mask polygon (`M` mode) to hide it.
 
 ### Recipe 2 — Video with motion trails
 
-1. Drag a `.mp4` / `.mov` / `.m4v` onto the canvas. The video auto-plays
-   in a loop.
-2. Select the layer. In the right panel, click **+ Add effect** →
-   **Feedback**.
-3. Drag the **decay** slider up — the higher the decay, the longer the
-   trails. Try **0.85** to start. `offset` shifts the previous frame
-   before re-blending; small non-zero offsets give directional motion
-   smear.
-4. Optional: change the **decay** modulator to **audio** (needs audio
-   build; see below), band 0 or 1 for bass-driven smear, amp around 0.3,
-   offset 0.7.
+1. Drag a `.mp4` / `.mov` / `.m4v` onto the stage. It auto-plays in a loop.
+2. Select the layer, open **Look**, and add a **Feedback** effect.
+3. Drag its **decay** slider up — try `0.85` to start; higher holds trails
+   longer. `offset` shifts the previous frame before re-blending, for
+   directional smear.
+4. Optional: bind **decay** to **audio** band 0 or 1 for bass-driven smear.
 
-**Watch out for:** decay ≥ 0.95 never fully fades — anything you paint
-stays effectively forever. Looks great for ten seconds, then you want to
-clear it. Mute the layer briefly (M button in the left rail) to reset.
+**Watch out for:** decay ≥ 0.95 never fully fades. Mute the layer (browser
+row's **M** button) briefly to reset it.
 
 ### Recipe 3 — Beat-strobed logo
 
-1. Drag an SVG or transparent PNG onto the canvas.
-2. Select the layer. In the right panel under **Layer**, change the
-   **Opacity** slider's modulator combobox from "fixed value" to **bpm**.
-3. Set `offset = 0.5`, `amp = 0.5`. Pick a **rate** from the dropdown:
-   `1 (every beat)` is the default (`0.5 ± 0.5 · sin(2π·t/beat)`).
-   `1/2 (double-time)` doubles the rate; `2 (half-time)` halves it;
-   `4 (quarter-time)` makes opacity ride once per bar.
-4. Tap tempo via **Space** or sync to MIDI Clock.
+1. Drag an SVG or transparent PNG onto the stage; select it.
+2. In the inspector's **Source** section, find **Opacity** and click its
+   binding chip → **bpm**.
+3. Set `offset = 0.5`, `amp = 0.5`, and pick a divisor (`1` = every beat,
+   `2` = half-time, `4` = once per bar).
+4. Tap tempo with **Space**, or sync to MIDI Clock.
 
-**Watch out for:** strobing above ~3 Hz can trigger photosensitive
-seizures in a small fraction of the audience. Warn the room or keep
-strobe rate low. The **B (Blackout)** key kills output instantly if you
-need an emergency cut.
+**Watch out for:** strobing above ~3 Hz risks photosensitive reactions in
+a small fraction of the audience — keep the rate low, or lean on **B**
+(Blackout) as an instant cut if needed.
 
 ### Recipe 4 — Particles on architecture
 
-1. Drop a photo of the wall as a reference layer. Mute it (`M` button)
-   so it doesn't render — you'll see only the particles on top of black.
-2. Add an FX layer: layer picker → **+ FX layer**.
-3. Select the FX layer. Open **Advanced → Selected layer → FX Preset**.
-   The preset browser opens.
-4. In the **Particle** family, pick one of:
-   - **Constrained drift** — particles drift around inside the mask.
-   - **Edge emission** — particles spawn along the mask boundary.
-   - **Flow field** — particles follow a curl-noise flow field.
-   - **Collision reflection** — particles bounce off the mask polygon.
-5. Draw a mask polygon in **Mask mode** matching the wall feature you
-   want lit (window, doorway, alcove). Tag it as **Window** or **Portal**
-   from the small palette in Mask mode.
-6. Unmute the reference photo once you're happy with the particle
-   behaviour. Keep it muted for clean particle-only renders.
+1. Drop a reference photo of the wall, then mute it (browser row's **M**)
+   so only the particles show.
+2. In the browser's **Layers** section, click **+ Add layer ▾ → FX
+   preset…**. Pick one of the **Particle** family: constrained drift, edge
+   emission, flow field, or collision reflection.
+3. Press **M** and draw a mask polygon over the wall feature you want lit
+   (window, doorway, alcove); tag it **Window** or **Portal** from the
+   inspector's **Mask** section.
+4. Unmute the reference photo once you like the particle behaviour.
 
-**Watch out for:** there is also a basic **Particles** preset (without
-"constrained" / "edge" / "flow" / "collision" in the name) that is
-hardcoded to the centre 40 % of the layer regardless of mask. Use the
-four mask-aware presets above. Tagging the mask polygon as **Window** /
-**Portal** is what unlocks zone-aware preset behaviour.
+**Watch out for:** the plain **Particles** preset (without "constrained" /
+"edge" / "flow" / "collision" in its name) ignores the mask entirely. Use
+the four mask-aware presets above; tagging the mask's zone role is what
+makes them read it.
 
 ### Recipe 5 — Trippy colour shift
 
-1. Drag an image or video onto the canvas.
-2. Select the layer. Open **Advanced → Selected layer → Treatment**.
-   (Treatment is only available on Image and Video layers — SVG / FX /
-   NDI layers show a greyed-out panel.)
-3. From the preset combobox, pick **Palette / posterize**. Drag the
-   bit-depth slider down — lower bit depths give chunkier, more posterised
-   colour. Enable ordered dither for a stippled look.
-4. Back in the layer's effect stack, **+ Add effect** → **Color**.
-   Change the **hue** modulator combobox to **bpm** and set
-   `divisor = 16, amp = 1.0, offset = 0.0` — one full hue rotation every
-   16 beats.
-5. Optional: stack **+ Add effect** → **Tint**, set the colour and the
-   mode (Multiply / Add / Screen). Tint with `amount` modulated by
-   audio band 4 or 5 for a glow that responds to mids.
+1. Drag an image or video onto the stage and select it.
+2. In the inspector's **Look** section, click **+**, find **Palette /
+   posterize** under Treatment, and add it.
+3. Drag the bit-depth slider down for chunkier colour; enable ordered
+   dither for a stippled look.
+4. Add a **Color** effect below it; bind **hue** to **bpm**, `divisor =
+   16` for one hue rotation every 16 beats.
 
-**Watch out for:** Treatment is an image-grammar concept and only applies
-to Image and Video layers. On SVG / FX / NDI layers, build the look from
-Color + Tint + Blur effects instead.
+**Watch out for:** every Treatment preset lives in the same **Look**
+add-picker as the regular effects now — search by name if the grouping
+doesn't put it where you expect.
 
 ### Scene templates — the five-minute stage look
 
-Click **New scene…** in the toolbar. A five-step wizard opens:
-
-1. **Template** — pick from eight built-in templates.
-2. **Media** — drop photos / videos into each slot via the native file
-   picker.
-3. **Zones** — match your project's tagged masks to the template's
-   declared zone roles. Templates instantiate even with no zone matches,
-   they just look better when zones line up.
-4. **Palette & Mood** — Warm / Cool / Neutral, Calm / Energetic / Ethereal.
-5. **Tempo** — turn on BPM sync to lock animations to the project clock.
-
-Press **Confirm** (or Return) and a complete scene appears in the layer
-list. **Cmd-Z** undoes the entire wizard in one step.
+Open the top bar's **… ▾** menu → **Scene wizard…**. A five-step wizard
+opens: pick a template, assign media to each slot, match zone roles,
+choose a palette and mood, and optionally turn on BPM sync. Press
+**Confirm** and a complete scene appears in the Layers browser. `⌘Z` undoes
+the whole wizard in one step.
 
 | Template | Best for |
 |---|---|
@@ -222,10 +282,6 @@ list. **Cmd-Z** undoes the entire wizard in one step.
 | Architectural Wash | Ripple wash along edges of a wall mask |
 | Light Spill from Windows | Warm interior light spilling out of windows |
 | Mask-Edge Ripple Wash | Pure ripple animation on the mask edge |
-
-Templates are portable. Once you've built a look in one project you can
-export it as a `.rmap-preset.json` for FX, or save the whole scene to a
-`.rmap-scene-pack.zip` for sharing.
 
 ---
 
@@ -241,258 +297,204 @@ export it as a `.rmap-preset.json` for FX, or save the whole scene to a
 | **FX layer** | Procedural shader preset | Particles, fluid simulation, mask-edge animation |
 | **NDI** | Live network stream | Output from another machine (TouchDesigner, Resolume…) |
 
-Every layer carries its own warp corners, mask polygon, blend mode,
-opacity, and effect stack.
+Every layer carries its own warp geometry, mask, blend mode, opacity, and
+Look chain. Placement itself — position, size, rotation — is the mesh:
+drag the whole layer in `V` mode, or read/drag its derived position/size/
+rotation numbers in the inspector's **Geometry** section. There is no
+separate "Transform" field to fight with.
 
-Image and SVG layers expose **Source fit** (Cover / Contain / Stretch +
-focal X / Y for Cover). Video layers add **Playback speed** (0.25× – 4×,
-log slider), **Loop mode** (Loop / Once / Ping-pong), and **In / Out
-points** for trimming. With **BPM-lock** on, effective video speed
-scales with the project clock (120 BPM = identity).
+### Effects and Treatments — the per-layer Look chain
 
-### Effects — the per-layer stack
-
-You stack effects on a single layer with **+ Add effect**. They run in
-order; drag to reorder; the × button removes one.
+Add from the inspector's **Look** section: click **+** for a searchable,
+grouped picker with a description per entry. Effects run top to bottom;
+drag to reorder; the × removes one.
 
 | Effect | What it does | Watch out for |
 |---|---|---|
 | **Color** | Hue / saturation / brightness / contrast | Defaults are inert — slide to see anything |
 | **Blur** | Two-pass gaussian blur | Radius 0 = inert; large radii are GPU-heavy |
-| **Transform** | Translate / rotate / scale the layer | Stacks with the mask, not the warp |
+| **Transform** | Translate / rotate / scale the layer's pixels | Independent of the mesh warp and the mask |
 | **Tint** | Wash a colour over the layer (Multiply / Add / Screen) | `amount = 0` is inert |
-| **Treatment** | Apply a Treatment preset — but the per-effect preset picker is not wired yet; use **Advanced → Treatment** instead | Effect-stack Treatment is currently inert (no UI to pick a preset). Use the **Advanced → Treatment** panel on Image / Video layers |
 | **Feedback** | Blend the previous frame back in for trails | `decay ≥ 0.95` never decays — looks frozen |
+| **Treatment** | Any of nine image-grammar presets (tone-map, posterize, blur-mask, texture overlay, ripple, refraction, …) | Bit-exact identity at default parameters, safe to scrub on stage |
 
 ### Modulators — what makes effects move
 
-Whenever a slider supports modulation, a small combobox sits next to it.
-The eight sources:
+Any modulatable row shows a chip at its right edge. The eight sources:
 
 | Source | What it reads | Notes |
 |---|---|---|
 | **fixed value** | A static number | The default; not really a modulator |
-| **sine** | Internal sine LFO (period, amp, offset) | Smooth oscillation; needs no music |
-| **tri** | Triangle LFO | Same as sine, with triangular shape |
-| **noise** | Smoothed random LFO | Drifting, organic motion |
+| **sine** / **tri** / **noise** | Internal LFOs | Smooth, triangular, or drifting motion — no music needed |
 | **bpm** | Sine tied to the project beat clock | `divisor` = cycle length in beats |
-| **audio** | One of 8 FFT bands (0 = sub-bass, 7 = highs) | Needs audio build — see below |
-| **osc** | An incoming OSC address | Bind via the picker |
-| **midi** | A specific MIDI CC | Right-click the parameter label → "Learn next MIDI CC", then turn the knob |
+| **audio** | One of the FFT bands (0 = sub-bass, 7 = highs) | Needs the `audio` feature — built in by default |
+| **osc** | An incoming OSC address | Bind via the chip's picker |
+| **midi** | A specific MIDI CC | Right-click the row's label → "Learn next MIDI CC", then turn the knob |
 
-All bindings are undoable. Range, scale, and offset adjust per binding.
+All bindings are undoable.
 
 ### Masks — where the light lands
 
-The mask polygon tells rmap where the layer is visible. Outside the
-polygon, the layer renders as transparent black.
+The mask polygon tells rmap where a layer is visible; outside it, the
+layer is transparent. Press **M** to draw or edit it directly on the
+stage: drag vertices, click an edge to insert one, right-click a vertex to
+remove it. `+ Subtract polygon` / `+ Union polygon` in the inspector's
+**Mask** section start a second polygon that cuts a hole or adds coverage.
 
-Open **Mask mode** to draw the polygon directly on the canvas: drag
-vertices, click an edge to insert a new vertex, right-click a vertex to
-remove. The mask is stored per-layer and survives undo.
-
-Tag any mask with a **zone role** from the small palette in Mask mode:
+Tag any mask with a **zone role** from the Mask section's combobox:
 **Window**, **Portal**, **Void**, **Spill**, **Edge**, **Highlight**, or
 **Light Source**. Zone-aware FX presets activate only for the matching
-role, outputting transparent black for everything else (no crash, no
-configuration needed). Plain effects ignore the tag — it's purely a hint
-for zone-aware presets and for Art-Net DMX fixtures (see Power users).
+role; plain effects ignore the tag entirely.
+
+---
+
+## Rig
+
+The Rig is how rmap drives Art-Net LED strips and panels — placed
+anywhere on the same stage as your projected layers, simulated live on
+screen whether or not real hardware is connected.
+
+1. Press **R** for Rig mode. In the browser's **Rig** section, `+ Add
+   strip` or `+ Add panel` — new fixtures spawn selected, at stage centre,
+   already running a default look so they're never invisible.
+2. Drag a fixture to place it; drag a corner to resize a panel's grid;
+   `⌥`-drag to rotate; arrow keys nudge. Fixtures snap to each other's
+   edges.
+3. Select a fixture and open the inspector's **Content** section to give
+   it a **Solid** colour or one of seven **Effects** (Solid, Gradient,
+   Rainbow, Chase, Breathe, EnergyGradient, Sparkle) from a curated
+   8-palette set, or leave it on `CanvasSample` — currently a placeholder
+   slow grey pulse until the projection-to-pixel GPU tap lands.
+4. Open the **Fixture** section to set patch details: which **universe**,
+   the starting DMX **channel**, and **colour order** (RGB / GRB / BRG /
+   RGBW). A strip is a line of pixels; a panel is a grid with a chosen
+   wiring order (serpentine or progressive) and origin corner.
+5. Open the browser's **Rig** section (or the inspector's **Universe**
+   section for one universe) to see the patch table — an overlapping
+   patch highlights in red. Set each universe's **Art-Net destination**
+   from the inspector's **Show** section when Selection is empty; the
+   default is subnet broadcast (`255.255.255.255:6454`).
+6. Click **Identify** on a fixture to flash it white for a second and
+   confirm wiring order against the physical rig.
+
+Everything the stage draws for a fixture — pixel positions, colours, DMX
+packing — is the same computation that goes out over the wire, so what
+you see in Build is what the strip will show. `Blackout` (`B`) zeroes
+every universe in the same frame as the projector goes dark.
+
+Try the bundled **LED Wall** demo (see [Demos](#demos)) for a working
+starting point: two strips and a 16×16 panel already placed and patched.
+
+---
+
+## Keyboard
+
+The full binding table — generated from the code, so it never drifts —
+lives in [`specs/keyboard-accelerators.md`](specs/keyboard-accelerators.md).
+The dozen you'll actually use:
+
+| Key | Does |
+|---|---|
+| `V` `W` `M` `R` | Layer / Warp / Mask / Rig mode |
+| `Esc` | Cancel a draw or MIDI-learn, then deselect, then back to Layer mode — **never quits** |
+| `Space` | GO — fire the next cue |
+| `B` | Blackout (projector + Rig, same frame) |
+| `F` | Freeze |
+| `T` | Cycle the per-output test pattern |
+| `L` | Perform ↔ Build |
+| `⌘0` / `⌘=` / `⌘-` | Fit / zoom in / zoom out the stage |
+| Arrow keys | Nudge the selected corner, mask vertex, or fixture (⇧ for a bigger step) |
+| `1`–`9` | Fire cue *n* |
+| `⌘Z` / `⌘⇧Z` | Undo / redo |
+| `Delete` / `⌫` | Delete the selection (undoable) |
+
+One table drives both the control window and the projector output window,
+so a key does the same thing regardless of which one has focus.
 
 ---
 
 ## Sync to music
 
-This is the single biggest reason to use rmap for parties and live
-events. Pick whichever you have.
+Pick whichever you have; all of the below are always available.
 
-### BPM tap tempo (always available)
+### BPM tap tempo
 
-Press **Space** four times in time with the kick. The BPM HUD in the top
-chrome shows the current tempo and the tap source ("Space"). A
-**quantize** dropdown (Off / ½ bar / 1 bar / 2 bars / 4 bars) makes
-scene transitions wait for the next bar boundary instead of firing
-immediately.
+Press **Space** four times in time with the kick. The top bar's BPM
+readout shows the tempo and the tap source ("Space" / "MIDI" / "OSC"). A
+quantize setting can make cue fires wait for the next bar boundary.
 
-Once the BPM clock has a tempo, every slider with its modulator set to
-**bpm** moves in time.
+### MIDI controller
 
-### MIDI controller (always available)
+Plug in any USB MIDI controller. Right-click a parameter's row label →
+**Learn next MIDI CC**, then turn the knob — rmap captures the CC and
+scales it to the row's range. MIDI Clock drives the BPM clock
+automatically.
 
-Plug in any USB MIDI controller. Right-click the parameter's label (the
-text next to the slider) → **Learn next MIDI CC**. The label gets a
-pulsing dot to show it is armed. Turn the knob you want — rmap captures
-the CC and scales it to the slider's range.
+### OSC
 
-MIDI Clock from a DJ controller (Pioneer, Denon, Native Instruments…)
-drives the BPM clock automatically. The BPM HUD will show "MIDI" as the
-tap source.
+Phone apps (TouchOSC, Lemur), Resolume, TouchDesigner — anything that
+speaks OSC. Click a row's binding chip, switch to **osc**, and enter the
+address, scale, and offset.
 
-### OSC (always available)
+### Audio-reactive
 
-Phone apps (TouchOSC, Hexler, Lemur), Resolume, TouchDesigner — anything
-that speaks OSC. In the modulator combobox, switch to **osc**, then
-enter the address (e.g. `/1/fader1`), a scale, and an offset. Active
-OSC bindings are summarised in **Advanced → Live → OSC**.
+Built in by default (the `audio` feature). Click a row's binding chip,
+switch to **audio**, and pick a band (0 = sub-bass, 7 = highs). If you (or
+whoever built your binary) built with `--no-default-features` and left
+`audio` out, audio-bound rows resolve to 0.0 and rmap shows a one-shot
+toast at project load.
 
-### Audio-reactive (always available)
+### Internal LFOs
 
-Audio support is built in by default. An 8-band FFT meter strip appears
-above the cue strip. In the modulator combobox, switch to **audio** and
-pick the band (0 = sub-bass, 7 = highs). The slider follows the FFT
-amplitude in real time.
-
-If you (or whoever built your binary) built with
-`--no-default-features` and left `audio` out, switching a slider to
-**audio** resolves to 0.0 and rmap shows a one-shot toast at project
-load explaining the binary lacks audio support. Rebuild with
-`--features audio` (or without `--no-default-features`) if you need
-this.
-
-### Internal LFOs (always available, music-free)
-
-The **sine**, **tri**, and **noise** modulator sources are pure
-software oscillators with a `period_s` in seconds, an `amp`, and an
-`offset`. No music input required — useful for slow, automatic motion
-in installations or when there is no live beat to lock to.
+**sine**, **tri**, and **noise** are pure software oscillators — no music
+input required. Useful for slow, automatic motion in installations.
 
 ---
 
 ## Live workflow
 
-### Top chrome
-
-The top bar of the control window:
-
-- **Project name** with a `*` for unsaved changes.
-- **Undo / Redo** buttons (also Cmd-Z / Cmd-Shift-Z).
-- **Save** / **Save As** controls.
-- **BPM HUD** — live tempo, tap source ("Space" / "MIDI" / "OSC"),
-  quantize selector.
-- **Live thumbnail** of the projector output, always visible. Click it
-  to bring the projector preview window forward.
-
-### Solo and mute
-
-Every row in the left rail carries two toggle buttons:
-
-- **S (solo)** — isolate one layer; only one solo at a time across the
-  whole project.
-- **M (mute)** — drop the layer from the output without deleting it.
-  The row thumbnail dims to ~50 % to show muted state.
-
-Both survive undo and scene recall, so they're safe for silently swapping
-a layer in or out mid-cue before committing to a scene save.
-
-### Blackout
-
-Press **B** to kill the projector output and all Art-Net fixtures in
-the same frame (Art-Net lighting is built in by default; see
-[Lighting output](#lighting-output-dmx) if you built with
-`--no-default-features`). Press **B** again to restore.
-
-### Save and reload
-
-**Save** writes a `.rmap.json` file with your full setup: layers, warp,
-masks, scenes, BPM clock, projector outputs, gamma.
-
-**Save Calibration…** writes a separate `.rmap-calibration.json`
-containing only the venue's warp + mask + gamma. Reusable across show
-files — a same-directory calibration is offered automatically when you
-open a project.
-
----
-
-## Treatment presets
-
-Drop an image or video, open **Advanced → Selected layer → Treatment**,
-and pick one of nine presets. Each one is bit-exact at default parameters,
-so the preset list is safe to scrub through on stage:
-
-- **Tone map** — exposure / contrast / shoulder rolloff. Lifts shadows
-  and rolls off highlights for video shot in mixed lighting.
-- **Luminance reveal** — Rec. 601 luminance threshold modulates alpha;
-  keys bright subjects out of a dark background.
-- **Blur mask** — SDF-gated separable gaussian. Feathers the mask edge
-  into the background without losing centre detail.
-- **Texture overlay** — composites an external image over the source
-  with Normal / Multiply / Screen / Add.
-- **Palette / posterize** — bit-depth quantization with optional ordered
-  dither.
-- **Collage (2×2)** — four-slot grid composited over the source; empty
-  slots fall back to source.
-- **Displacement ripple** — refracts the source through a sinusoidal
-  band around the mask edge.
-- **Refraction** — Snell-like UV bend near the mask boundary; glass-lens
-  look at the edge.
-- **Ripple lens** *(v1.1)* — concentric refraction rings keyed to mask
-  distance; the source warps into bulging-bands at the edge.
-
-Drag-release commits a single undoable mutation — accidental scrubbing
-is one **Cmd-Z** away.
-
-**Per-layer treatments (v1.1).** Treatments also run as
-`Effect::Treatment(id)` inside any layer's Effect stack — so the same
-shaders that ship as a global post-composition pass can now grade or
-warp a single layer hard while the rest of the scene stays untouched.
-Add via **+ Add effect → Treatment** and (until the picker UI lands)
-JSON-edit the `id` field to switch presets.
-
-## FX preset library
-
-rmap ships 14 procedural presets across three families:
-
-- **Wave** — mask-edge ripple and displacement / refraction Treatments.
-- **Particle** — GPU compute presets bounded by the mask polygon:
-  constrained drift, edge emission, flow field, collision reflection.
-- **Fluid** — Navier-Stokes advection bounded inside the mask.
-
-Three-click flow: draw a mask, open **Advanced → Selected layer → FX
-Preset**, pick. The browser lets you search by name, filter by family,
-and star presets you reach for often. **Export preset** saves a
-`.rmap-preset.json` carrying only `preset_id` and parameter values — no
-media paths or warp data — that you can share between projects.
+- **Top bar** — project name with a `*` for unsaved changes; undo/redo;
+  save controls; the BPM readout; output status chips.
+- **Solo and mute** — every browser layer row carries **S** (solo one
+  layer at a time) and **M** (drop it from output without deleting it).
+  Both survive undo and cue recall.
+- **Blackout** — `B` kills the projector output and every Rig universe in
+  the same frame. `B` again restores.
+- **Save and reload** — Save writes a `.rmap.json` with the full setup:
+  layers, warp, masks, rig, cues, BPM clock, outputs, gamma.
 
 ---
 
 ## Multi-projector and edge blend
 
-The launcher's output picker lets you assign up to two projectors. An
-**identify-flash** highlights each output so you can confirm which
-physical display is which.
+The launcher's output picker assigns up to two projectors, with an
+identify-flash to confirm which physical display is which.
 
-- **Edge blend** — set an overlap width; the edge-blend shader applies
-  a multiply-blend gradient so the intensity across the seam sums to 1.0.
-  A gradient test pattern in the show-day strip makes alignment
-  verification fast.
-- **Per-projector RGB matrix** — a 3×3 colour matrix in the Output panel
-  corrects white-point and colour temperature per projector. Identity
-  matrix is bit-equivalent to the un-matrixed path; a non-identity state
-  is marked in the panel header.
+- **Edge blend** — set an overlap width in the inspector's **Output**
+  section; a multiply-blend gradient sums the seam's intensity to 1.0.
+- **Per-projector RGB matrix** — a 3×3 colour matrix in the same section
+  corrects white-point and colour temperature per projector.
 
-Project files store the projector display UUID; on load, rmap matches
-the UUID first, falls back to the saved index, then falls back to
-display 0 with an audit warning. A `.rmap.json` saved on machine A opens
-on the same physical projector on machine B as long as the display UUID
-is recognised — no `--monitor` flag required.
+Project files store the projector's display UUID; on load, rmap matches
+the UUID first, falls back to the saved index, then to display 0 with an
+audit warning. A `.rmap.json` saved on machine A opens on the same
+physical projector on machine B without a `--monitor` flag, as long as the
+UUID is recognised.
 
 ---
 
 ## Glossary
 
-The in-app **Glossary** window (Help → Glossary) defines every zone role,
-modulator source, and effect with examples. Searchable. Useful in the
-booth when memory fails.
-
----
+**Help → Glossary** opens an in-app, searchable definition of every zone
+role, modulator source, and effect — useful in the booth when memory
+fails.
 
 ## Docs
 
 - [Show-day operator checklist](docs/show-day-checklist.md) — pre-show
-  steps, cables, verifying display-sleep prevention, two-projector /
-  binding / FX checks.
+  steps, cables, display-sleep verification, LED rig checks.
 - [Keyboard accelerators](specs/keyboard-accelerators.md) — every key
-  binding with source locations.
-- [Capability scope](specs/v3-capability-scope.md) — v3 feature scope.
+  binding, generated from the code.
 
 ---
 
@@ -504,7 +506,7 @@ booth when memory fails.
 cargo run --release -- --help
 ```
 
-- `*.rmap.json` — full project (layers, warp, scenes, gamma,
+- `*.rmap.json` — full project (layers, warp, masks, rig, cues, gamma,
   `output_targets`, optional `output_windowed`).
 - `*.svg` — bootstrap one layer; warp defaults are added automatically.
 - `--monitor INDEX` — output monitor. `--list-monitors` to print indices.
@@ -529,58 +531,31 @@ The canonical key-binding list is in
 
 ### Cargo features
 
-- `midi`, `osc`, `audio`, `lighting` — MIDI CC / OSC / 8-band FFT audio
-  live input and Art-Net DMX output. **All default-on.** Audio-reactive
-  content and the Art-Net Rig (fixtures, strips, panels) are first-class
-  surfaces, not opt-in extras — Art-Net lighting output is built in.
-  Audio-band modulators on any project load regardless of build; if
-  `audio` is compiled out they resolve to 0.0 and a one-shot toast tells
-  the operator the binary lacks audio.
-- `gpu-tests` — headless wgpu golden-image harness. Off by default.
+`osc`, `midi`, `video`, `lighting`, `audio` are **all default-on** — MIDI
+CC / OSC / 8-band FFT audio input, video playback, and Art-Net DMX output
+(the Rig) ship in the default binary. `gpu-tests` (the headless golden-
+image test harness) is off by default.
 
-Build with `--no-default-features` to slim the binary down (drops
-`cpal`, `artnet_protocol`, MIDI/OSC transports, video decode) and add
-back only what you need:
+Build with `--no-default-features` to slim the binary down and add back
+only what you need:
 
 ```bash
-cargo build                                                    # everything, including audio + lighting
-cargo build --no-default-features --features audio,osc,midi    # minimal, audio kept
-cargo build --no-default-features                               # smallest binary
+cargo build                                                     # everything
+cargo build --no-default-features --features audio,osc,midi     # minimal, audio kept
+cargo build --no-default-features                                # smallest binary
 ```
 
-### Build profiles
+### Building
 
 ```bash
 make build          # debug
 make build-release  # release
-make build-show     # release-show — LTO, panic=abort, stripped, for live use
-make bundle         # macOS .app via cargo-bundle
+make build-show      # release-show — LTO, panic=abort, stripped, for live use
+make bundle          # macOS .app via cargo-bundle
 ```
 
 Logs land in `~/Library/Logs/rmap/rmap.log` (daily rolling); override
 with `RUST_LOG`.
-
-### Lighting output (DMX)
-
-Built in by default. Art-Net DMX output lets one scene drive both
-projection and physical lights. If you built with
-`--no-default-features`, add it back with `--features lighting`.
-
-- **Art-Net transport** sends `ArtDmx` PDUs at ~44 Hz over UDP. Default
-  destination is subnet broadcast (`255.255.255.255:6454`); override in
-  the Output panel.
-- **Fixture groups** — RGB fixtures defined by personality
-  (`Vec<ChannelRole>`), universe ID, base DMX channel, and count.
-- **Colour-from-pixel sampling** — each fixture group samples a UV-space
-  rectangle of the rendered canvas (64×36 downsample) and the fixture
-  follows the canvas colour in real time.
-- **Zone-derived intensity** — fixtures can follow a zone's
-  **Light Source** or **Highlight** activity level.
-- **BPM-locked chases** through colour steps locked to the project BPM.
-- **Blackout** — `B` kills projector and fixtures in the same frame.
-  Go-live arms all lighting output alongside the visual transition.
-- **Diagnostics** — DMX activity LED (green / grey) and packet-rate
-  badge in the Diagnostics section.
 
 ### Tests
 
@@ -589,3 +564,17 @@ make test        # cargo nextest
 make test-gpu    # golden-image tests, requires wgpu adapter
 make ci          # fmt + clippy + tests + doctests
 ```
+
+## Demos
+
+Five bundled demos, reachable from the launcher's Demos card:
+
+- **Window Glow** — a lit architectural still.
+- **Film Strip** — four photo layers in a 2×2 collage.
+- **Test Grid** — alignment grid, useful for verifying the warp.
+- **Ripple Wash** — animated ripple along a mask edge.
+- **LED Wall** — two Art-Net strips and a 16×16 panel framing a photo,
+  the starting point for the Rig workflow (strips, panels, palettes).
+
+Every demo renders non-black immediately on launch — no missing assets,
+no relative-path surprises regardless of the machine's current directory.

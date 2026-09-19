@@ -31,33 +31,50 @@ Use this top-to-bottom before doors; aim for under five minutes once you know yo
    needed. Use `rmap --list-monitors` to inspect available displays, and
    `rmap --monitor N` to override — useful for first-time setup or when
    migrating a `.rmap.json` between machines where the UUID doesn't match.
-9. **Output thumbnail** — top-right of the control window shows a live
-   thumbnail of the projector output. Click it to bring the preview window
-   forward.
+9. **Output thumbnail** — press `L` (or `⌘.` to return) to enter the
+   **Perform** space; its right column shows a live thumbnail of the
+   projector output plus Art-Net summary. Build mode's top bar has no
+   thumbnail of its own — the stage itself is the live preview there.
 10. **Autostart** — `rmap path/to/show.rmap.json --autostart` loads the file and uses saved monitor selection unless `--monitor` overrides.
 11. **Project file** — Keep a backup `.rmap.json`; save again from the UI **Project file** panel after edits.
 12. **Test-grid alignment check** — open the test-grid demo from the launcher to verify warp before your content loads. The grid lines make keystone and corner errors obvious.
 
 ## During show
 
-13. **Blackout / freeze** — Know your keys (e.g. blackout / freeze / test pattern) and rehearse once on the actual rig.
+13. **Blackout / freeze / test** — `B` / `F` / `T` from either window,
+    always visible as the leftmost group of the **Perform bar** (Blackout
+    is red and 1.5× the height of its neighbours — it is meant to be
+    un-missable, not merely present). `Space` fires the next cue (◀ GO ▶);
+    `L` or `⌘.` swaps between **Build** and **Perform**. Rehearse the whole
+    group once on the actual rig, not just in Build.
 14. **Hot reload** — SVG saves and JPG/PNG saves on disk refresh layers that watch those paths; avoid editing paths mid-cue without a fallback cue.
-15. **Layer mute / solo** — Use the **M** button on any layer row to drop that
-    layer from the output silently mid-cue. The **S** button solos a single
-    layer (one at a time, project-scoped). Both are useful for subbing content
-    in or out before committing to a scene save.
-16. **BPM HUD** — If your show uses tempo-driven cues, verify the BPM HUD (top
-    of the control window) shows the expected tempo. Tap Space a few times; the
+15. **Layer mute / solo** — Hover any layer row in the browser's **Layers**
+    section for its **M** (mute, drop from output silently mid-cue) and
+    **S** (solo one layer at a time, project-scoped) buttons. Both survive
+    undo and cue recall, so they're safe for subbing content in or out
+    before committing to a cue save.
+16. **BPM readout** — If your show uses tempo-driven cues, verify the top
+    bar's BPM readout shows the expected tempo. Tap Space a few times; the
     readout should converge within ~3 taps. If your tap source is MIDI Note 60
     (C4) or OSC `/rmap/tap`, confirm the source label updates to "MIDI" or
     "OSC" accordingly. Set the quantize selector to lock cue firing to a bar
     boundary.
 
-## Live editor (v3)
+## Live editor
 
-17. **Drop targets** — Drag SVG / PNG / JPG files onto the **control window's left rail** to add a layer. Dropping on the projector window does nothing (intentional: the drop target is unambiguous).
-18. **Layer manipulation** — Click a layer thumbnail in the left rail to select it; drag its warp corners directly on the canvas to translate/scale. Solo (S) or mute (M) from the layer row as needed.
-19. **Mask zones** — Pick a starter shape from the **inspector panel's mask section** (window-rectangle, arch-portal, circle-spotlight, void-block); drag each vertex of the painted overlay onto the real venue feature. Double-click an edge to insert a vertex; Shift-click a vertex to delete (won't drop below 3).
+17. **Drop targets** — Drag SVG / PNG / JPG files onto the **stage** or the
+    browser's **Layers** section to add a layer. Dropping on the projector
+    output window does nothing (intentional: the drop target is unambiguous).
+18. **Layer manipulation** — Select a layer in the browser's Layers section
+    (or click it on the stage in `V` mode); drag it as a whole object to
+    move/scale, or press `W` and drag its warp corners directly on the
+    stage. Solo (S) or mute (M) from the layer row as needed.
+19. **Mask zones** — Press `M` to enter Mask mode and draw the polygon
+    directly on the stage: click to place vertices, double-click to close,
+    double-click an edge to insert a vertex, right-click a vertex to
+    remove (won't drop below 3). Tag its zone role (window / portal / void
+    / spill / edge / highlight / light source) from the inspector's
+    **Mask** section.
 
 ## Two-projector setup (v0.4)
 
@@ -434,8 +451,10 @@ Phase 5 adds DMX light output via Art-Net. If your show does NOT use DMX fixture
     - **Pass:** Art-Net node / controller shows incoming DMX traffic.
 
 15. **DMX activity LED — green during Go-live**
-    - [ ] In the rmap control window, open the **Diagnostics** section (Advanced
-          disclosure panel).
+    - [ ] In the rmap control window, open the inspector's **Show** section
+          (Selection = None) and find Diagnostics. (Historical note: this
+          was "Advanced disclosure panel" pre-007; that panel is gone —
+          see the LED rig block below for the current perform-bar meter.)
     - [ ] Press Go live. Confirm the DMX activity LED (small circle) is **green**.
     - [ ] Press Exit GoLive. Within ~2 seconds, confirm the LED goes **grey**.
     - **Pass:** LED tracks output activity correctly.
@@ -480,6 +499,9 @@ Phase 5 adds DMX light output via Art-Net. If your show does NOT use DMX fixture
   frame as the projector.
 - **Identify each fixture** — before doors, select each physical fixture in
   the browser's Rig section and click **Identify** to confirm wiring order.
+- **Perform-bar meter** — the `DMX n/m` chip (n = universes sent within the
+  last 2 s, m = universes configured) is your at-a-glance activity check
+  once you're live; it should read `m/m` within a couple of frames of GO.
 
 ---
 

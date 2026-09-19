@@ -178,7 +178,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   states with next action, chips, section cards; glossary becomes `?` hover on section
   headers; remove toolbar Glossary/`?`; audit accent usage against §8 meaning rules.
   Accept: driven tour screenshots saved to `specs/screenshots/2026-09-*-v4-*.jpg`.
-- [ ] **007-T4.4 (S)** Docs: README (workspace, Rig, keyboard), CHANGELOG `1.2.0`,
+- [x] **007-T4.4 (S)** Docs: README (workspace, Rig, keyboard), CHANGELOG `1.2.0`,
   `keyboard-accelerators.md`, CLAUDE.md (ui/ module guide), `src/ui/CLAUDE.md`
   (how to add a section/overlay/effect).
 - [ ] **007-T4.5 (O)** Final review: `make ci`, `make test-gpu` (report), full driven tour

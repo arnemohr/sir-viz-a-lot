@@ -4,6 +4,183 @@ All notable changes to rmap are documented here.
 
 ---
 
+## [1.2.0] — unreleased (007 UI overhaul)
+
+rmap becomes a **rig controller**: one show file, one window, two jobs —
+projection mapping onto reflective sculptures and programming Art-Net LED
+strips/panels — instead of a photo compositor with a lighting side panel.
+The v2 UI and the `v3` feature flag are gone; what shipped behind `v3` is
+now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
+`specs/007-ui-overhaul-tasks.md` for the task-by-task landing record.
+
+### Added
+
+- **Rig data model** — `Project.rig: Rig` (schema v14): universes, and
+  fixtures (`Strip` / `Panel` / `Group`) with patch (universe, start
+  channel, colour order), stage-normalised placement, and content
+  (`Solid` / `Effect` / `CanvasSample`). `LayerConfig.name` for
+  operator-facing display names. `AddRigFixture`, `RemoveRigFixture`,
+  `SetRigFixture`, `SetFixturePlacement`, `SetFixturePatch`,
+  `SetFixtureContent`, `AddUniverse`, `SetUniverse`, `RemoveUniverse`
+  mutations with `ReverseStorage` + proptest round-trips. (007-T0.3,
+  007-T2.1)
+- **Strip effect engine** (`src/rig/effects/`) — `StripEffect` trait, 8
+  curated palettes, and 7 effects (Solid, Gradient, Rainbow, Chase,
+  Breathe, EnergyGradient, Sparkle), each a pure deterministic function of
+  time / BPM phase / optional audio bands. (007-T2.2)
+- **Pixel mapper + universe packer** (`src/rig/mapper.rs`) — strip/panel
+  pixel geometry (serpentine/progressive wiring, origin corner, reverse),
+  multi-universe rollover (a pixel never straddles a universe boundary),
+  colour-order remapping, and overlapping-patch conflict reporting.
+  (007-T2.3)
+- **Rig runtime** — per-frame simulate (effects → colours → frames),
+  cached for the stage, sent to Art-Net per universe with a destination;
+  blackout and go-live fan out to the Rig in the same frame as the
+  projector; DMX activity meters. (007-T2.4)
+- **Top bar** — grouped, non-wrapping: file/undo/redo, mode pills `V W M
+  R`, BPM/tap/cue readout, output status chips, `Perform ▶`. (007-T1.1)
+- **Browser** — replaces the old layer strip: `Layers` (glyph + name,
+  inline rename, drag reorder), `Rig` (universes → fixtures, `+ Add strip
+  / panel / universe`), `Cues` (numbered, idle/next/live). (007-T1.2,
+  007-T2.6, 007-T1.6)
+- **Docked inspector** — a permanent right panel (collapsible to a rail,
+  never closable) with sections `Source · Look · Geometry · Mask ·
+  Bindings` (layers), `Fixture · Content` (fixtures), `Universe`, `Cue`,
+  `Output`, and `Show` (nothing selected). (007-T1.3, 007-T2.6)
+- **Stage** — letterbox re-fit on panel resize, `⌘0` fit, `⌘=`/`⌘-` zoom,
+  mode-tinted frame, selected object in accent with everything else
+  ghosted; rig fixtures drawn with live pixel colours, drag/scale/`⌥`-
+  rotate/arrow-nudge, edge snap, new fixtures spawn selected and animating.
+  (007-T1.4, 007-T2.5)
+- **Perform space** (`ui/perform.rs`) — a same-window layout swap (`L`,
+  `⌘.`, or the top bar): numbered cue rows, a dominant GO, Blackout/
+  Freeze, meters, a live output thumbnail; no editing affordances.
+  (007-T4.1)
+- **Perform bar** — Blackout (destructive red, 1.5× height, leftmost),
+  Freeze, Test, `◀ GO ▶` cue transport on `Space`, fps/DMX/audio meters.
+  (007-T1.5)
+- **Unified keyboard table** (`src/ui/keymap.rs::BINDINGS`) drives both
+  the control window and the projector output window from one source;
+  `specs/keyboard-accelerators.md` is generated from it. (007-T1.10)
+- **Bezier handle editor** on the warp overlay; Geometry section toggle
+  between corner-pin and bezier. (007-T3.1b)
+- **Mask graph editor** — node list in the Mask section; `+ Subtract
+  polygon` / `+ Union polygon` draw directly on the stage; invert / delete
+  a node; per-node vertex editing. (007-T3.2)
+- **Warp ergonomics** — zoom-aware hit radius, arrow nudge with coalesced
+  undo, snap guides, labelled handles, a per-output test pattern cycled
+  from the Perform bar's `T`. (007-T3.3)
+- **Add-layer flows** — `+ Add layer ▾` (Image / Video / SVG / FX preset),
+  with a searchable, grouped FX preset picker; every new layer/fixture
+  becomes the selection. (007-T1.7)
+- **Look-chain add picker** — a searchable, 2-column grid with a
+  description and capability chips per entry, covering both effects and
+  Treatment presets in one place. (007-T1.8)
+- **Show-state Art-Net settings** — a per-universe destination table in
+  the Show section, plus per-universe activity meters and chips.
+  (007-T2.7)
+- **Launcher demos** — five bundled demos (Window Glow, Film Strip, Test
+  Grid, Ripple Wash, and a new **LED Wall** demo with 2 strips + 1 panel),
+  with procedurally generated 1280×800 photo media replacing the old
+  64×96 placeholder. (007-T4.2)
+
+### Changed
+
+- **`lighting` and `audio` cargo features are default-on** — the Rig
+  (Art-Net fixtures, strips, panels) is a first-class surface and
+  audio-reactive LED content is table stakes, so both ship in the default
+  binary. `cargo build --no-default-features` still compiles without
+  either. (007-T0.4)
+- **Every inspector row adopts `primitives::slider_row` / `drag_row`** —
+  one row grammar (label · track · value+unit) with double-click reset,
+  scrubbing, units, a glossary hover, and binding chips, replacing
+  one-off `egui::Slider` calls across the sections. (007-T1.9)
+
+### Removed
+
+- **The v2 UI and the `v3` cargo feature** — the tabbed v2 control panel
+  and every `#[cfg(feature = "v3")]` / `#[cfg(not(feature = "v3"))]` guard
+  are gone; the v3 UI, state machine, command/mutation pattern, and undo
+  stack are unconditional. `cargo build --no-default-features` still
+  compiles. (007-T0.1)
+- **Floating Controls window, Selection-details window, Output side
+  panel, the legacy Effect chain section, and Advanced/Placement/Mapping**
+  — superseded by the docked inspector; every control reachable before is
+  reachable in ≤ 2 clicks. (007-T1.3)
+- **Toolbar Glossary / `?` buttons** — the glossary is reachable from
+  **Help → Glossary**; T4.3 will additionally surface it as a `?` hover on
+  section headers. (007-T1.1, 007-T1.9)
+- **The layer strip and the show-day strip** — replaced by the browser's
+  Layers section and the Perform bar, respectively. (007-T1.2, 007-T1.5)
+- **`LayerConfig.transform` UI** — the Transform rows in the Geometry
+  section are gone; the field is inert (see Fixed) and kept only for file
+  compatibility. (007-T3.4)
+
+### Fixed
+
+- **`Esc` no longer quits the app** — it cancels an in-progress mask draw,
+  then MIDI-learn, then clears the selection, then leaves a non-Layer
+  mode; quitting is `⌘Q` only. (007-T0.2)
+- **Corner-pin warping was render-inert since v10** — the corner drag
+  wrote `warp.grid`, but the renderer had tessellated `bezier_mesh` (always
+  `Some` post-v10) since the bezier-warp landing; the two representations
+  had silently drifted apart. `bezier_mesh` is now render-authoritative,
+  `warp.grid` its derived mirror, and every writer moves both; a
+  `debug_assert!` and a proptest invariant guard the invariant going
+  forward, and a load-time repair fixes drifted 1.1 saves. (007-T3.1a)
+- **`LayerConfig.transform` UI was editing a field the render path never
+  read** — translate/scale/rotate/anchor were wired into a Transform
+  section that had no effect on output; placement is the mesh
+  (`warp`/`bezier_mesh`). The UI now derives position/size/rotation
+  read-outs from the mesh and drags the mesh directly. (007-T3.4)
+- **`SceneRecall` never set `current_cue`** — recalling a scene changed
+  what was on screen without updating which cue the browser/perform bar
+  considered "live", so the next `Space` could fire the wrong cue.
+  (007-T1.6)
+- **Demo asset paths resolved against the process's current working
+  directory**, not the project file's directory — launching rmap from a
+  different folder produced black demo layers. Now project-relative.
+  (007-T4.2)
+- **Audio capture blocked startup** — `modulators::audio::start_default()`
+  ran synchronously before any window existed, so the macOS microphone
+  permission prompt stalled the whole app before the operator saw
+  anything. Capture now starts on a background thread and degrades to
+  silent bands (with one warning + one toast) if permission is denied or
+  no input device exists. (007-T0.6)
+- **`Space`/`Enter` could fire a stale focused button instead of the
+  intended action** — egui 0.34 converts `Space`/`Enter` on a focused
+  click widget into a synthetic click, so pressing `Space` for GO after
+  clicking a mode pill could also re-click the pill. Fixed by consuming
+  matched keys off the egui context before any widget renders, plus
+  `surrender_focus()` on every top-bar / perform-bar button and the mode
+  pills. (007-T1.10)
+- **The mask graph was evaluated but not rendered** — `MaskNode::Union` /
+  `Subtract` combined correctly in the CPU SDF evaluator, but the GPU
+  render path never baked the result into the mask texture for layers
+  carrying an active `mask_graph`. `sync_from_layer` now bakes
+  `bake_mask_graph_sdf` for those layers; `LumaKey`/`ChromaKey` nodes
+  remain documented no-ops (they need rendered pixels, not geometry).
+  (007-T3.1c)
+
+### Architectural
+
+- **UI shell** (`src/ui/`): regions (`shell.rs`), three per-frame-rebuilt
+  registries (`InspectorSection`, `BrowserSection`, `StageOverlay`), a
+  single `Selection` read/written by all three regions, and `UiAction` for
+  anything the UI needs from `app.rs` (GPU, windows, threads) — a new
+  capability is a new file plus one registry line, never a `shell.rs` /
+  `app.rs` edit. See `src/ui/CLAUDE.md`.
+- **`src/rig/`**: pure data + pure functions (schema, mapper, effects, a
+  loopback-testable Art-Net transport), loaded unconditionally so
+  `Project.rig` deserialises regardless of cargo features; the render/DMX
+  bridge to the feature-gated `src/lighting` types is the one place that
+  imports both. See `src/rig/CLAUDE.md`.
+- **Schema v13 → v14**: `LayerConfig.name: Option<String>`,
+  `Project.rig: Rig`. Migration is additive; existing projects load
+  byte-identical in behaviour. (007-T0.3)
+
+---
+
 ## [1.1.0] — unreleased (Cleanup Phase)
 
 Cross-cutting cleanup phase that converts stranded features (tech-demo presets, no-op effect variants, schema variants without renderers, inert sliders, placeholder UI surfaces) into shipped capabilities. Source-modifying FX, per-layer treatments, feedback / trails, and OSC parameter modulators land in v1.1. See `specs/004-phase-cleanup.md` and `specs/004-phase-cleanup-tasks.md`.

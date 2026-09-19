@@ -71,3 +71,20 @@ Rows, cards, chips and sliders come from `primitives.rs`; spacing is
 destructive + Blackout, green = live, violet = mask, blue = mesh.
 
 Placement = the mesh (`warp` / `bezier_mesh`); `LayerConfig.transform` is inert — do not add UI that edits it (007-T3.4).
+
+## Two more recipes
+
+**Add a strip effect** (renders on fixtures, not layers — `src/rig/effects/`,
+not this module): implement `StripEffect` in a new file (`src/rig/effects/
+<name>.rs`), then add one entry to the `REGISTRY` array in
+`src/rig/effects/mod.rs`. That's the whole cost — the Content inspector
+section and the browser's preview strip both read the registry, not a
+hardcoded list.
+
+**Add a fixture kind**: touches more than 2 files because a kind is
+geometry, not just a UI row. (1) add the `FixtureKind` variant in
+`src/rig/schema.rs` with a proptest arbitrary case; (2) teach
+`src/rig/mapper.rs`'s `pixel_positions` (and `pixel_count`) the new
+variant's geometry; (3) add its params + a kind-picker entry in
+`ui/inspector/fixture.rs`; (4) add its glyph/label/pixel-count arms in
+`ui/browser/rig.rs` so the browser row and `+ Add …` flow both know about it.
