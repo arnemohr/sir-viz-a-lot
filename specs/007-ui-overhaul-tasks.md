@@ -130,10 +130,23 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 
 ## Wave 3 — Mapping depth (parallel)
 
-- [ ] **007-T3.1 (O)** Bezier editor: Geometry section toggle corner-pin ↔ bezier
+- [x] **007-T3.1 (O)** Bezier editor: Geometry section toggle corner-pin ↔ bezier
   (`BezierMesh` from corner quad; back-conversion with confirm); Warp-mode overlay draws
   anchors + tangent handles; drag → existing `MoveBezierAnchor` / `SetBezierHandle`.
   Accept: undo round-trip proptests still green; driven capture.
+  Landed in three commits. **T3.1a — mesh coherence.** T3.4 found corner-pin warping was
+  a visual no-op: the drag wrote `warp.grid` while `WarpRenderer::sync_from_layer` renders
+  `bezier_mesh` (always `Some` post-v10). `bezier_mesh` is now the single render-authoritative
+  mesh and `warp.grid` its derived mirror; `LayerConfig::set_mesh_corner` writes both, the
+  whole-mesh mutations carry both sides of their Reverse, `Project::mesh_is_coherent` backs a
+  `debug_assert!` in every mesh `apply` and a proptest invariant, and
+  `migrate_v14_fixup_mesh_coherence` repairs drifted 1.1 saves at load (no schema bump — see
+  `src/project/CLAUDE.md`). **T3.1b — the editor.** Warp kind is *derived*
+  (`BezierMesh::is_straight`), not stored; → Bezier arms a session flag, → Corner-pin confirms
+  and pushes a `straighten()`ed `TransformLayerMesh`. **T3.1c — mask graph drives the render**
+  (coordinator scope-add): `sync_from_layer` bakes `bake_mask_graph_sdf` for layers with an
+  active `mask_graph`, closing the `P7.4.2-gpu` gap T3.2 reported. Luma / Chroma key nodes
+  remain documented no-ops — they need the rendered pixels, not geometry.
 - [ ] **007-T3.2 (S)** Mask graph editor: Mask section lists nodes; `+ Subtract polygon`
   / `+ Union polygon` start a stage draw interaction (click adds vertex, double-click
   closes → `SetLayerMaskGraph`); invert / delete node; vertex nudge. Accept: a subtract

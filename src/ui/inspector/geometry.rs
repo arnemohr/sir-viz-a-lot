@@ -99,7 +99,8 @@ fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         centre[0] * out_w,
         (-2.0 * out_w)..=(2.0 * out_w),
         " px",
-        out_w * 0.5,
+        Some(out_w * 0.5),
+        None,
     );
     let cy_px = primitives::drag_row(
         ui,
@@ -108,7 +109,8 @@ fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         centre[1] * out_h,
         (-2.0 * out_h)..=(2.0 * out_h),
         " px",
-        out_h * 0.5,
+        Some(out_h * 0.5),
+        None,
     );
     pct_readout_line(ui, centre);
 
@@ -119,7 +121,8 @@ fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         size[0] * out_w,
         1.0..=(4.0 * out_w),
         " px",
-        out_w * 0.5,
+        Some(out_w * 0.5),
+        None,
     );
     let h_px = primitives::drag_row(
         ui,
@@ -128,7 +131,8 @@ fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         size[1] * out_h,
         1.0..=(4.0 * out_h),
         " px",
-        out_h * 0.5,
+        Some(out_h * 0.5),
+        None,
     );
     pct_readout_line(ui, size);
 
@@ -139,7 +143,8 @@ fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         rotation_deg,
         -360.0..=360.0,
         "\u{00B0}",
-        0.0,
+        Some(0.0),
+        None,
     );
 
     if [cx_px, cy_px, w_px, h_px, rot].iter().all(|v| v.is_none()) {
@@ -200,31 +205,210 @@ fn pct_readout_line(ui: &mut Ui, normalized: [f32; 2]) {
 // Warp kind + corner read-outs
 // ---------------------------------------------------------------------------
 
+/// 007-T3.1 — the `Corner-pin ↔ Bezier` switch, plus the selected
+/// anchor / tangent-handle read-out.
+///
+/// **The kind is derived, not stored** (see [`crate::project::schema::WarpKind`]):
+/// a `BezierMesh` whose handles all sit on their straight positions *is*
+/// a corner-pin mesh, so the schema carries no `warp_kind` field and v14
+/// stays v14. The two directions are therefore asymmetric:
+///
+/// * **→ Bezier** is a no-op on geometry. Handles are already straight;
+///   the button only arms the stage UI (`SceneEditorState::bezier_edit`)
+///   so anchors, tangent handles and the tessellated boundary appear.
+/// * **→ Corner-pin** is destructive when the mesh carries authored
+///   curvature, so it confirms first and then pushes one whole-mesh
+///   `TransformLayerMesh` (007-T3.4's snapshot Reverse — rule 3) holding
+///   the straightened mesh.
 fn warp_kind_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
-    let has_bezier = cx.project.layers[idx].bezier_mesh.is_some();
+    use crate::project::schema::WarpKind;
+
+    let Some(layer) = cx.project.layers.get(idx) else {
+        return;
+    };
+    let has_bezier = layer.bezier_mesh.is_some();
+    let kind = layer.warp_kind();
+    let curved = kind == WarpKind::Bezier;
+    let armed = crate::windows::scene_editor::bezier_editing_active(cx.project, cx.scene, idx);
+
+    let confirm_id = ui.id().with("rmap_straighten_confirm");
+    let confirming: bool = ui.memory(|m| m.data.get_temp(confirm_id).unwrap_or(false));
+
+    let mut want_bezier: Option<bool> = None;
     ui.horizontal(|ui| {
         ui.set_min_height(theme::ROW_H);
         ui.label(egui::RichText::new("Warp").color(theme::TEXT_SECONDARY));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // The toggle is declared now and disabled: spec §6 makes
-            // corner-pin ↔ bezier a Geometry-section switch, but the stage
-            // handles for it land in 007-T3.1. A disabled control that names
-            // its task beats an absent one — the operator can see the road.
-            ui.add_enabled(false, egui::Button::new("Bezier"))
-                .on_disabled_hover_text(
-                    "Bezier warp editing lands in 007-T3.1. The mesh is already \
-                     in the schema and the renderer honours it.",
-                );
-            primitives::chip(ui, "Corner-pin", theme::MESH);
+            // A two-state switch, shown as "you are here" + "go there":
+            // the chip names the current kind, the single button names
+            // the other one. Two same-named controls side by side
+            // (a `Corner-pin` chip next to a `Corner-pin` button) read as
+            // a duplicate, not a state.
+            let (other, arm) = if armed {
+                ("Corner-pin", false)
+            } else {
+                ("Bezier", true)
+            };
+            if ui
+                .add_enabled(has_bezier, egui::Button::new(other))
+                .clicked()
+            {
+                want_bezier = Some(arm);
+            }
+            primitives::chip(ui, if armed { "Bezier" } else { "Corner-pin" }, theme::MESH);
         });
     });
-    if has_bezier {
+
+    if let Some(true) = want_bezier {
+        cx.scene.bezier_edit = true;
+        ui.memory_mut(|m| m.data.insert_temp(confirm_id, false));
+    }
+    if let Some(false) = want_bezier {
+        if curved {
+            // Destructive: authored curvature is about to be discarded.
+            ui.memory_mut(|m| m.data.insert_temp(confirm_id, true));
+        } else {
+            cx.scene.bezier_edit = false;
+        }
+    }
+
+    if confirming {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Straighten every tangent handle?")
+                    .small()
+                    .color(theme::WARNING),
+            );
+            if ui
+                .button(egui::RichText::new("Straighten").color(theme::DESTRUCTIVE))
+                .clicked()
+            {
+                push_straighten(cx, idx);
+                cx.scene.bezier_edit = false;
+                ui.memory_mut(|m| m.data.insert_temp(confirm_id, false));
+            }
+            if ui.button("Cancel").clicked() {
+                ui.memory_mut(|m| m.data.insert_temp(confirm_id, false));
+            }
+        });
+    }
+
+    if !has_bezier {
         ui.label(
-            egui::RichText::new("This layer carries a bezier mesh; handles arrive with T3.1.")
+            egui::RichText::new(
+                "This layer has no bezier mesh; corner-pin only (pre-v10 project).",
+            )
+            .small()
+            .color(theme::TEXT_TERTIARY),
+        );
+    } else if armed {
+        ui.label(
+            egui::RichText::new("Drag an anchor to move it; drag a round handle to bow the edge.")
                 .small()
                 .color(theme::TEXT_TERTIARY),
         );
     }
+
+    bezier_selection_rows(ui, cx, idx);
+}
+
+/// 007-T3.1 — push one whole-mesh `TransformLayerMesh` that straightens
+/// every tangent handle. Anchors are untouched, so `warp.grid` (the
+/// derived mirror) needs no change — but the snapshot carries both
+/// representations anyway, which is exactly why rule 3 says to snapshot
+/// the whole mesh rather than the field that "looks" different.
+pub fn push_straighten(cx: &mut SectionCx, idx: usize) {
+    let Some(layer) = cx.project.layers.get(idx) else {
+        return;
+    };
+    let mut new = MeshSnapshot::from_layer(layer);
+    let Some(bm) = new.bezier_mesh.as_mut() else {
+        return;
+    };
+    if bm.is_straight() {
+        return;
+    }
+    bm.straighten();
+    let m = cx.project.transform_layer_mesh_mutation(idx, new);
+    cx.push_mutation(m);
+}
+
+/// 007-T3.1 — read-out + reset for the selected anchor or tangent
+/// handle. Rendered only when the stage selection names one, so the
+/// section stays short in the common case.
+fn bezier_selection_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
+    use crate::project::schema::BezierHandleDir;
+
+    let output = output_size(cx);
+    let Selection::BezierHandle {
+        layer,
+        anchor: (r, c),
+        dir,
+    } = cx.selection
+    else {
+        return;
+    };
+    if layer != idx {
+        return;
+    }
+    let Some(bm) = cx
+        .project
+        .layers
+        .get(idx)
+        .and_then(|l| l.bezier_mesh.as_ref())
+    else {
+        return;
+    };
+    let resolved = match dir {
+        BezierHandleDir::Horizontal => bm.resolved_h(r, c),
+        BezierHandleDir::Vertical => bm.resolved_v(r, c),
+    };
+    let explicit = match dir {
+        BezierHandleDir::Horizontal => bm.handles_h.get(r).and_then(|row| row.get(c)).copied(),
+        BezierHandleDir::Vertical => bm.handles_v.get(r).and_then(|row| row.get(c)).copied(),
+    }
+    .flatten();
+    let Some(pos) = resolved else { return };
+    let (px, pct) = corner_readout(pos, output);
+    let axis = match dir {
+        BezierHandleDir::Horizontal => "H",
+        BezierHandleDir::Vertical => "V",
+    };
+
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        ui.label(egui::RichText::new(format!("Handle {r},{c} {axis}")).color(theme::ACCENT));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{:.0}, {:.0} px \u{00B7} {:.1}, {:.1} %",
+                    px[0], px[1], pct[0], pct[1]
+                ))
+                .monospace()
+                .color(theme::TEXT_PRIMARY),
+            );
+        });
+    });
+
+    ui.horizontal(|ui| {
+        let resp = ui
+            .add_enabled(explicit.is_some(), egui::Button::new("Reset handle"))
+            .on_hover_text("Straighten this one tangent");
+        if resp.clicked() {
+            let m = cx.project.set_bezier_handle_mutation(idx, r, c, dir, None);
+            cx.push_mutation(m);
+        }
+        if ui
+            .button("Reset anchor")
+            .on_hover_text("Move this anchor back to its identity-grid position")
+            .clicked()
+        {
+            let warp = &cx.project.layers[idx].warp;
+            let target = corner_reset_target(warp.rows, warp.cols, r, c);
+            let m = cx.project.set_layer_warp_corner_mutation(idx, r, c, target);
+            cx.push_mutation(m);
+        }
+    });
 }
 
 /// Convert a normalised warp-grid position to the two units an operator
@@ -313,7 +497,8 @@ fn grid_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         cur_rows as f32,
         1.0..=8.0,
         "",
-        1.0,
+        Some(1.0),
+        None,
     );
     let new_cols = primitives::drag_row(
         ui,
@@ -322,7 +507,8 @@ fn grid_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         cur_cols as f32,
         1.0..=8.0,
         "",
-        1.0,
+        Some(1.0),
+        None,
     );
     if new_rows.is_none() && new_cols.is_none() {
         return;

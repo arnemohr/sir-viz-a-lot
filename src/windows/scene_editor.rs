@@ -167,6 +167,37 @@ pub enum DragKind {
         r: usize,
         c: usize,
         start_pos: [f32; 2],
+        /// 007-T3.1 — `true` when the drag started with Bezier editing
+        /// active for this layer. Decides the drag-stop mutation:
+        /// `MoveBezierAnchor` (propagates the anchor's tangent handles
+        /// rigidly, so authored curvature survives the move) versus
+        /// `SetLayerWarpCorner`. Both write `warp.grid` **and**
+        /// `bezier_mesh.anchors`; the flag only picks which one owns the
+        /// handles.
+        bezier: bool,
+        /// 007-T3.1 — the anchor's `(horizontal, vertical)` tangent
+        /// slots as they were before the drag. The live preview offsets
+        /// them by the running delta so the curve keeps its shape while
+        /// the operator drags (matching what `MoveBezierAnchor` commits
+        /// on release), and drag-stop restores them from here before
+        /// emitting — otherwise the mutation would re-apply the delta on
+        /// top of the already-moved preview values.
+        start_handles: (
+            crate::project::schema::BezierHandle,
+            crate::project::schema::BezierHandle,
+        ),
+    },
+    /// 007-T3.1 — one cubic tangent handle. `r`/`c` index the owning
+    /// anchor, `dir` picks `handles_h` or `handles_v`. `start_pos` is
+    /// the pre-drag slot value — `None` when the handle had never been
+    /// set (the overlay paints it at its straight position), so undo
+    /// returns it to "straight", not to a synthesised coordinate.
+    BezierHandle {
+        layer_idx: usize,
+        r: usize,
+        c: usize,
+        dir: crate::project::schema::BezierHandleDir,
+        start_pos: crate::project::schema::BezierHandle,
     },
 }
 
@@ -224,6 +255,116 @@ pub struct SceneEditorState {
     /// [`paint_warp_snap_indicator`]. `None` outside an active, snapped
     /// corner drag.
     pub active_snap_guide: Option<SnapGuide>,
+    /// 007-T3.1 — Bezier editing is armed: the Warp overlay paints tangent
+    /// handles and the tessellated boundary curve, and handle drags are
+    /// hit-testable.
+    ///
+    /// **Session state, not project state.** The warp *kind* is derived
+    /// from the geometry ([`crate::project::schema::BezierMesh::is_straight`]),
+    /// so there is nothing to persist: a mesh with authored curvature
+    /// always shows its handles regardless of this flag (see
+    /// [`bezier_editing_active`]). The flag exists only so the operator
+    /// can arm handle editing on a mesh that is still straight — the
+    /// Geometry section's `Corner-pin ↔ Bezier` toggle writes it.
+    pub bezier_edit: bool,
+}
+
+/// 007-T3.1 — is the Bezier handle UI live for `layer_idx`?
+///
+/// True when the operator armed it (`scene.bezier_edit`) **or** the
+/// layer's mesh already carries authored curvature — a curved mesh must
+/// always show the handles that produced the curve, or the operator has
+/// no way to undo the bow without resetting the whole corner.
+pub fn bezier_editing_active(
+    project: &Project,
+    scene: &SceneEditorState,
+    layer_idx: usize,
+) -> bool {
+    let Some(bm) = project
+        .layers
+        .get(layer_idx)
+        .and_then(|l| l.bezier_mesh.as_ref())
+    else {
+        return false;
+    };
+    scene.bezier_edit || !bm.is_straight()
+}
+
+/// 007-T3.1 — write a tangent-handle slot without going through a
+/// `Mutation`. Used for the live drag (which paints every frame) and for
+/// the revert-before-emit step on drag-stop; the committed change always
+/// travels as `Mutation::SetBezierHandle`.
+pub fn set_bezier_handle_raw(
+    project: &mut Project,
+    layer_idx: usize,
+    r: usize,
+    c: usize,
+    dir: crate::project::schema::BezierHandleDir,
+    value: crate::project::schema::BezierHandle,
+) {
+    use crate::project::schema::BezierHandleDir;
+    let Some(bm) = project
+        .layers
+        .get_mut(layer_idx)
+        .and_then(|l| l.bezier_mesh.as_mut())
+    else {
+        return;
+    };
+    let slot = match dir {
+        BezierHandleDir::Horizontal => bm.handles_h.get_mut(r).and_then(|row| row.get_mut(c)),
+        BezierHandleDir::Vertical => bm.handles_v.get_mut(r).and_then(|row| row.get_mut(c)),
+    };
+    if let Some(slot) = slot {
+        *slot = value;
+    }
+}
+
+/// 007-T3.1 — hit-test screen-space `pos` against the selected layer's
+/// tangent handles. Returns the owning anchor and which slot.
+///
+/// Handles use the same `handle_hit_radius_px(WARP_HANDLE_HIT_PX)` radius
+/// as anchors, and the caller tests **anchors first** — an anchor and its
+/// handle can overlap on a nearly-straight edge, and the anchor is the
+/// coarser, more-often-wanted target (spec §6 / the N1 follow-on's
+/// two-tier policy).
+pub fn hit_bezier_handle(
+    project: &Project,
+    layer_idx: usize,
+    pos_screen: Pos2,
+    preview_rect: egui::Rect,
+) -> Option<(usize, usize, crate::project::schema::BezierHandleDir)> {
+    use crate::project::schema::BezierHandleDir;
+    if !preview_rect.contains(pos_screen) {
+        return None;
+    }
+    let bm = project.layers.get(layer_idx)?.bezier_mesh.as_ref()?;
+    let to_screen = |n: [f32; 2]| -> Pos2 {
+        egui::pos2(
+            preview_rect.left() + n[0] * preview_rect.width(),
+            preview_rect.top() + n[1] * preview_rect.height(),
+        )
+    };
+    let radius = handle_hit_radius_px(WARP_HANDLE_HIT_PX);
+    let r2 = radius * radius;
+    let mut best: Option<(f32, usize, usize, BezierHandleDir)> = None;
+    for (r, row) in bm.anchors.iter().enumerate() {
+        for c in 0..row.len() {
+            for (dir, p) in [
+                (BezierHandleDir::Horizontal, bm.resolved_h(r, c)),
+                (BezierHandleDir::Vertical, bm.resolved_v(r, c)),
+            ] {
+                let Some(p) = p else { continue };
+                let s = to_screen(p);
+                let dx = pos_screen.x - s.x;
+                let dy = pos_screen.y - s.y;
+                let d = dx * dx + dy * dy;
+                if d <= r2 && best.as_ref().map(|(bd, ..)| d < *bd).unwrap_or(true) {
+                    best = Some((d, r, c, dir));
+                }
+            }
+        }
+    }
+    best.map(|(_, r, c, dir)| (r, c, dir))
 }
 
 /// 007-T3.3 — in-flight arrow-nudge burst, coalescing consecutive presses on
@@ -892,10 +1033,26 @@ pub fn handle_scene_input(
                 hit_warp_corner(project, idx, pos, preview_rect).map(|rc| (idx, rc))
             });
 
+            let handle_hit = warp_layer_idx
+                .filter(|idx| bezier_editing_active(project, scene, *idx))
+                .and_then(|idx| {
+                    hit_bezier_handle(project, idx, pos, preview_rect).map(|h| (idx, h))
+                });
+
             if let Some((layer_idx, corner)) = warp_hit {
                 scene.selected = Selection::WarpCorner {
                     layer: layer_idx,
                     corner,
+                };
+            } else if let Some((layer_idx, (r, c, dir))) = handle_hit {
+                // 007-T3.1 — anchors take priority over handles (see
+                // `hit_bezier_handle`); a handle click selects the handle
+                // so the Geometry section can show its read-out and
+                // `Reset handle`.
+                scene.selected = Selection::BezierHandle {
+                    layer: layer_idx,
+                    anchor: (r, c),
+                    dir,
                 };
             } else if let Some((w_idx, node, v_idx)) = hit_mask_vertex(project, pos, preview_rect) {
                 scene.mode = EditMode::Mask;
@@ -941,8 +1098,35 @@ pub fn handle_scene_input(
 
             // Hit-test priority: warp corners (Warp mode + selected
             // layer) → mask vertices → layer body.
+            let handle_hit = warp_layer_idx
+                .filter(|idx| bezier_editing_active(project, scene, *idx))
+                .and_then(|idx| {
+                    hit_bezier_handle(project, idx, pos, preview_rect).map(|h| (idx, h))
+                });
+
             if let Some((layer_idx, (r, c))) = warp_hit {
-                let start_pos = project.layers[layer_idx].warp.grid[r][c];
+                let start_pos = project.layers[layer_idx]
+                    .mesh_corner(r, c)
+                    .unwrap_or([0.0, 0.0]);
+                let bezier = bezier_editing_active(project, scene, layer_idx);
+                let start_handles = project.layers[layer_idx]
+                    .bezier_mesh
+                    .as_ref()
+                    .map(|bm| {
+                        (
+                            bm.handles_h
+                                .get(r)
+                                .and_then(|row| row.get(c))
+                                .copied()
+                                .flatten(),
+                            bm.handles_v
+                                .get(r)
+                                .and_then(|row| row.get(c))
+                                .copied()
+                                .flatten(),
+                        )
+                    })
+                    .unwrap_or((None, None));
                 scene.selected = Selection::WarpCorner {
                     layer: layer_idx,
                     corner: (r, c),
@@ -953,6 +1137,40 @@ pub fn handle_scene_input(
                         layer_idx,
                         r,
                         c,
+                        start_pos,
+                        bezier,
+                        start_handles,
+                    },
+                });
+            } else if let Some((layer_idx, (r, c, dir))) = handle_hit {
+                // 007-T3.1 — tangent-handle drag. `start_pos` is the raw
+                // slot (possibly `None` for a handle that has never been
+                // set), so undo returns the edge to straight rather than
+                // to the synthesised straight coordinate.
+                let start_pos = project.layers[layer_idx]
+                    .bezier_mesh
+                    .as_ref()
+                    .and_then(|bm| match dir {
+                        crate::project::schema::BezierHandleDir::Horizontal => {
+                            bm.handles_h.get(r)?.get(c).copied()
+                        }
+                        crate::project::schema::BezierHandleDir::Vertical => {
+                            bm.handles_v.get(r)?.get(c).copied()
+                        }
+                    })
+                    .flatten();
+                scene.selected = Selection::BezierHandle {
+                    layer: layer_idx,
+                    anchor: (r, c),
+                    dir,
+                };
+                scene.drag = Some(DragSession {
+                    start_screen: pos,
+                    kind: DragKind::BezierHandle {
+                        layer_idx,
+                        r,
+                        c,
+                        dir,
                         start_pos,
                     },
                 });
@@ -1120,6 +1338,8 @@ pub fn handle_scene_input(
                     r,
                     c,
                     start_pos,
+                    bezier,
+                    start_handles,
                 } => {
                     if let Some(layer) = project.layers.get_mut(*layer_idx) {
                         // Warp corners may sit outside [0, 1] intentionally
@@ -1152,11 +1372,84 @@ pub fn handle_scene_input(
                             snap_corner(raw, &candidates, threshold)
                         };
                         new_snap_guide = guide;
-                        if let Some(row) = layer.warp.grid.get_mut(*r) {
-                            if let Some(p) = row.get_mut(*c) {
-                                *p = new_pos;
+                        // 007-T3.1 — write BOTH mesh representations. The
+                        // live drag used to move `warp.grid` only, while
+                        // `WarpRenderer::sync_from_layer` renders
+                        // `bezier_mesh` whenever it is `Some` (always,
+                        // post-v10-migration) — so the handle moved and the
+                        // image did not. `set_mesh_corner` is the single
+                        // writer for both; `SetLayerWarpCorner` (emitted on
+                        // drag-stop) mirrors the same way.
+                        layer.set_mesh_corner(*r, *c, new_pos);
+                        // 007-T3.1 — in Bezier mode the anchor's tangents
+                        // ride along, so the curve keeps its shape while
+                        // dragging — the same rigid propagation
+                        // `MoveBezierAnchor` commits on release. Always
+                        // computed from `start_handles + (new - start)`,
+                        // never accumulated frame-to-frame.
+                        if *bezier {
+                            let d = [new_pos[0] - start_pos[0], new_pos[1] - start_pos[1]];
+                            let shift = |h: crate::project::schema::BezierHandle| {
+                                h.map(|p| [p[0] + d[0], p[1] + d[1]])
+                            };
+                            if let Some(bm) = layer.bezier_mesh.as_mut() {
+                                if let Some(slot) =
+                                    bm.handles_h.get_mut(*r).and_then(|row| row.get_mut(*c))
+                                {
+                                    *slot = shift(start_handles.0);
+                                }
+                                if let Some(slot) =
+                                    bm.handles_v.get_mut(*r).and_then(|row| row.get_mut(*c))
+                                {
+                                    *slot = shift(start_handles.1);
+                                }
                             }
                         }
+                    }
+                }
+                // 007-T3.1 — live tangent-handle drag. The handle is an
+                // absolute control point in the same normalised projector
+                // space as the anchors (see
+                // `render::warp::build_bezier_vertices`), so the drag is
+                // just `start + delta`. Unclamped, like warp corners: a
+                // handle may legitimately bow an edge off-frame.
+                //
+                // No ⌥ break-symmetry gesture: this model stores **one**
+                // handle per anchor per axis (`handles_h[r][c]` is both the
+                // outbound control point of the edge to its right and the
+                // inbound one of the edge to its left — see
+                // `build_bezier_vertices`), so there is no opposite handle
+                // to link or unlink. Straightening a single tangent is the
+                // Geometry section's `Reset handle`.
+                DragKind::BezierHandle {
+                    layer_idx,
+                    r,
+                    c,
+                    dir,
+                    start_pos,
+                } => {
+                    let base = start_pos.or_else(|| {
+                        project.layers.get(*layer_idx).and_then(|l| {
+                            let bm = l.bezier_mesh.as_ref()?;
+                            match dir {
+                                crate::project::schema::BezierHandleDir::Horizontal => {
+                                    bm.straight_h(*r, *c)
+                                }
+                                crate::project::schema::BezierHandleDir::Vertical => {
+                                    bm.straight_v(*r, *c)
+                                }
+                            }
+                        })
+                    });
+                    if let Some(base) = base {
+                        set_bezier_handle_raw(
+                            project,
+                            *layer_idx,
+                            *r,
+                            *c,
+                            *dir,
+                            Some([base[0] + dx, base[1] + dy]),
+                        );
                     }
                 }
             }
@@ -1324,33 +1617,87 @@ pub fn handle_scene_input(
                     r,
                     c,
                     start_pos,
+                    bezier,
+                    start_handles,
                 } => {
                     if let Some(layer) = project.layers.get_mut(*layer_idx) {
-                        if let Some(row) = layer.warp.grid.get_mut(*r) {
-                            if let Some(p) = row.get_mut(*c) {
-                                let mut new = *p;
-                                if !modifiers.shift {
-                                    if let Some(snap) = snap_corner_target(new, preview_rect) {
-                                        new = snap;
-                                    }
-                                }
-                                let old = *start_pos;
-                                if (new[0] - old[0]).abs() > 1e-6 || (new[1] - old[1]).abs() > 1e-6
-                                {
-                                    *p = old;
-                                    emitted = Some(
-                                        crate::project::command::Mutation::SetLayerWarpCorner(
-                                            crate::project::command::SetLayerWarpCorner {
-                                                layer_idx: *layer_idx,
-                                                r: *r,
-                                                c: *c,
-                                                new,
-                                                old,
-                                            },
-                                        ),
-                                    );
+                        if let Some(mut new) = layer.mesh_corner(*r, *c) {
+                            if !modifiers.shift {
+                                if let Some(snap) = snap_corner_target(new, preview_rect) {
+                                    new = snap;
                                 }
                             }
+                            let old = *start_pos;
+                            if (new[0] - old[0]).abs() > 1e-6 || (new[1] - old[1]).abs() > 1e-6 {
+                                // 007-T3.1 — revert BOTH representations so
+                                // `apply` sees project state == old, then
+                                // emit. In Bezier mode the mutation is
+                                // `MoveBezierAnchor` (it propagates the
+                                // anchor's tangent handles rigidly, so the
+                                // curve keeps its shape) and in corner-pin
+                                // mode `SetLayerWarpCorner`; both now write
+                                // `warp.grid` and `bezier_mesh.anchors`
+                                // together.
+                                layer.set_mesh_corner(*r, *c, old);
+                                if let Some(bm) = layer.bezier_mesh.as_mut() {
+                                    if let Some(slot) =
+                                        bm.handles_h.get_mut(*r).and_then(|row| row.get_mut(*c))
+                                    {
+                                        *slot = start_handles.0;
+                                    }
+                                    if let Some(slot) =
+                                        bm.handles_v.get_mut(*r).and_then(|row| row.get_mut(*c))
+                                    {
+                                        *slot = start_handles.1;
+                                    }
+                                }
+                                emitted = Some(if *bezier {
+                                    project.move_bezier_anchor_mutation(*layer_idx, *r, *c, new)
+                                } else {
+                                    project.set_layer_warp_corner_mutation(*layer_idx, *r, *c, new)
+                                });
+                            }
+                        }
+                    }
+                }
+                // 007-T3.1 — a tangent-handle drag. Same revert-then-emit
+                // convention as the corner arm; `SetBezierHandle` carries a
+                // whole-`Option` Reverse, so clearing a handle (⌥-click →
+                // straight) undoes back to the authored position exactly.
+                DragKind::BezierHandle {
+                    layer_idx,
+                    r,
+                    c,
+                    dir,
+                    start_pos,
+                } => {
+                    let live = project.layers.get(*layer_idx).and_then(|l| {
+                        let bm = l.bezier_mesh.as_ref()?;
+                        match dir {
+                            crate::project::schema::BezierHandleDir::Horizontal => {
+                                bm.handles_h.get(*r)?.get(*c).copied()
+                            }
+                            crate::project::schema::BezierHandleDir::Vertical => {
+                                bm.handles_v.get(*r)?.get(*c).copied()
+                            }
+                        }
+                    });
+                    if let Some(new) = live.flatten() {
+                        let moved = match start_pos {
+                            Some(old) => {
+                                (new[0] - old[0]).abs() > 1e-6 || (new[1] - old[1]).abs() > 1e-6
+                            }
+                            None => true,
+                        };
+                        if moved {
+                            set_bezier_handle_raw(project, *layer_idx, *r, *c, *dir, *start_pos);
+                            emitted = Some(project.set_bezier_handle_mutation(
+                                *layer_idx,
+                                *r,
+                                *c,
+                                *dir,
+                                Some(new),
+                            ));
                         }
                     }
                 }
@@ -1720,6 +2067,26 @@ pub fn paint_warp_grid_overlay(
         )
     };
     let mesh_stroke = egui::Stroke::new(1.0, MESH_LINE);
+    // 007-T3.1 — when Bezier editing is live, draw the *rendered* outline
+    // first: the Coons patch's boundary sampled at 16 steps per cell edge
+    // (`BezierMesh::boundary_polyline`), which bows with the tangent
+    // handles. The straight anchor-to-anchor grid below still paints, so
+    // the operator can see how far the curve departs from the corner-pin
+    // quad it started as.
+    let bezier = bezier_editing_active(project, scene, layer_idx);
+    if bezier {
+        if let Some(bm) = layer.bezier_mesh.as_ref() {
+            let pts = bm.boundary_polyline(BEZIER_OUTLINE_STEPS);
+            if pts.len() >= 2 {
+                let mut path: Vec<egui::Pos2> = pts.iter().map(|p| to_screen(*p)).collect();
+                path.push(path[0]);
+                painter.add(egui::Shape::line(
+                    path,
+                    egui::Stroke::new(1.5, ACCENT.linear_multiply(0.85)),
+                ));
+            }
+        }
+    }
     // Horizontal grid lines: one per vertex row.
     for row in warp.grid.iter() {
         for pair in row.windows(2) {
@@ -1768,6 +2135,18 @@ pub fn paint_warp_grid_overlay(
                 (HANDLE_DEFAULT, egui::Stroke::new(1.0, HANDLE_OUTLINE))
             };
             painter.circle(center, draw_radius, fill, stroke);
+            if bezier {
+                // 007-T3.1 — anchors read as accent squares in Bezier
+                // mode so they are distinguishable at a glance from the
+                // round tangent handles painted below (spec §6).
+                let half = draw_radius;
+                painter.rect_stroke(
+                    egui::Rect::from_center_size(center, egui::vec2(half * 2.0, half * 2.0)),
+                    egui::CornerRadius::same(1),
+                    egui::Stroke::new(1.5, if is_selected { ACCENT } else { MESH_LINE }),
+                    egui::StrokeKind::Middle,
+                );
+            }
             if is_selected {
                 // Below-right of the dot (not above-right): the TL corner
                 // sits right under the frame's "<output> · WxH" tab
@@ -1789,7 +2168,55 @@ pub fn paint_warp_grid_overlay(
             }
         }
     }
+
+    // 007-T3.1 — tangent handles: a small circle on a thin MESH line back
+    // to its anchor. Painted last so they sit above the grid, and only in
+    // Bezier mode — in corner-pin mode there is nothing to grab and the
+    // extra dots would double the clutter of the T3.3 handle field.
+    if !bezier {
+        return;
+    }
+    let Some(bm) = layer.bezier_mesh.as_ref() else {
+        return;
+    };
+    let handle_radius = (draw_radius * 0.7).max(3.5);
+    for (r, row) in bm.anchors.iter().enumerate() {
+        for (c, anchor) in row.iter().enumerate() {
+            let a = to_screen(*anchor);
+            for (dir, p) in [
+                (
+                    crate::project::schema::BezierHandleDir::Horizontal,
+                    bm.resolved_h(r, c),
+                ),
+                (
+                    crate::project::schema::BezierHandleDir::Vertical,
+                    bm.resolved_v(r, c),
+                ),
+            ] {
+                let Some(p) = p else { continue };
+                let h = to_screen(p);
+                let selected = matches!(
+                    scene.selected,
+                    Selection::BezierHandle { layer, anchor: (sr, sc), dir: sd }
+                        if layer == layer_idx && sr == r && sc == c && sd == dir
+                );
+                painter.line_segment([a, h], egui::Stroke::new(1.0, MESH_LINE));
+                let (fill, stroke) = if selected {
+                    (egui::Color32::WHITE, egui::Stroke::new(2.0, ACCENT))
+                } else {
+                    (MESH_LINE, egui::Stroke::new(1.0, HANDLE_OUTLINE))
+                };
+                painter.circle(h, handle_radius, fill, stroke);
+            }
+        }
+    }
 }
+
+/// 007-T3.1 — samples per cell edge when drawing the Bezier boundary.
+/// 16 is the spec's figure: smooth at any practical stage zoom, and one
+/// order of magnitude cheaper than the renderer's `sub = 12` per-cell
+/// tessellation it is approximating.
+pub const BEZIER_OUTLINE_STEPS: usize = 16;
 
 /// 003-T3.10 / 007-T3.3 — paint the warp-corner-drag snap feedback: a faint
 /// magnetic-zone indicator at each framebuffer corner (T3.10, unchanged —
