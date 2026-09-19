@@ -2275,6 +2275,269 @@ impl ReverseStorage for SetFixtureChaseParams {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 007-T2.1 — Rig mutations (`Project.rig: Rig`, schema v14+, spec §2 + §5)
+// ---------------------------------------------------------------------------
+//
+// Unlike the `lighting`-gated fixture-group/-chase mutations above, `Rig`
+// is unconditional data on `Project` (see `src/rig/mod.rs`), so none of
+// these are feature-gated.
+//
+// `RigFixture` and `UniverseConfig` are addressed by a stable id
+// (`RigFixtureId` / `UniverseConfig.id: u16`) rather than a Vec index —
+// drag/inspector edits hold onto an id across frames. Because of that,
+// the by-id setters (`SetRigFixture`, `SetFixturePlacement`,
+// `SetFixturePatch`, `SetFixtureContent`, `SetUniverse`) are deliberately
+// **no-ops** — in both `apply` and its Reverse — when the id no longer
+// resolves, instead of panicking: a fixture can be removed by an
+// intervening mutation (undo, a second input device, a proptest-shrunk
+// sequence) while a stale edit is still in flight. The structural
+// add/remove/reorder variants below still use the existing
+// panic-on-invalid-index convention (mirrors `AddLayer`/`RemoveLayer`/
+// `SwapLayers`), since a bad index there is a genuine caller bug.
+
+/// Payload for [`Mutation::SetRigFixture`].
+///
+/// Whole-struct Reverse: stores the full old `RigFixture`, not just the
+/// field that changed (kind / name / enabled), mirroring
+/// [`SetFixtureGroupParams`]'s whole-param Reverse. No-op (apply and
+/// Reverse) if `id` is no longer present in `project.rig.fixtures`.
+#[derive(Debug, Clone)]
+pub struct SetRigFixture {
+    /// The fixture to mutate.
+    pub id: crate::rig::schema::RigFixtureId,
+    /// New fixture state (`id` field must match `self.id`).
+    pub new: crate::rig::schema::RigFixture,
+    /// Fixture state captured before the mutation.
+    pub old: crate::rig::schema::RigFixture,
+}
+
+impl ReverseStorage for SetRigFixture {
+    fn apply(self, project: &mut Project) -> Self {
+        if let Some(fixture) = project.rig.fixtures.iter_mut().find(|f| f.id == self.id) {
+            debug_assert!(
+                *fixture == self.old,
+                "SetRigFixture stale Reverse: fixture={:?} expected old={:?}",
+                fixture,
+                self.old
+            );
+            *fixture = self.new.clone();
+        }
+        SetRigFixture {
+            id: self.id,
+            new: self.old,
+            old: self.new,
+        }
+    }
+}
+
+/// Payload for [`Mutation::SetFixturePlacement`].
+///
+/// Whole-struct Reverse (hot path for stage drag). No-op (apply and
+/// Reverse) if `id` is no longer present.
+#[derive(Debug, Clone)]
+pub struct SetFixturePlacement {
+    /// The fixture to mutate.
+    pub id: crate::rig::schema::RigFixtureId,
+    /// New placement.
+    pub new: crate::rig::schema::Placement,
+    /// Placement captured before the mutation.
+    pub old: crate::rig::schema::Placement,
+}
+
+impl ReverseStorage for SetFixturePlacement {
+    fn apply(self, project: &mut Project) -> Self {
+        if let Some(fixture) = project.rig.fixtures.iter_mut().find(|f| f.id == self.id) {
+            debug_assert!(
+                fixture.placement == self.old,
+                "SetFixturePlacement stale Reverse: placement={:?} expected old={:?}",
+                fixture.placement,
+                self.old
+            );
+            fixture.placement = self.new.clone();
+        }
+        SetFixturePlacement {
+            id: self.id,
+            new: self.old,
+            old: self.new,
+        }
+    }
+}
+
+/// Payload for [`Mutation::SetFixturePatch`].
+///
+/// Whole-struct Reverse. No-op (apply and Reverse) if `id` is no longer
+/// present.
+#[derive(Debug, Clone)]
+pub struct SetFixturePatch {
+    /// The fixture to mutate.
+    pub id: crate::rig::schema::RigFixtureId,
+    /// New DMX patch.
+    pub new: crate::rig::schema::Patch,
+    /// Patch captured before the mutation.
+    pub old: crate::rig::schema::Patch,
+}
+
+impl ReverseStorage for SetFixturePatch {
+    fn apply(self, project: &mut Project) -> Self {
+        if let Some(fixture) = project.rig.fixtures.iter_mut().find(|f| f.id == self.id) {
+            debug_assert!(
+                fixture.patch == self.old,
+                "SetFixturePatch stale Reverse: patch={:?} expected old={:?}",
+                fixture.patch,
+                self.old
+            );
+            fixture.patch = self.new.clone();
+        }
+        SetFixturePatch {
+            id: self.id,
+            new: self.old,
+            old: self.new,
+        }
+    }
+}
+
+/// Payload for [`Mutation::SetFixtureContent`].
+///
+/// Whole-enum Reverse (rule 1 in the module docs / `src/project/CLAUDE.md`):
+/// stores the full old `FixtureContent` value, since it's an enum whose
+/// variant (Solid / Effect / CanvasSample) can itself change. No-op
+/// (apply and Reverse) if `id` is no longer present.
+#[derive(Debug, Clone)]
+pub struct SetFixtureContent {
+    /// The fixture to mutate.
+    pub id: crate::rig::schema::RigFixtureId,
+    /// New content source.
+    pub new: crate::rig::schema::FixtureContent,
+    /// Content captured before the mutation.
+    pub old: crate::rig::schema::FixtureContent,
+}
+
+impl ReverseStorage for SetFixtureContent {
+    fn apply(self, project: &mut Project) -> Self {
+        if let Some(fixture) = project.rig.fixtures.iter_mut().find(|f| f.id == self.id) {
+            debug_assert!(
+                fixture.content == self.old,
+                "SetFixtureContent stale Reverse: content={:?} expected old={:?}",
+                fixture.content,
+                self.old
+            );
+            fixture.content = self.new.clone();
+        }
+        SetFixtureContent {
+            id: self.id,
+            new: self.old,
+            old: self.new,
+        }
+    }
+}
+
+/// Payload for [`Mutation::ReorderRigFixture`].
+///
+/// Index-based (not id-based): moves the fixture at `from` to `to`,
+/// shifting the fixtures in between. The Reverse of moving `from -> to`
+/// is moving `to -> from`, so `apply` simply swaps the two fields —
+/// mirrors [`SwapLayers`]'s panic-on-invalid-index convention since this
+/// is a structural/positional edit, not a by-id field edit.
+#[derive(Debug, Clone)]
+pub struct ReorderRigFixture {
+    /// Source index into `project.rig.fixtures`.
+    pub from: usize,
+    /// Destination index.
+    pub to: usize,
+}
+
+impl ReverseStorage for ReorderRigFixture {
+    fn apply(self, project: &mut Project) -> Self {
+        let len = project.rig.fixtures.len();
+        debug_assert!(
+            self.from < len && self.to < len,
+            "ReorderRigFixture index out of range: from={}, to={}, len={}",
+            self.from,
+            self.to,
+            len
+        );
+        let fixture = project.rig.fixtures.remove(self.from);
+        project.rig.fixtures.insert(self.to, fixture);
+        ReorderRigFixture {
+            from: self.to,
+            to: self.from,
+        }
+    }
+}
+
+/// Payload for [`Mutation::SetUniverse`].
+///
+/// Whole-struct Reverse. No-op (apply and Reverse) if `id` is no longer
+/// present in `project.rig.universes`.
+#[derive(Debug, Clone)]
+pub struct SetUniverse {
+    /// The universe to mutate (matches `UniverseConfig.id`).
+    pub id: u16,
+    /// New universe config.
+    pub new: crate::rig::schema::UniverseConfig,
+    /// Config captured before the mutation.
+    pub old: crate::rig::schema::UniverseConfig,
+}
+
+impl ReverseStorage for SetUniverse {
+    fn apply(self, project: &mut Project) -> Self {
+        if let Some(universe) = project.rig.universes.iter_mut().find(|u| u.id == self.id) {
+            debug_assert!(
+                *universe == self.old,
+                "SetUniverse stale Reverse: universe={:?} expected old={:?}",
+                universe,
+                self.old
+            );
+            *universe = self.new.clone();
+        }
+        SetUniverse {
+            id: self.id,
+            new: self.old,
+            old: self.new,
+        }
+    }
+}
+
+/// Payload for [`Mutation::SetLayerName`].
+///
+/// 007-T1.2 needs a display-name edit; added here alongside the Rig
+/// mutations since `LayerConfig.name` landed in the same schema bump
+/// (v14, 007-T0.3). Whole-`Option` Reverse (mirrors
+/// [`SetProjectGammaOverride`]) so a `Some -> None -> Some` rename round-
+/// trips byte-equally. Panics if `layer_idx` is out of range, matching
+/// the other per-layer setters (`SetLayerOpacity`, etc.) — `layer_idx` is
+/// a Vec index, not a stable id.
+#[derive(Debug, Clone)]
+pub struct SetLayerName {
+    /// Index into `Project.layers`.
+    pub layer_idx: usize,
+    /// New display name (`None` falls back to `LayerConfig.id` via
+    /// `display_name`).
+    pub new: Option<String>,
+    /// Name captured before the mutation.
+    pub old: Option<String>,
+}
+
+impl ReverseStorage for SetLayerName {
+    fn apply(self, project: &mut Project) -> Self {
+        let layer = &mut project.layers[self.layer_idx];
+        debug_assert!(
+            layer.name == self.old,
+            "SetLayerName stale Reverse: layer_idx={} name={:?} expected old={:?}",
+            self.layer_idx,
+            layer.name,
+            self.old
+        );
+        layer.name = self.new.clone();
+        SetLayerName {
+            layer_idx: self.layer_idx,
+            new: self.old,
+            old: self.new,
+        }
+    }
+}
+
 /// 003-T1.14 — typed project mutations.
 ///
 /// Each variant carries the previous value of every field it
@@ -2528,6 +2791,86 @@ pub enum Mutation {
     /// to [`SetFixtureChaseParams`].
     #[cfg(feature = "lighting")]
     SetFixtureChaseParams(SetFixtureChaseParams),
+
+    // -------------------------------------------------------------------
+    // 007-T2.1 — Rig mutations (`Project.rig: Rig`, unconditional data)
+    // -------------------------------------------------------------------
+    /// 007-T2.1 — insert `fixture` at the end of `project.rig.fixtures`.
+    /// `fixture.id` must be unique — mint it via `Rig::next_fixture_id()`.
+    ///
+    /// **Asymmetric variant** — kept as inline match arm; same rationale
+    /// as `AddLayer`/`RemoveLayer` (see enum-level doc comment): Reverse
+    /// is `RemoveRigFixture`, crossing variant boundaries.
+    AddRigFixture {
+        /// The fixture to insert.
+        fixture: crate::rig::schema::RigFixture,
+    },
+    /// 007-T2.1 — remove the fixture identified by `id`. Reverse is
+    /// `AddRigFixtureAt { index, fixture }` so undo restores its original
+    /// position, not just its presence.
+    ///
+    /// **Asymmetric variant** — Reverse is `AddRigFixtureAt`.
+    RemoveRigFixture {
+        /// ID of the fixture to remove.
+        id: crate::rig::schema::RigFixtureId,
+    },
+    /// 007-T2.1 — re-insert `fixture` at `index`. Exists only as
+    /// `RemoveRigFixture`'s Reverse; call sites build fixtures via
+    /// `AddRigFixture` instead.
+    ///
+    /// **Asymmetric variant** — Reverse is `RemoveRigFixture`.
+    AddRigFixtureAt {
+        /// Insertion index (0..=project.rig.fixtures.len()).
+        index: usize,
+        /// The fixture to re-insert.
+        fixture: crate::rig::schema::RigFixture,
+    },
+    /// 007-T2.1 — replace all mutable fields of a `RigFixture` (kind /
+    /// name / enabled edits). Delegates to [`SetRigFixture`].
+    SetRigFixture(SetRigFixture),
+    /// 007-T2.1 — replace a fixture's stage placement (drag hot path).
+    /// Delegates to [`SetFixturePlacement`].
+    SetFixturePlacement(SetFixturePlacement),
+    /// 007-T2.1 — replace a fixture's DMX patch. Delegates to
+    /// [`SetFixturePatch`].
+    SetFixturePatch(SetFixturePatch),
+    /// 007-T2.1 — replace a fixture's content source. Whole-enum
+    /// Reverse. Delegates to [`SetFixtureContent`].
+    SetFixtureContent(SetFixtureContent),
+    /// 007-T2.1 — move the fixture at `from` to `to`. Delegates to
+    /// [`ReorderRigFixture`].
+    ReorderRigFixture(ReorderRigFixture),
+    /// 007-T2.1 — insert `universe` at the end of `project.rig.universes`.
+    ///
+    /// **Asymmetric variant** — Reverse is `RemoveUniverse`.
+    AddUniverse {
+        /// The universe to insert.
+        universe: crate::rig::schema::UniverseConfig,
+    },
+    /// 007-T2.1 — remove the universe identified by `id`. Reverse is
+    /// `AddUniverseAt { index, universe }`.
+    ///
+    /// **Asymmetric variant** — Reverse is `AddUniverseAt`.
+    RemoveUniverse {
+        /// `UniverseConfig.id` of the universe to remove.
+        id: u16,
+    },
+    /// 007-T2.1 — re-insert `universe` at `index`. Exists only as
+    /// `RemoveUniverse`'s Reverse.
+    ///
+    /// **Asymmetric variant** — Reverse is `RemoveUniverse`.
+    AddUniverseAt {
+        /// Insertion index (0..=project.rig.universes.len()).
+        index: usize,
+        /// The universe to re-insert.
+        universe: crate::rig::schema::UniverseConfig,
+    },
+    /// 007-T2.1 — replace all mutable fields of a `UniverseConfig`.
+    /// Delegates to [`SetUniverse`].
+    SetUniverse(SetUniverse),
+    /// 007-T1.2/007-T2.1 — replace `LayerConfig.name`. Delegates to
+    /// [`SetLayerName`].
+    SetLayerName(SetLayerName),
 }
 
 #[allow(dead_code)] // T-003-T1.18+ wires call sites.
@@ -2610,6 +2953,15 @@ impl Mutation {
             Mutation::SetFixtureGroupParams(s) => Mutation::SetFixtureGroupParams(s.apply(project)),
             #[cfg(feature = "lighting")]
             Mutation::SetFixtureChaseParams(s) => Mutation::SetFixtureChaseParams(s.apply(project)),
+
+            // --- 007-T2.1 Rig symmetric variants ---
+            Mutation::SetRigFixture(s) => Mutation::SetRigFixture(s.apply(project)),
+            Mutation::SetFixturePlacement(s) => Mutation::SetFixturePlacement(s.apply(project)),
+            Mutation::SetFixturePatch(s) => Mutation::SetFixturePatch(s.apply(project)),
+            Mutation::SetFixtureContent(s) => Mutation::SetFixtureContent(s.apply(project)),
+            Mutation::ReorderRigFixture(s) => Mutation::ReorderRigFixture(s.apply(project)),
+            Mutation::SetUniverse(s) => Mutation::SetUniverse(s.apply(project)),
+            Mutation::SetLayerName(s) => Mutation::SetLayerName(s.apply(project)),
 
             // --- Asymmetric variants: kept as inline arms ---
             //
@@ -2729,6 +3081,80 @@ impl Mutation {
                 let chase = project.fixture_chases.remove(pos);
                 Mutation::AddFixtureChase { chase }
             }
+
+            // --- 007-T2.1 — AddRigFixture (asymmetric) ---
+            Mutation::AddRigFixture { fixture } => {
+                debug_assert!(
+                    !project.rig.fixtures.iter().any(|f| f.id == fixture.id),
+                    "AddRigFixture: id {:?} already present",
+                    fixture.id
+                );
+                let id = fixture.id;
+                project.rig.fixtures.push(fixture);
+                Mutation::RemoveRigFixture { id }
+            }
+
+            // --- 007-T2.1 — RemoveRigFixture (asymmetric) ---
+            Mutation::RemoveRigFixture { id } => {
+                let index = project
+                    .rig
+                    .fixtures
+                    .iter()
+                    .position(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("RemoveRigFixture: id {:?} not found", id));
+                let fixture = project.rig.fixtures.remove(index);
+                Mutation::AddRigFixtureAt { index, fixture }
+            }
+
+            // --- 007-T2.1 — AddRigFixtureAt (asymmetric; RemoveRigFixture's Reverse) ---
+            Mutation::AddRigFixtureAt { index, fixture } => {
+                debug_assert!(
+                    index <= project.rig.fixtures.len(),
+                    "AddRigFixtureAt index out of range: index={}, len={}",
+                    index,
+                    project.rig.fixtures.len()
+                );
+                let id = fixture.id;
+                project.rig.fixtures.insert(index, fixture);
+                Mutation::RemoveRigFixture { id }
+            }
+
+            // --- 007-T2.1 — AddUniverse (asymmetric) ---
+            Mutation::AddUniverse { universe } => {
+                debug_assert!(
+                    !project.rig.universes.iter().any(|u| u.id == universe.id),
+                    "AddUniverse: id {:?} already present",
+                    universe.id
+                );
+                let id = universe.id;
+                project.rig.universes.push(universe);
+                Mutation::RemoveUniverse { id }
+            }
+
+            // --- 007-T2.1 — RemoveUniverse (asymmetric) ---
+            Mutation::RemoveUniverse { id } => {
+                let index = project
+                    .rig
+                    .universes
+                    .iter()
+                    .position(|u| u.id == id)
+                    .unwrap_or_else(|| panic!("RemoveUniverse: id {:?} not found", id));
+                let universe = project.rig.universes.remove(index);
+                Mutation::AddUniverseAt { index, universe }
+            }
+
+            // --- 007-T2.1 — AddUniverseAt (asymmetric; RemoveUniverse's Reverse) ---
+            Mutation::AddUniverseAt { index, universe } => {
+                debug_assert!(
+                    index <= project.rig.universes.len(),
+                    "AddUniverseAt index out of range: index={}, len={}",
+                    index,
+                    project.rig.universes.len()
+                );
+                let id = universe.id;
+                project.rig.universes.insert(index, universe);
+                Mutation::RemoveUniverse { id }
+            }
         }
     }
 
@@ -2801,6 +3227,20 @@ impl Mutation {
             | Mutation::AddFixtureChase { .. }
             | Mutation::RemoveFixtureChase { .. }
             | Mutation::SetFixtureChaseParams(_) => false,
+            // 007-T2.1 — Rig + layer-name mutations are always undoable.
+            Mutation::AddRigFixture { .. }
+            | Mutation::RemoveRigFixture { .. }
+            | Mutation::AddRigFixtureAt { .. }
+            | Mutation::SetRigFixture(_)
+            | Mutation::SetFixturePlacement(_)
+            | Mutation::SetFixturePatch(_)
+            | Mutation::SetFixtureContent(_)
+            | Mutation::ReorderRigFixture(_)
+            | Mutation::AddUniverse { .. }
+            | Mutation::RemoveUniverse { .. }
+            | Mutation::AddUniverseAt { .. }
+            | Mutation::SetUniverse(_)
+            | Mutation::SetLayerName(_) => false,
         }
     }
 
@@ -3561,6 +4001,136 @@ impl Project {
             old_out,
         })
     }
+
+    // -------------------------------------------------------------------
+    // 007-T2.1 — Rig + layer-name mutation constructors
+    // -------------------------------------------------------------------
+
+    /// Look up a fixture by id. `None` if `id` is not present.
+    pub fn rig_fixture(
+        &self,
+        id: crate::rig::schema::RigFixtureId,
+    ) -> Option<&crate::rig::schema::RigFixture> {
+        self.rig.fixtures.iter().find(|f| f.id == id)
+    }
+
+    /// Mutable sibling of [`Self::rig_fixture`].
+    pub fn rig_fixture_mut(
+        &mut self,
+        id: crate::rig::schema::RigFixtureId,
+    ) -> Option<&mut crate::rig::schema::RigFixture> {
+        self.rig.fixtures.iter_mut().find(|f| f.id == id)
+    }
+
+    /// Build an `AddRigFixture` mutation. `fixture.id` must be unique
+    /// among `self.rig.fixtures` — mint it via `self.rig.next_fixture_id()`
+    /// before calling; `apply` re-checks uniqueness via `debug_assert!`.
+    pub fn add_rig_fixture_mutation(&self, fixture: crate::rig::schema::RigFixture) -> Mutation {
+        Mutation::AddRigFixture { fixture }
+    }
+
+    /// Build a `RemoveRigFixture` mutation. `id` must identify a fixture
+    /// present in `self.rig.fixtures` at apply time.
+    pub fn remove_rig_fixture_mutation(&self, id: crate::rig::schema::RigFixtureId) -> Mutation {
+        Mutation::RemoveRigFixture { id }
+    }
+
+    /// Build a `SetRigFixture` mutation capturing the fixture's current
+    /// full state as `old` (whole-struct Reverse). Returns `None` if `id`
+    /// is not present, so a stale selection (e.g. the fixture was removed
+    /// by an intervening undo) is a no-op for the caller rather than a
+    /// panic.
+    pub fn set_rig_fixture_mutation(
+        &self,
+        id: crate::rig::schema::RigFixtureId,
+        new: crate::rig::schema::RigFixture,
+    ) -> Option<Mutation> {
+        let old = self.rig_fixture(id)?.clone();
+        Some(Mutation::SetRigFixture(SetRigFixture { id, new, old }))
+    }
+
+    /// Build a `SetFixturePlacement` mutation (drag hot path). Returns
+    /// `None` if `id` is not present.
+    pub fn set_fixture_placement_mutation(
+        &self,
+        id: crate::rig::schema::RigFixtureId,
+        new: crate::rig::schema::Placement,
+    ) -> Option<Mutation> {
+        let old = self.rig_fixture(id)?.placement.clone();
+        Some(Mutation::SetFixturePlacement(SetFixturePlacement {
+            id,
+            new,
+            old,
+        }))
+    }
+
+    /// Build a `SetFixturePatch` mutation. Returns `None` if `id` is not
+    /// present.
+    pub fn set_fixture_patch_mutation(
+        &self,
+        id: crate::rig::schema::RigFixtureId,
+        new: crate::rig::schema::Patch,
+    ) -> Option<Mutation> {
+        let old = self.rig_fixture(id)?.patch.clone();
+        Some(Mutation::SetFixturePatch(SetFixturePatch { id, new, old }))
+    }
+
+    /// Build a `SetFixtureContent` mutation. Whole-enum Reverse (rule 1).
+    /// Returns `None` if `id` is not present.
+    pub fn set_fixture_content_mutation(
+        &self,
+        id: crate::rig::schema::RigFixtureId,
+        new: crate::rig::schema::FixtureContent,
+    ) -> Option<Mutation> {
+        let old = self.rig_fixture(id)?.content.clone();
+        Some(Mutation::SetFixtureContent(SetFixtureContent {
+            id,
+            new,
+            old,
+        }))
+    }
+
+    /// Build a `ReorderRigFixture` mutation moving the fixture at `from`
+    /// to `to`. Both indices must be valid at apply time.
+    pub fn reorder_rig_fixture_mutation(&self, from: usize, to: usize) -> Mutation {
+        Mutation::ReorderRigFixture(ReorderRigFixture { from, to })
+    }
+
+    /// Build an `AddUniverse` mutation. `universe.id` should be unique
+    /// among `self.rig.universes`; `apply` re-checks via `debug_assert!`.
+    pub fn add_universe_mutation(&self, universe: crate::rig::schema::UniverseConfig) -> Mutation {
+        Mutation::AddUniverse { universe }
+    }
+
+    /// Build a `RemoveUniverse` mutation. `id` must identify a universe
+    /// present in `self.rig.universes` at apply time.
+    pub fn remove_universe_mutation(&self, id: u16) -> Mutation {
+        Mutation::RemoveUniverse { id }
+    }
+
+    /// Build a `SetUniverse` mutation. Returns `None` if `id` is not
+    /// present.
+    pub fn set_universe_mutation(
+        &self,
+        id: u16,
+        new: crate::rig::schema::UniverseConfig,
+    ) -> Option<Mutation> {
+        let old = self.rig.universes.iter().find(|u| u.id == id)?.clone();
+        Some(Mutation::SetUniverse(SetUniverse { id, new, old }))
+    }
+
+    /// Build a `SetLayerName` mutation. Captures the layer's current
+    /// display name as `old`. Panics if `layer_idx` is out of range
+    /// (matches the other per-layer setters — `layer_idx` is a Vec
+    /// index, not a stable id).
+    pub fn set_layer_name_mutation(&self, layer_idx: usize, new: Option<String>) -> Mutation {
+        let layer = &self.layers[layer_idx];
+        Mutation::SetLayerName(SetLayerName {
+            layer_idx,
+            new,
+            old: layer.name.clone(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -3613,6 +4183,340 @@ mod tests {
             });
         }
         p
+    }
+
+    // -----------------------------------------------------------------
+    // 007-T2.1 — Rig + layer-name mutation unit tests
+    // -----------------------------------------------------------------
+
+    fn sample_fixture(id: u64) -> crate::rig::schema::RigFixture {
+        crate::rig::schema::RigFixture {
+            id: crate::rig::schema::RigFixtureId(id),
+            name: format!("fixture {id}"),
+            kind: crate::rig::schema::FixtureKind::default(),
+            patch: crate::rig::schema::Patch::default(),
+            placement: crate::rig::schema::Placement::default(),
+            content: crate::rig::schema::FixtureContent::default(),
+            enabled: true,
+        }
+    }
+
+    fn sample_universe(id: u16) -> crate::rig::schema::UniverseConfig {
+        crate::rig::schema::UniverseConfig {
+            id,
+            label: format!("universe {id}"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn add_rig_fixture_round_trips() {
+        let mut p = fresh_project();
+        let before = serde_json::to_value(&p).unwrap();
+        let fixture = sample_fixture(1);
+        let mutation = p.add_rig_fixture_mutation(fixture.clone());
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(p.rig.fixtures, vec![fixture]);
+        let _ = reverse.apply(&mut p);
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn remove_rig_fixture_round_trip_preserves_order() {
+        let mut p = fresh_project();
+        p.rig.fixtures = vec![sample_fixture(1), sample_fixture(2), sample_fixture(3)];
+        let before = serde_json::to_value(&p).unwrap();
+
+        // Remove the middle fixture; undo must restore it at index 1,
+        // not append it at the end.
+        let mutation = p.remove_rig_fixture_mutation(crate::rig::schema::RigFixtureId(2));
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(
+            p.rig.fixtures.iter().map(|f| f.id.0).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        let _ = reverse.apply(&mut p);
+        assert_eq!(
+            p.rig.fixtures.iter().map(|f| f.id.0).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "undo must restore original order"
+        );
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn set_rig_fixture_round_trips() {
+        let mut p = fresh_project();
+        p.rig.fixtures = vec![sample_fixture(1)];
+        let before = serde_json::to_value(&p).unwrap();
+
+        let mut new_fixture = sample_fixture(1);
+        new_fixture.name = "renamed".to_string();
+        new_fixture.enabled = false;
+        let mutation = p
+            .set_rig_fixture_mutation(crate::rig::schema::RigFixtureId(1), new_fixture.clone())
+            .expect("fixture 1 exists");
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(p.rig.fixtures[0], new_fixture);
+        let _ = reverse.apply(&mut p);
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn set_fixture_placement_round_trips() {
+        let mut p = fresh_project();
+        p.rig.fixtures = vec![sample_fixture(1)];
+        let before = serde_json::to_value(&p).unwrap();
+
+        let new_placement = crate::rig::schema::Placement {
+            pos: [0.1, 0.2],
+            size: [0.3, 0.4],
+            rotation_deg: 45.0,
+        };
+        let mutation = p
+            .set_fixture_placement_mutation(
+                crate::rig::schema::RigFixtureId(1),
+                new_placement.clone(),
+            )
+            .expect("fixture 1 exists");
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(p.rig.fixtures[0].placement, new_placement);
+        let _ = reverse.apply(&mut p);
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn set_fixture_patch_round_trips() {
+        let mut p = fresh_project();
+        p.rig.fixtures = vec![sample_fixture(1)];
+        let before = serde_json::to_value(&p).unwrap();
+
+        let new_patch = crate::rig::schema::Patch {
+            universe: 3,
+            start_channel: 25,
+            color_order: crate::rig::schema::ColorOrder::Rgbw,
+        };
+        let mutation = p
+            .set_fixture_patch_mutation(crate::rig::schema::RigFixtureId(1), new_patch.clone())
+            .expect("fixture 1 exists");
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(p.rig.fixtures[0].patch, new_patch);
+        let _ = reverse.apply(&mut p);
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    /// Whole-enum Reverse (CLAUDE.md rule 1): switching `FixtureContent`
+    /// variant (Solid -> Effect) and back must restore every field of the
+    /// original variant, not just overwrite a same-named field.
+    #[test]
+    fn set_fixture_content_round_trips_across_variants() {
+        let mut p = fresh_project();
+        let mut fixture = sample_fixture(1);
+        fixture.content = crate::rig::schema::FixtureContent::Solid { rgb: [10, 20, 30] };
+        p.rig.fixtures = vec![fixture];
+        let before = serde_json::to_value(&p).unwrap();
+
+        let mut params = std::collections::HashMap::new();
+        params.insert("speed".to_string(), 0.5f32);
+        let new_content = crate::rig::schema::FixtureContent::Effect {
+            effect_id: "chase".to_string(),
+            params,
+            palette: "sunset".to_string(),
+        };
+        let mutation = p
+            .set_fixture_content_mutation(crate::rig::schema::RigFixtureId(1), new_content.clone())
+            .expect("fixture 1 exists");
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(p.rig.fixtures[0].content, new_content);
+        let _ = reverse.apply(&mut p);
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn reorder_rig_fixture_round_trips() {
+        let mut p = fresh_project();
+        p.rig.fixtures = vec![sample_fixture(1), sample_fixture(2), sample_fixture(3)];
+        let before = serde_json::to_value(&p).unwrap();
+
+        let mutation = p.reorder_rig_fixture_mutation(0, 2);
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(
+            p.rig.fixtures.iter().map(|f| f.id.0).collect::<Vec<_>>(),
+            vec![2, 3, 1]
+        );
+        let _ = reverse.apply(&mut p);
+        assert_eq!(
+            p.rig.fixtures.iter().map(|f| f.id.0).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn add_universe_round_trips() {
+        let mut p = fresh_project();
+        let before = serde_json::to_value(&p).unwrap();
+        let universe = sample_universe(0);
+        let mutation = p.add_universe_mutation(universe.clone());
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(p.rig.universes, vec![universe]);
+        let _ = reverse.apply(&mut p);
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn remove_universe_round_trip_preserves_order() {
+        let mut p = fresh_project();
+        p.rig.universes = vec![sample_universe(0), sample_universe(1), sample_universe(2)];
+        let before = serde_json::to_value(&p).unwrap();
+
+        let mutation = p.remove_universe_mutation(1);
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(
+            p.rig.universes.iter().map(|u| u.id).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        let _ = reverse.apply(&mut p);
+        assert_eq!(
+            p.rig.universes.iter().map(|u| u.id).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "undo must restore original order"
+        );
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn set_universe_round_trips() {
+        let mut p = fresh_project();
+        p.rig.universes = vec![sample_universe(0)];
+        let before = serde_json::to_value(&p).unwrap();
+
+        let mut new_universe = sample_universe(0);
+        new_universe.label = "stage left".to_string();
+        new_universe.artnet_dest = Some("10.0.0.1:6454".to_string());
+        let mutation = p
+            .set_universe_mutation(0, new_universe.clone())
+            .expect("universe 0 exists");
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(p.rig.universes[0], new_universe);
+        let _ = reverse.apply(&mut p);
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn set_layer_name_round_trips() {
+        let mut p = fresh_project();
+        let before = serde_json::to_value(&p).unwrap();
+
+        let mutation = p.set_layer_name_mutation(0, Some("Front sculpture".to_string()));
+        let reverse = mutation.apply(&mut p);
+        assert_eq!(p.layers[0].name, Some("Front sculpture".to_string()));
+        let _ = reverse.apply(&mut p);
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    // -- missing-id: apply and its Reverse must both be no-ops, never panic --
+
+    #[test]
+    fn set_rig_fixture_missing_id_is_noop() {
+        let mut p = fresh_project();
+        assert!(p.rig.fixtures.is_empty());
+        let missing = crate::rig::schema::RigFixtureId(99);
+        let mutation = SetRigFixture {
+            id: missing,
+            new: sample_fixture(99),
+            old: sample_fixture(99),
+        };
+        let before = serde_json::to_value(&p).unwrap();
+        let reverse = Mutation::SetRigFixture(mutation).apply(&mut p);
+        assert!(
+            p.rig.fixtures.is_empty(),
+            "apply on missing id must be a no-op"
+        );
+        let _ = reverse.apply(&mut p);
+        assert!(
+            p.rig.fixtures.is_empty(),
+            "reverse on missing id must also be a no-op"
+        );
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn set_fixture_placement_missing_id_is_noop() {
+        let mut p = fresh_project();
+        let missing = crate::rig::schema::RigFixtureId(99);
+        assert!(
+            p.set_fixture_placement_mutation(missing, crate::rig::schema::Placement::default())
+                .is_none()
+        );
+
+        // Directly exercise the struct's apply to confirm no panic even
+        // when constructed without going through the `Option`-returning
+        // helper (e.g. a stale mutation already sitting on the undo stack).
+        let mutation = SetFixturePlacement {
+            id: missing,
+            new: crate::rig::schema::Placement::default(),
+            old: crate::rig::schema::Placement::default(),
+        };
+        let before = serde_json::to_value(&p).unwrap();
+        let reverse = Mutation::SetFixturePlacement(mutation).apply(&mut p);
+        let _ = reverse.apply(&mut p);
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn set_fixture_patch_missing_id_is_noop() {
+        let p = fresh_project();
+        let missing = crate::rig::schema::RigFixtureId(99);
+        assert!(
+            p.set_fixture_patch_mutation(missing, crate::rig::schema::Patch::default())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn set_fixture_content_missing_id_is_noop() {
+        let p = fresh_project();
+        let missing = crate::rig::schema::RigFixtureId(99);
+        assert!(
+            p.set_fixture_content_mutation(missing, crate::rig::schema::FixtureContent::default())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn set_universe_missing_id_is_noop() {
+        let mut p = fresh_project();
+        assert!(
+            p.set_universe_mutation(7, crate::rig::schema::UniverseConfig::default())
+                .is_none()
+        );
+
+        let mutation = SetUniverse {
+            id: 7,
+            new: crate::rig::schema::UniverseConfig::default(),
+            old: crate::rig::schema::UniverseConfig::default(),
+        };
+        let before = serde_json::to_value(&p).unwrap();
+        let reverse = Mutation::SetUniverse(mutation).apply(&mut p);
+        assert!(p.rig.universes.is_empty());
+        let _ = reverse.apply(&mut p);
+        assert!(p.rig.universes.is_empty());
+        let after = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after);
     }
 
     /// Apply + Reverse round-trip leaves the project byte-equal
@@ -5005,6 +5909,64 @@ mod tests {
             SetLayerEffectsLightTrail {
                 node: crate::effects::EffectNode,
             },
+            /// 007-T2.1 — add a fixture (bounded at 6 per the task spec).
+            /// Targets fixture id `next_fixture_id()` deterministically.
+            AddRigFixture {
+                kind_pick: u8,
+            },
+            /// 007-T2.1 — remove the first fixture, if any.
+            RemoveRigFixture,
+            /// 007-T2.1 — whole-struct edit (name/enabled) of the first
+            /// fixture, if any.
+            SetRigFixture {
+                name_suffix: u8,
+                enabled: bool,
+            },
+            /// 007-T2.1 — drag-hot-path placement edit of the first
+            /// fixture, if any.
+            SetFixturePlacement {
+                pos: [f32; 2],
+                size: [f32; 2],
+                rotation_deg: f32,
+            },
+            /// 007-T2.1 — DMX patch edit of the first fixture, if any.
+            SetFixturePatch {
+                universe: u16,
+                start_channel: u16,
+                color_order_pick: u8,
+            },
+            /// 007-T2.1 — content-source edit of the first fixture, if
+            /// any; exercises the Solid <-> Effect whole-enum Reverse.
+            SetFixtureContent {
+                as_effect: bool,
+                rgb: [u8; 3],
+            },
+            /// 007-T2.1 — swap-by-move the first two fixtures, if
+            /// `rig.fixtures.len() >= 2`.
+            ReorderRigFixture,
+            /// 007-T2.1 — add a universe (bounded at 3 per the task spec).
+            AddUniverse {
+                label_pick: u8,
+            },
+            /// 007-T2.1 — remove the first universe, if any.
+            RemoveUniverse,
+            /// 007-T2.1 — whole-struct edit of the first universe, if any.
+            SetUniverse {
+                label_pick: u8,
+                rate_hz: u16,
+            },
+            /// 007-T2.1 — set (or clear) layer 0's display name.
+            SetLayerName {
+                some: bool,
+                name_pick: u8,
+            },
+            /// 007-T2.1 — exercise the by-id setters against a
+            /// deliberately-missing id: must be a no-op in both apply and
+            /// its Reverse, never a panic, regardless of how many
+            /// fixtures currently exist.
+            SetFixturePlacementMissingId {
+                pos: [f32; 2],
+            },
         }
 
         fn to_mutation(kind: &MutationKind, project: &Project) -> Mutation {
@@ -5539,6 +6501,235 @@ mod tests {
                         project.set_layer_effects_mutation(0, vec![node.clone()])
                     }
                 }
+                // 007-T2.1 — AddRigFixture, bounded at 6 fixtures per the
+                // task spec (falls back to a no-op gamma set once hit, same
+                // convention as `AddLayer`'s implicit growth-only pattern).
+                MutationKind::AddRigFixture { kind_pick } => {
+                    if project.rig.fixtures.len() >= 6 {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    } else {
+                        use crate::rig::schema::{
+                            FixtureContent, FixtureKind, Patch, Placement, RigFixture,
+                        };
+                        let kind = match kind_pick % 3 {
+                            0 => FixtureKind::Strip {
+                                count: 30,
+                                reverse: false,
+                            },
+                            1 => FixtureKind::Panel {
+                                cols: 8,
+                                rows: 8,
+                                wiring: Default::default(),
+                                origin: Default::default(),
+                            },
+                            _ => FixtureKind::Group { group_id: 1 },
+                        };
+                        let fixture = RigFixture {
+                            id: project.rig.next_fixture_id(),
+                            name: format!("fixture {kind_pick}"),
+                            kind,
+                            patch: Patch::default(),
+                            placement: Placement::default(),
+                            content: FixtureContent::default(),
+                            enabled: true,
+                        };
+                        project.add_rig_fixture_mutation(fixture)
+                    }
+                }
+                // 007-T2.1 — RemoveRigFixture: falls back to a no-op when
+                // the rig has no fixtures.
+                MutationKind::RemoveRigFixture => {
+                    if let Some(fixture) = project.rig.fixtures.first() {
+                        project.remove_rig_fixture_mutation(fixture.id)
+                    } else {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    }
+                }
+                // 007-T2.1 — SetRigFixture: whole-struct edit of the first
+                // fixture; falls back to a no-op when the rig is empty.
+                MutationKind::SetRigFixture {
+                    name_suffix,
+                    enabled,
+                } => {
+                    if let Some(fixture) = project.rig.fixtures.first() {
+                        let id = fixture.id;
+                        let mut new = fixture.clone();
+                        new.name = format!("renamed {name_suffix}");
+                        new.enabled = *enabled;
+                        project
+                            .set_rig_fixture_mutation(id, new)
+                            .expect("fixture present: just read from project.rig.fixtures")
+                    } else {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    }
+                }
+                // 007-T2.1 — SetFixturePlacement: drag hot path; falls back
+                // to a no-op when the rig is empty.
+                MutationKind::SetFixturePlacement {
+                    pos,
+                    size,
+                    rotation_deg,
+                } => {
+                    if let Some(fixture) = project.rig.fixtures.first() {
+                        let id = fixture.id;
+                        project
+                            .set_fixture_placement_mutation(
+                                id,
+                                crate::rig::schema::Placement {
+                                    pos: *pos,
+                                    size: *size,
+                                    rotation_deg: *rotation_deg,
+                                },
+                            )
+                            .expect("fixture present: just read from project.rig.fixtures")
+                    } else {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    }
+                }
+                // 007-T2.1 — SetFixturePatch: falls back to a no-op when
+                // the rig is empty.
+                MutationKind::SetFixturePatch {
+                    universe,
+                    start_channel,
+                    color_order_pick,
+                } => {
+                    if let Some(fixture) = project.rig.fixtures.first() {
+                        use crate::rig::schema::ColorOrder;
+                        let id = fixture.id;
+                        let color_order = match color_order_pick % 4 {
+                            0 => ColorOrder::Rgb,
+                            1 => ColorOrder::Grb,
+                            2 => ColorOrder::Brg,
+                            _ => ColorOrder::Rgbw,
+                        };
+                        project
+                            .set_fixture_patch_mutation(
+                                id,
+                                crate::rig::schema::Patch {
+                                    universe: *universe,
+                                    start_channel: *start_channel,
+                                    color_order,
+                                },
+                            )
+                            .expect("fixture present: just read from project.rig.fixtures")
+                    } else {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    }
+                }
+                // 007-T2.1 — SetFixtureContent: exercises the Solid <->
+                // Effect whole-enum Reverse; falls back to a no-op when the
+                // rig is empty.
+                MutationKind::SetFixtureContent { as_effect, rgb } => {
+                    if let Some(fixture) = project.rig.fixtures.first() {
+                        use crate::rig::schema::FixtureContent;
+                        let id = fixture.id;
+                        let content = if *as_effect {
+                            FixtureContent::Effect {
+                                effect_id: "rainbow".to_string(),
+                                params: std::collections::HashMap::new(),
+                                palette: "spectrum".to_string(),
+                            }
+                        } else {
+                            FixtureContent::Solid { rgb: *rgb }
+                        };
+                        project
+                            .set_fixture_content_mutation(id, content)
+                            .expect("fixture present: just read from project.rig.fixtures")
+                    } else {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    }
+                }
+                // 007-T2.1 — ReorderRigFixture: falls back to a no-op when
+                // fewer than 2 fixtures exist.
+                MutationKind::ReorderRigFixture => {
+                    if project.rig.fixtures.len() >= 2 {
+                        project.reorder_rig_fixture_mutation(0, 1)
+                    } else {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    }
+                }
+                // 007-T2.1 — AddUniverse, bounded at 3 universes per the
+                // task spec.
+                MutationKind::AddUniverse { label_pick } => {
+                    if project.rig.universes.len() >= 3 {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    } else {
+                        let id = project
+                            .rig
+                            .universes
+                            .iter()
+                            .map(|u| u.id)
+                            .max()
+                            .map(|m| m + 1)
+                            .unwrap_or(0);
+                        project.add_universe_mutation(crate::rig::schema::UniverseConfig {
+                            id,
+                            label: format!("universe {label_pick}"),
+                            ..Default::default()
+                        })
+                    }
+                }
+                // 007-T2.1 — RemoveUniverse: falls back to a no-op when
+                // the rig has no universes.
+                MutationKind::RemoveUniverse => {
+                    if let Some(universe) = project.rig.universes.first() {
+                        project.remove_universe_mutation(universe.id)
+                    } else {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    }
+                }
+                // 007-T2.1 — SetUniverse: falls back to a no-op when the
+                // rig has no universes.
+                MutationKind::SetUniverse {
+                    label_pick,
+                    rate_hz,
+                } => {
+                    if let Some(universe) = project.rig.universes.first() {
+                        let id = universe.id;
+                        let mut new = universe.clone();
+                        new.label = format!("universe {label_pick}");
+                        new.rate_hz = *rate_hz;
+                        project
+                            .set_universe_mutation(id, new)
+                            .expect("universe present: just read from project.rig.universes")
+                    } else {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    }
+                }
+                // 007-T2.1 — SetLayerName: layer 0 always exists in
+                // `fresh_project()`.
+                MutationKind::SetLayerName { some, name_pick } => {
+                    if project.layers.is_empty() {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    } else {
+                        let new = some.then(|| format!("layer name {name_pick}"));
+                        project.set_layer_name_mutation(0, new)
+                    }
+                }
+                // 007-T2.1 — always targets an id offset well past any id a
+                // 50-step sequence could mint, so both `apply` and its
+                // Reverse must be no-ops regardless of rig contents.
+                MutationKind::SetFixturePlacementMissingId { pos } => {
+                    let missing_id = crate::rig::schema::RigFixtureId(
+                        project
+                            .rig
+                            .fixtures
+                            .iter()
+                            .map(|f| f.id.0)
+                            .max()
+                            .unwrap_or(0)
+                            + 1000,
+                    );
+                    let old = crate::rig::schema::Placement::default();
+                    Mutation::SetFixturePlacement(SetFixturePlacement {
+                        id: missing_id,
+                        new: crate::rig::schema::Placement {
+                            pos: *pos,
+                            ..old.clone()
+                        },
+                        old,
+                    })
+                }
             }
         }
 
@@ -5901,6 +7092,52 @@ mod tests {
                 // proptest (`apply_then_undo_round_trips`, `undo_redo_round_trips`).
                 arb_light_trail_effect_node()
                     .prop_map(|node| MutationKind::SetLayerEffectsLightTrail { node }),
+                // 007-T2.1 — Rig mutations over a bounded rig (<= 6 fixtures,
+                // <= 3 universes, enforced in `to_mutation`'s fallbacks).
+                any::<u8>().prop_map(|kind_pick| MutationKind::AddRigFixture { kind_pick }),
+                Just(MutationKind::RemoveRigFixture),
+                (any::<u8>(), any::<bool>()).prop_map(|(name_suffix, enabled)| {
+                    MutationKind::SetRigFixture {
+                        name_suffix,
+                        enabled,
+                    }
+                }),
+                (
+                    (-1.0_f32..=2.0, -1.0_f32..=2.0),
+                    (0.0_f32..=1.0, 0.0_f32..=1.0),
+                    -360.0_f32..=360.0,
+                )
+                    .prop_map(|((px, py), (sw, sh), rotation_deg)| {
+                        MutationKind::SetFixturePlacement {
+                            pos: [px, py],
+                            size: [sw, sh],
+                            rotation_deg,
+                        }
+                    }),
+                (any::<u16>(), any::<u16>(), any::<u8>()).prop_map(
+                    |(universe, start_channel, color_order_pick)| MutationKind::SetFixturePatch {
+                        universe,
+                        start_channel,
+                        color_order_pick,
+                    },
+                ),
+                (any::<bool>(), any::<[u8; 3]>()).prop_map(|(as_effect, rgb)| {
+                    MutationKind::SetFixtureContent { as_effect, rgb }
+                }),
+                Just(MutationKind::ReorderRigFixture),
+                any::<u8>().prop_map(|label_pick| MutationKind::AddUniverse { label_pick }),
+                Just(MutationKind::RemoveUniverse),
+                (any::<u8>(), any::<u16>()).prop_map(|(label_pick, rate_hz)| {
+                    MutationKind::SetUniverse {
+                        label_pick,
+                        rate_hz,
+                    }
+                }),
+                (any::<bool>(), any::<u8>())
+                    .prop_map(|(some, name_pick)| MutationKind::SetLayerName { some, name_pick }),
+                (-1.0_f32..=2.0, -1.0_f32..=2.0).prop_map(|(px, py)| {
+                    MutationKind::SetFixturePlacementMissingId { pos: [px, py] }
+                }),
             ]
         }
 

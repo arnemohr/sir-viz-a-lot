@@ -94,7 +94,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 
 ## Wave 2 — Rig (T2.1→T2.3 sequential; T2.4 after; T2.5/T2.6/T2.7 parallel)
 
-- [ ] **007-T2.1 (S)** Rig mutations: `AddRigFixture`, `RemoveRigFixture`,
+- [x] **007-T2.1 (S)** Rig mutations: `AddRigFixture`, `RemoveRigFixture`,
   `SetRigFixture{params}`, `SetFixturePlacement`, `SetFixturePatch`, `SetFixtureContent`,
   `AddUniverse`, `SetUniverse`, `RemoveUniverse` with Reverse storage per
   `src/project/CLAUDE.md`; proptest round-trips. Accept: proptest green.
