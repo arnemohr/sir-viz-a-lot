@@ -62,6 +62,7 @@
 
 pub mod action;
 pub mod browser;
+pub mod cues;
 pub mod inspector;
 pub mod primitives;
 pub mod selection;

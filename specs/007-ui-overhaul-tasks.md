@@ -75,7 +75,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 - [ ] **007-T1.5 (S)** Perform bar: Blackout `DESTRUCTIVE`, 1.5× height, leftmost; Freeze,
   Test; ◀ GO ▶ (Space) wired to next-cue fire; meters (fps, DMX ●, audio bands mini);
   `Outlines` → native View menu item. Accept: capture; `Space` fires next cue.
-- [ ] **007-T1.6 (S)** Cue model UX: `UiState.next_cue`, idle/next/live states in browser
+- [x] **007-T1.6 (S)** Cue model UX: `UiState.next_cue`, idle/next/live states in browser
   Cues section and cue strip tiles (numbered); `1–9` fire cue n from either window; cue
   detail becomes inspector `cue.rs`. Accept: state test for next-pointer advance.
 - [ ] **007-T1.7 (S)** Add flows: `+ Add layer ▾` (Image… / Video… / SVG… / FX preset…);

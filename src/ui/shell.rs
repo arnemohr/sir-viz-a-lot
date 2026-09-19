@@ -128,6 +128,36 @@ pub fn show(
     // ── Glossary (floating; 007-T4.3 turns it into `?` hovers) ─────────
     crate::windows::control_panel::show_glossary_window(ui.ctx(), &mut ui_state.glossary_open);
 
+    // 007-T1.6 — `1`–`9` fire cue n directly from the control window (spec
+    // §7), mirroring the output window's number-key handler
+    // (`controls/keyboard.rs`). Gated on `egui_wants_keyboard_input` so
+    // typing a digit into a rename box or a DragValue never fires a cue.
+    // T1.10 centralises every binding into one `keymap.rs` table consumed
+    // by both windows; this is the interim home.
+    if !ui.ctx().egui_wants_keyboard_input() {
+        const DIGIT_KEYS: [(egui::Key, u8); 9] = [
+            (egui::Key::Num1, 1),
+            (egui::Key::Num2, 2),
+            (egui::Key::Num3, 3),
+            (egui::Key::Num4, 4),
+            (egui::Key::Num5, 5),
+            (egui::Key::Num6, 6),
+            (egui::Key::Num7, 7),
+            (egui::Key::Num8, 8),
+            (egui::Key::Num9, 9),
+        ];
+        let len = project.cues.len();
+        for (key, digit) in DIGIT_KEYS {
+            if ui.input(|i| i.key_pressed(key)) {
+                if let Some(idx) = crate::ui::cues::fire_index_for_key(digit, len) {
+                    actions.push(UiAction::EmitCommand(
+                        crate::controls::Command::SceneRecall(idx),
+                    ));
+                }
+            }
+        }
+    }
+
     first_action(actions)
 }
 
@@ -240,25 +270,48 @@ fn show_bottom_strips(
         .resizable(false)
         .exact_size(crate::windows::cue_strip::STRIP_HEIGHT)
         .show_inside(ui, |ui| {
-            if let Some(cmd) = crate::windows::cue_strip::show(
+            // 007-T1.6 — `live` truth is `transport.current_cue`, not
+            // duplicated on `UiState` (`crate::ui::cues` module docs).
+            let live_cue = inputs.transport.as_ref().and_then(|t| t.current_cue);
+            if let Some(event) = crate::windows::cue_strip::show(
                 ui,
                 project,
                 &mut panel.thumbnail_cache,
                 inputs.crossfade_progress,
                 inputs.pending_cue,
-                inputs.transport.as_ref(),
+                ui_state.next_cue,
+                live_cue,
             ) {
-                // 007-T1.3 — a cue is an object like any other: clicking its
-                // tile selects it and the inspector shows its detail. The
-                // 240 pt bottom `rmap_cue_detail_panel` that used to appear
-                // here (and eat that much stage height) is gone.
-                if let crate::controls::Command::SceneRecall(idx) = cmd {
-                    ui_state.selected_cue = Some(idx);
-                    if idx < project.cues.len() {
-                        scene.selected = crate::ui::Selection::Cue(idx);
+                use crate::windows::cue_strip::CueStripEvent;
+                // 007-T1.3 — a cue is an object like any other: interacting
+                // with its tile selects it and the inspector shows its
+                // detail. The 240 pt bottom `rmap_cue_detail_panel` that used
+                // to appear here (and eat that much stage height) is gone.
+                match event {
+                    // Click arms the tile as next without firing it (spec
+                    // §5: "click arms, GO fires").
+                    CueStripEvent::Arm(idx) => {
+                        ui_state.next_cue = Some(idx);
+                        ui_state.selected_cue = Some(idx);
+                        if idx < project.cues.len() {
+                            scene.selected = crate::ui::Selection::Cue(idx);
+                        }
+                    }
+                    // Double-click fires immediately, same path as a `1`–`9`
+                    // key or a browser-row double-click.
+                    CueStripEvent::Fire(idx) => {
+                        ui_state.selected_cue = Some(idx);
+                        if idx < project.cues.len() {
+                            scene.selected = crate::ui::Selection::Cue(idx);
+                        }
+                        actions.push(UiAction::EmitCommand(
+                            crate::controls::Command::SceneRecall(idx),
+                        ));
+                    }
+                    CueStripEvent::Save => {
+                        actions.push(UiAction::EmitCommand(crate::controls::Command::SceneSave));
                     }
                 }
-                actions.push(UiAction::EmitCommand(cmd));
             }
         });
 }

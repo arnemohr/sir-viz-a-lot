@@ -745,6 +745,34 @@ impl EditingState {
         self.loaded_calibration = Some(cal);
         unmatched
     }
+
+    /// 007-T1.6 — fire `ui_state.next_cue` (the browser Cues section / cue
+    /// strip's armed-next pointer) through the same quantize-aware
+    /// scheduling path `Command::CueGo` uses (`TransportState::go`, then
+    /// `schedule_scene_recall`), then advance the pointer.
+    ///
+    /// A `None` return from `go` means the cue was armed for a BPM-quantize
+    /// boundary rather than fired immediately — `tick`'s auto-fire path
+    /// (`apply_command`'s caller in the `RedrawRequested` handler) fires it
+    /// later and calls `sync_next_cue_after_fire` itself, so nothing further
+    /// happens here for that case.
+    fn fire_next_cue(&mut self) -> SideEffect {
+        let Some(idx) = self.ui_state.next_cue else {
+            return SideEffect::None;
+        };
+        let bpm = self.clock.bpm();
+        match self.transport.go(idx, &self.project.cues, bpm) {
+            Some(fire_idx) => {
+                let side = match schedule_scene_recall(self, fire_idx) {
+                    RecallOutcome::Snapped => SideEffect::RebuildLayers,
+                    _ => SideEffect::None,
+                };
+                sync_next_cue_after_fire(self, fire_idx);
+                side
+            }
+            None => SideEffect::None,
+        }
+    }
 }
 
 /// 003-T1.45 — once-per-session "first X" guards for the Plan §11.7
@@ -830,6 +858,21 @@ fn schedule_scene_recall(state: &mut EditingState, slot: usize) -> RecallOutcome
         tracing::info!(slot, duration_s = dur, "scene crossfade scheduled");
         RecallOutcome::Scheduled
     }
+}
+
+/// 007-T1.6 — after a cue takes effect via `schedule_scene_recall` (whatever
+/// called it: a direct `Command::SceneRecall`, the V31.7.3 `pending_cue`
+/// quantize gate, or a `TransportState` auto-fire), keep `UiState::next_cue`
+/// truthful with the index that just fired so the browser Cues section and
+/// the cue strip agree on idle/next/live state regardless of which surface
+/// triggered the fire (006 §B6, spec §3.2). `live` truth
+/// (`transport.current_cue`) is the caller's job — `TransportState::go` /
+/// `fire_cue` / `tick` already set it for their own callers; a caller that
+/// bypasses the transport entirely (plain `Command::SceneRecall`) must call
+/// `state.transport.fire_cue(fired_idx)` itself before this.
+fn sync_next_cue_after_fire(state: &mut EditingState, fired_idx: usize) {
+    let len = state.project.cues.len();
+    state.ui_state.next_cue = crate::ui::cues::advance_next(Some(fired_idx), Some(fired_idx), len);
 }
 
 /// Construct a `LayerConfig` from a path the operator dropped onto the
@@ -950,7 +993,14 @@ fn process_pending_cue(state: &mut EditingState) -> bool {
     let Some(idx) = state.pending_cue.take() else {
         return false;
     };
-    let fired = matches!(schedule_scene_recall(state, idx), RecallOutcome::Snapped);
+    let outcome = schedule_scene_recall(state, idx);
+    if !matches!(outcome, RecallOutcome::NoSlot) {
+        // 007-T1.6: this path bypasses `TransportState`, so mirror the fire
+        // into it directly (see `sync_next_cue_after_fire`'s doc comment).
+        state.transport.fire_cue(idx);
+        sync_next_cue_after_fire(state, idx);
+    }
+    let fired = matches!(outcome, RecallOutcome::Snapped);
     tracing::info!(
         target: "rmap::ux",
         event = "cue_fired_quantized",
@@ -989,6 +1039,9 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
                     let bpm = state.clock.bpm();
                     if let Some(fire_idx) = state.transport.go(armed, &state.project.cues, bpm) {
                         schedule_scene_recall(state, fire_idx);
+                        // 007-T1.6: mirror into the browser/strip pointer —
+                        // see `sync_next_cue_after_fire`'s doc comment.
+                        state.ui_state.next_cue = state.transport.armed_cue;
                     }
                 }
             }
@@ -1003,6 +1056,7 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
                 let bpm = state.clock.bpm();
                 if let Some(fire_idx) = state.transport.go(armed, &state.project.cues, bpm) {
                     schedule_scene_recall(state, fire_idx);
+                    state.ui_state.next_cue = state.transport.armed_cue;
                 }
             }
             SideEffect::None
@@ -1010,15 +1064,18 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
         // P6.4.2 — arm navigation (no scene fire; just pointer movement).
         Command::CueArmNext => {
             state.transport.arm_next(state.project.cues.len());
+            state.ui_state.next_cue = state.transport.armed_cue;
             SideEffect::None
         }
         Command::CueArmPrev => {
             state.transport.arm_prev();
+            state.ui_state.next_cue = state.transport.armed_cue;
             SideEffect::None
         }
         Command::CueBackStep => {
             let cue_count = state.project.cues.len();
             state.transport.back_step(cue_count);
+            state.ui_state.next_cue = state.transport.armed_cue;
             if let Some(fire_idx) = state.transport.current_cue {
                 schedule_scene_recall(state, fire_idx);
             }
@@ -1047,7 +1104,17 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             // for scene recalls. For T1.16 we keep the existing
             // schedule_scene_recall semantics and surface the
             // GPU-rebuild requirement as a SideEffect.
-            match schedule_scene_recall(state, idx) {
+            let outcome = schedule_scene_recall(state, idx);
+            if !matches!(outcome, RecallOutcome::NoSlot) {
+                // 007-T1.6: this path (keyboard/MIDI/OSC number keys, the
+                // cue strip, the browser Cues section) bypasses
+                // `TransportState::go`, so mirror the fire into it directly —
+                // the cue strip's LIVE badge and the browser Cues section
+                // both read `transport.current_cue`, regardless of trigger.
+                state.transport.fire_cue(idx);
+                sync_next_cue_after_fire(state, idx);
+            }
+            match outcome {
                 RecallOutcome::Snapped => SideEffect::RebuildLayers,
                 _ => SideEffect::None,
             }
@@ -5361,10 +5428,7 @@ fn handle_editing_window_event(
 
                     // ── 007 additions ──────────────────────────────────
                     // Declared in 007-T0.5 so the enum is complete and the
-                    // Wave-1 surfaces have somewhere to land. Three of the
-                    // five already do the whole job (they only touch
-                    // session UI state); `FireNextCue` needs the cue
-                    // scheduler and lands with 007-T1.6.
+                    // Wave-1 surfaces have somewhere to land.
                     ControlPanelAction::SetWorkspace(w) => {
                         tracing::info!(target: "rmap::ux", event = "workspace_changed", to = ?w);
                         state.ui_state.workspace = w;
@@ -5380,14 +5444,13 @@ fn handle_editing_window_event(
                         state.ui_state.zoom_stage(factor);
                     }
                     ControlPanelAction::FireNextCue => {
-                        // 007-T1.6 wires this to the same quantize-aware
-                        // scheduling path as `Command::SceneRecall`, then
-                        // advances `next_cue`. No-op until then rather than
-                        // a half-wired fire that ignores crossfade timing.
-                        tracing::debug!(
-                            next = ?state.ui_state.next_cue,
-                            "FireNextCue not wired yet (007-T1.6)",
-                        );
+                        // 007-T1.6 — fires `ui_state.next_cue` through the
+                        // same quantize-aware path as `Command::CueGo`; see
+                        // `EditingState::fire_next_cue`.
+                        let side = state.fire_next_cue();
+                        if matches!(side, SideEffect::RebuildLayers) {
+                            rebuild_layers_for_state(state);
+                        }
                     }
                 }
             }
@@ -5642,8 +5705,12 @@ fn handle_editing_window_event(
                 let bpm = state.clock.bpm();
                 let cues = state.project.cues.clone();
                 if let Some(auto_fire_idx) = state.transport.tick(delta_s, bpm, &cues) {
-                    // Follow-chain or timecode-trigger auto-fired a cue.
+                    // Follow-chain, timecode-trigger, or a BPM-quantize
+                    // boundary auto-fired a cue. `tick` already called
+                    // `fire_cue` internally, so only the browser/strip
+                    // pointer needs syncing here (007-T1.6).
                     schedule_scene_recall(state, auto_fire_idx);
+                    sync_next_cue_after_fire(state, auto_fire_idx);
                     rebuild_layers_for_state(state);
                 }
             }

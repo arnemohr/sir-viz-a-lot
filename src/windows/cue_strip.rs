@@ -1,8 +1,9 @@
 //! 003-T4.2–T4.5 — Horizontal cue strip below the canvas.
 //!
 //! Renders one tile (~160×100) per saved scene plus a "+" tile at the
-//! right end. Clicking a scene tile emits `Command::SceneRecall(idx)`;
-//! clicking "+" emits `Command::SceneSave`. While a crossfade is in
+//! right end. 007-T1.6: clicking a scene tile **arms** it as next
+//! (`CueStripEvent::Arm`); double-clicking fires it (`CueStripEvent::Fire`);
+//! clicking "+" emits `CueStripEvent::Save`. While a crossfade is in
 //! progress the target tile shows a thin progress bar along its bottom
 //! edge (T4.4). When there are no scenes an empty-state message is shown
 //! alongside the lone "+" tile (T4.5).
@@ -24,18 +25,23 @@ use egui::{Color32, FontId, Rect, Response, RichText, Sense, TextureHandle, Ui, 
 
 use crate::windows::theme;
 
-use crate::controls::Command;
 use crate::project::schema::{Project, ThumbnailRgba};
+use crate::ui::cues::{CueState, cue_state};
 
-/// P6.4.1 — State discriminant for a cue tile, computed from `TransportState`.
+/// 007-T1.6 — what a click on the cue strip asks the caller to do.
+///
+/// Clicking a tile **arms** it as next (spec §5's "click arms, GO fires"
+/// semantic); double-clicking fires it immediately, mirroring the browser
+/// Cues section (`ui/browser/cues.rs`) so the two surfaces agree on gesture
+/// meaning as well as on state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TileState {
-    /// No special state — cue is not live or armed.
-    Idle,
-    /// Cue is next in line to fire (amber accent ring).
-    ArmedNext,
-    /// Cue is currently live on the projector (LIVE badge + bottom bar).
-    Live,
+pub enum CueStripEvent {
+    /// Tile clicked once: arm this cue as `UiState::next_cue` without firing.
+    Arm(usize),
+    /// Tile double-clicked: fire immediately (`Command::SceneRecall`).
+    Fire(usize),
+    /// "+" tile clicked: save the current stage as a new cue.
+    Save,
 }
 
 /// Thumbnail dimensions (pixels).
@@ -335,7 +341,10 @@ fn load_thumbnail_texture(
 
 /// Render the cue strip.
 ///
-/// Returns `Some(Command)` when the operator clicks a tile.
+/// Returns `Some(CueStripEvent)` when the operator interacts with a tile.
+/// 007-T1.6: a single click **arms** the tile as `UiState::next_cue` without
+/// firing it (spec §5's "click arms, GO fires" semantic — matches the
+/// browser Cues section); double-click fires immediately.
 ///
 /// # Parameters
 /// - `project` — current project (read-only; provides the scene list).
@@ -346,17 +355,21 @@ fn load_thumbnail_texture(
 ///   next quantize boundary (`None` when quantize is off or no cue is
 ///   pending). The tile renders with an accent border (same visual as the
 ///   crossfade target) so the operator can see the pending fire.
+/// - `next_cue` — `UiState::next_cue` (007-T1.6): which cue `Space` / GO
+///   will fire next. Not duplicated from `transport.armed_cue` — see
+///   `crate::ui::cues` module docs for where each state's truth lives.
+/// - `live_cue` — `EditingState.transport.current_cue`: which cue is
+///   currently live on the projector, regardless of what fired it.
 pub fn show(
     ui: &mut Ui,
     project: &Project,
     cache: &mut ThumbnailCache,
     crossfade_progress: Option<(usize, f32)>,
     pending_cue: Option<usize>,
-    // P6.4.1 — optional transport state for 3-state tile rendering.
-    // When `None`, falls back to the pre-P6.4 crossfade-only visual.
-    transport: Option<&crate::transport::TransportState>,
-) -> Option<Command> {
-    let mut out: Option<Command> = None;
+    next_cue: Option<usize>,
+    live_cue: Option<usize>,
+) -> Option<CueStripEvent> {
+    let mut out: Option<CueStripEvent> = None;
 
     // --- Empty-state copy (T4.5) -----------------------------------------
     if project.cues.is_empty() {
@@ -376,7 +389,7 @@ pub fn show(
             );
             ui.add_space(12.0);
             if plus_tile(ui).clicked() {
-                out = Some(Command::SceneSave);
+                out = Some(CueStripEvent::Save);
             }
         });
         return out;
@@ -390,20 +403,9 @@ pub fn show(
                 ui.add_space(8.0);
 
                 for (idx, scene) in project.cues.iter().enumerate() {
-                    // P6.4.1 — compute TileState from TransportState.
-                    let tile_state = {
-                        if let Some(ts) = transport {
-                            if ts.current_cue == Some(idx) {
-                                TileState::Live
-                            } else if ts.armed_cue == Some(idx) {
-                                TileState::ArmedNext
-                            } else {
-                                TileState::Idle
-                            }
-                        } else {
-                            TileState::Idle
-                        }
-                    };
+                    // 007-T1.6 — idle / next / live from the shared pure fn
+                    // (`crate::ui::cues::cue_state`), not a local recompute.
+                    let tile_state = cue_state(idx, next_cue, live_cue);
                     let tile_resp = scene_tile(
                         ui,
                         idx,
@@ -413,14 +415,16 @@ pub fn show(
                         pending_cue,
                         tile_state,
                     );
-                    if tile_resp.clicked() {
-                        out = Some(Command::SceneRecall(idx));
+                    if tile_resp.double_clicked() {
+                        out = Some(CueStripEvent::Fire(idx));
+                    } else if tile_resp.clicked() {
+                        out = Some(CueStripEvent::Arm(idx));
                     }
                 }
 
                 ui.add_space(8.0);
                 if plus_tile(ui).clicked() {
-                    out = Some(Command::SceneSave);
+                    out = Some(CueStripEvent::Save);
                 }
             });
         });
@@ -441,7 +445,7 @@ fn scene_tile(
     cache: &mut ThumbnailCache,
     crossfade_progress: Option<(usize, f32)>,
     pending_cue: Option<usize>,
-    tile_state: TileState,
+    tile_state: CueState,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::click());
 
@@ -450,19 +454,18 @@ fn scene_tile(
 
         // Background.
         let bg = theme::BG_PANEL.linear_multiply(1.5);
-        // P6.4.1: compute border colour from TileState.
-        // ArmedNext → amber (distinct from crossfade ACCENT ring).
-        // Live → solid ACCENT.
-        // Also preserve: crossfade target → ACCENT, pending-quantize → ACCENT.
+        // 007-T1.6 — border colour from `CueState`, per spec §8's colour
+        // rules: green = live, accent = next/focus (also covers the legacy
+        // crossfade-target and pending-quantize highlights, both of which
+        // are "this is where the operator's attention should go" states).
         let highlight = crossfade_progress.is_some_and(|(t, _)| t == idx);
         let highlight = highlight || pending_cue == Some(idx);
-        let amber = egui::Color32::from_rgb(0xd4, 0x9a, 0x00); // distinct from ACCENT
         let border_col = match tile_state {
-            TileState::Live => theme::ACCENT,
-            TileState::ArmedNext => amber,
-            TileState::Idle if highlight => theme::ACCENT,
-            TileState::Idle if resp.hovered() => theme::TEXT_SECONDARY,
-            TileState::Idle => theme::BG_PANEL.linear_multiply(3.0),
+            CueState::Live => theme::LIVE,
+            CueState::Next => theme::ACCENT,
+            CueState::Idle if highlight => theme::ACCENT,
+            CueState::Idle if resp.hovered() => theme::TEXT_SECONDARY,
+            CueState::Idle => theme::BG_PANEL.linear_multiply(3.0),
         };
         let rounding = egui::CornerRadius::same(4);
         painter.rect_filled(rect, rounding, bg);
@@ -496,18 +499,20 @@ fn scene_tile(
             );
         }
 
-        // Index label ("1", "2", …) in the bottom-left corner.
-        let label_pos = rect.min + vec2(6.0, TILE_H - 16.0);
+        // 007-T1.6 — numbered badge, top-left: semi-opaque panel chip so it
+        // reads over any thumbnail content, always shown (not just on Live).
+        let badge_rect = Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(16.0, 14.0));
+        painter.rect_filled(badge_rect, 2.0, theme::BG_PANEL.linear_multiply(2.4));
         painter.text(
-            label_pos,
-            egui::Align2::LEFT_TOP,
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
             (idx + 1).to_string(),
-            FontId::proportional(11.0),
+            FontId::proportional(10.0),
             theme::TEXT_PRIMARY,
         );
 
-        // Scene name, right of the index.
-        let name_pos = rect.min + vec2(20.0, TILE_H - 16.0);
+        // Scene name, bottom-left.
+        let name_pos = rect.min + vec2(6.0, TILE_H - 16.0);
         painter.text(
             name_pos,
             egui::Align2::LEFT_TOP,
@@ -528,18 +533,20 @@ fn scene_tile(
             }
         }
 
-        // P6.4.1 — Live state: solid accent bottom bar + "LIVE" badge.
-        if tile_state == TileState::Live {
-            // Solid 3-px bottom bar in ACCENT colour.
+        // 007-T1.6 — Live state: solid green bottom bar + "LIVE" badge.
+        if tile_state == CueState::Live {
             let bar_rect =
                 Rect::from_min_size(egui::pos2(rect.min.x, rect.max.y - 3.0), vec2(TILE_W, 3.0));
-            painter.rect_filled(bar_rect, 0.0, theme::ACCENT);
-            // "LIVE" badge in the top-left corner, semi-opaque accent background.
-            let badge_pos = rect.min + vec2(4.0, 4.0);
-            let badge_rect = Rect::from_min_size(badge_pos, vec2(30.0, 12.0));
-            painter.rect_filled(badge_rect, 2.0, theme::ACCENT.linear_multiply(0.85));
+            painter.rect_filled(bar_rect, 0.0, theme::LIVE);
+            // "LIVE" badge in the top-right corner (the numbered badge owns
+            // top-left), semi-opaque green background.
+            let live_rect = Rect::from_min_size(
+                egui::pos2(rect.right() - 34.0, rect.top() + 4.0),
+                vec2(30.0, 12.0),
+            );
+            painter.rect_filled(live_rect, 2.0, theme::LIVE.linear_multiply(0.85));
             painter.text(
-                badge_rect.center(),
+                live_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "LIVE",
                 FontId::proportional(8.0),
@@ -547,14 +554,12 @@ fn scene_tile(
             );
         }
 
-        // P6.4.1 — ArmedNext: amber pulsing ring (painted over the border).
-        if tile_state == TileState::ArmedNext {
-            // A second, slightly inset stroke for the amber armed ring.
-            let armed_rounding = egui::CornerRadius::same(4);
+        // 007-T1.6 — Next state: accent ring (painted over the border).
+        if tile_state == CueState::Next {
             painter.rect_stroke(
                 rect.shrink(2.0),
-                armed_rounding,
-                egui::Stroke::new(2.0, egui::Color32::from_rgb(0xd4, 0x9a, 0x00)),
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(2.0, theme::ACCENT),
                 egui::StrokeKind::Inside,
             );
         }
