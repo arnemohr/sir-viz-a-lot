@@ -65,12 +65,21 @@ pub fn fps_color(fps: f32) -> Color32 {
     }
 }
 
-/// Label for the "next:" field — the armed cue's name in quotes, or a
-/// dashed empty state when nothing is armed or the project has no cues.
-pub fn next_cue_label(next: Option<usize>, cues: &[Cue]) -> String {
-    match next.and_then(|i| cues.get(i)) {
+/// Label for the "next:" field — the name of the cue GO will actually
+/// fire, in quotes, or a dashed empty state.
+///
+/// 007-T4.5h: resolves through [`crate::ui::cues::go_target`] rather than
+/// reading `next` raw, so the bar says what GO does. It used to print
+/// "— no cues" whenever nothing was armed *even with a full cue list*,
+/// which was both wrong and, since GO really did nothing then, an accurate
+/// description of a bug.
+pub fn next_cue_label(next: Option<usize>, current: Option<usize>, cues: &[Cue]) -> String {
+    match crate::ui::cues::go_target(next, current, cues.len()).and_then(|i| cues.get(i)) {
         Some(cue) => format!("\"{}\"", cue.name),
-        None => "\u{2014} no cues".to_string(),
+        None if cues.is_empty() => "\u{2014} no cues".to_string(),
+        // Cues exist but the list has run out — say so rather than
+        // claiming there are none.
+        None => "\u{2014} end of list".to_string(),
     }
 }
 
@@ -171,7 +180,12 @@ pub fn show(
                     Layout::top_down(egui::Align::Center),
                     |ui| {
                         ui.horizontal(|ui| {
-                            if let Some(a) = show_cue_transport(ui, project, ui_state) {
+                            if let Some(a) = show_cue_transport(
+                                ui,
+                                project,
+                                ui_state,
+                                inputs.transport.as_ref().and_then(|t| t.current_cue),
+                            ) {
                                 action = Some(a);
                             }
                         });
@@ -351,7 +365,14 @@ fn show_transport_cluster(
 }
 
 /// `◀ GO ▶` plus the "next:" label. Returns the `UiAction` to dispatch.
-fn show_cue_transport(ui: &mut Ui, project: &Project, ui_state: &UiState) -> Option<UiAction> {
+fn show_cue_transport(
+    ui: &mut Ui,
+    project: &Project,
+    ui_state: &UiState,
+    // 007-T4.5h — the live cue, so the "next:" label can resolve the same
+    // fallback `fire_next_cue` uses (`ui::cues::go_target`).
+    live_cue: Option<usize>,
+) -> Option<UiAction> {
     let cues = &project.cues;
     let has_cues = !cues.is_empty();
     let (prev_idx, next_idx) = prev_next(ui_state.next_cue, cues.len());
@@ -392,8 +413,11 @@ fn show_cue_transport(ui: &mut Ui, project: &Project, ui_state: &UiState) -> Opt
 
     ui.add_space(theme::SP_2);
     ui.label(
-        RichText::new(format!("next: {}", next_cue_label(ui_state.next_cue, cues)))
-            .color(theme::TEXT_SECONDARY),
+        RichText::new(format!(
+            "next: {}",
+            next_cue_label(ui_state.next_cue, live_cue, cues)
+        ))
+        .color(theme::TEXT_SECONDARY),
     );
 
     action
@@ -556,19 +580,26 @@ mod tests {
     #[test]
     fn next_cue_label_reports_armed_name() {
         let cues = vec![cue("Intro"), cue("Chorus")];
-        assert_eq!(next_cue_label(Some(1), &cues), "\"Chorus\"");
-        assert_eq!(next_cue_label(Some(0), &cues), "\"Intro\"");
+        assert_eq!(next_cue_label(Some(1), None, &cues), "\"Chorus\"");
+        assert_eq!(next_cue_label(Some(0), None, &cues), "\"Intro\"");
     }
 
     #[test]
     fn next_cue_label_empty_states() {
         let cues: Vec<Cue> = Vec::new();
-        assert_eq!(next_cue_label(None, &cues), "\u{2014} no cues");
+        assert_eq!(next_cue_label(None, None, &cues), "\u{2014} no cues");
         let some_cues = vec![cue("Intro")];
-        assert_eq!(next_cue_label(None, &some_cues), "\u{2014} no cues");
-        // Stale/out-of-range index degrades to the empty state too, rather
-        // than panicking on the index.
-        assert_eq!(next_cue_label(Some(5), &some_cues), "\u{2014} no cues");
+        // 007-T4.5h — with cues present and nothing armed, the bar now names
+        // the cue GO will actually fire (the first one), not "no cues".
+        assert_eq!(next_cue_label(None, None, &some_cues), "\"Intro\"");
+        // Stale/out-of-range index falls through to the derived answer
+        // rather than panicking or claiming the list is empty.
+        assert_eq!(next_cue_label(Some(5), None, &some_cues), "\"Intro\"");
+        // Ran off the end of the list: say that, don't claim there are none.
+        assert_eq!(
+            next_cue_label(None, Some(0), &some_cues),
+            "\u{2014} end of list"
+        );
     }
 
     #[test]

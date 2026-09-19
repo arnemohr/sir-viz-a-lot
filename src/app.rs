@@ -792,7 +792,15 @@ impl EditingState {
     }
 
     fn fire_next_cue(&mut self) -> SideEffect {
-        let Some(idx) = self.ui_state.next_cue else {
+        // 007-T4.5h — `next_cue` being unset is not "do nothing": see
+        // `ui::cues::go_target`. Nothing arms the pointer when the first
+        // cue of a show is saved, or when a project with cues is loaded,
+        // so GO was dead until the operator clicked a tile.
+        let Some(idx) = crate::ui::cues::go_target(
+            self.ui_state.next_cue,
+            self.transport.current_cue,
+            self.project.cues.len(),
+        ) else {
             return SideEffect::None;
         };
         let bpm = self.clock.bpm();

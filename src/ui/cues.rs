@@ -65,6 +65,36 @@ pub fn advance_next(next: Option<usize>, live: Option<usize>, len: usize) -> Opt
     (candidate < len).then_some(candidate)
 }
 
+/// 007-T4.5h — which cue GO actually fires.
+///
+/// `UiState.next_cue` is the armed pointer, but nothing arms it on its own:
+/// saving the first cue of a show, or loading a project that already has
+/// cues, both leave it `None`, and `fire_next_cue` returned early — so
+/// `Space` / GO did nothing at all on a freshly built show, which is
+/// exactly the sequence spec §11.2 walks an operator through ("save a cue,
+/// enter Perform, fire it with Space").
+///
+/// The fallback is what a cue stack means: the cue *after* the live one,
+/// or the top of the list when nothing has fired yet. It deliberately does
+/// **not** wrap — running off the end of a cue list should stop, not
+/// silently restart the show from cue 1.
+pub fn go_target(next: Option<usize>, current: Option<usize>, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if let Some(n) = next {
+        // A stale pointer (cue deleted under it) falls through to the
+        // derived answer rather than firing nothing.
+        if n < len {
+            return Some(n);
+        }
+    }
+    match current {
+        Some(c) => (c + 1 < len).then_some(c + 1),
+        None => Some(0),
+    }
+}
+
 /// Map a `1`–`9` key digit to a zero-based cue index. `None` when the digit
 /// is out of `1..=9` or the cuelist doesn't have that many cues (spec §7:
 /// "`1–9` fire cue n").
@@ -79,6 +109,45 @@ pub fn fire_index_for_key(digit: u8, len: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── go_target ────────────────────────────────────────────────────────
+
+    #[test]
+    fn go_target_uses_the_armed_cue_when_there_is_one() {
+        assert_eq!(go_target(Some(2), Some(0), 5), Some(2));
+    }
+
+    #[test]
+    fn go_target_falls_back_to_the_first_cue_when_nothing_has_fired() {
+        // The §11.2 case: cues exist, none armed, nothing live. GO must
+        // fire cue 1 rather than doing nothing.
+        assert_eq!(go_target(None, None, 2), Some(0));
+    }
+
+    #[test]
+    fn go_target_falls_back_to_the_cue_after_the_live_one() {
+        assert_eq!(go_target(None, Some(0), 3), Some(1));
+        assert_eq!(go_target(None, Some(1), 3), Some(2));
+    }
+
+    #[test]
+    fn go_target_does_not_wrap_past_the_end() {
+        assert_eq!(go_target(None, Some(2), 3), None);
+    }
+
+    #[test]
+    fn go_target_is_none_without_cues() {
+        assert_eq!(go_target(None, None, 0), None);
+        assert_eq!(go_target(Some(0), Some(0), 0), None);
+    }
+
+    #[test]
+    fn go_target_recovers_from_a_stale_armed_index() {
+        // The armed cue was deleted; fall through to the derived answer
+        // instead of firing nothing.
+        assert_eq!(go_target(Some(9), Some(0), 3), Some(1));
+        assert_eq!(go_target(Some(9), None, 3), Some(0));
+    }
 
     // ── cue_state ────────────────────────────────────────────────────────
 
