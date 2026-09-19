@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>rmap — proposed workspace wireframe</title>
+<style>
+:root{--deep:#0a0b0e;--panel:#16181e;--raised:#20232a;--border:#2e323c;--t1:#e4e6eb;--t2:#a0a5af;--t3:#6e737d;--acc:#ebbe6e;--accd:#af8c4b;--warn:#ffb450;--bad:#dc6464;--ok:#78c88c;--mask:#8c64c8}
+*{box-sizing:border-box}body{margin:0;background:#000;color:var(--t1);font:13.5px/1.35 -apple-system,Inter,system-ui,sans-serif;padding:16px}
+.note{color:var(--t2);max-width:1100px;margin:0 auto 12px;font-size:12.5px}.note b{color:var(--t1)}
+.tabs{display:flex;gap:6px;max-width:1100px;margin:0 auto 10px}.tabs button{background:var(--raised);color:var(--t2);border:1px solid var(--border);padding:6px 12px;border-radius:6px;cursor:pointer}.tabs button.on{color:var(--acc);border-color:var(--acc)}
+.win{max-width:1100px;margin:0 auto;background:var(--deep);border:1px solid var(--border);border-radius:10px;overflow:hidden;display:grid;grid-template-rows:38px 1fr 44px;grid-template-columns:minmax(0,1fr);height:640px}
+.bar{display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;min-width:0;padding:0 10px;background:var(--panel);border-bottom:1px solid var(--border);font-size:12.5px;color:var(--t2)}
+.bar .sep{width:1px;height:20px;background:var(--border);margin:0 6px}.grow{flex:1}
+.pill{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}.pill span{padding:4px 10px;color:var(--t2)}.pill span.on{background:var(--raised);color:var(--acc)}
+.chip{padding:3px 8px;border-radius:5px;background:var(--raised);color:var(--t2)}.chip.ok::before{content:"● ";color:var(--ok)}
+.btn{padding:5px 12px;border-radius:6px;background:var(--raised);color:var(--t1);border:1px solid var(--border)}.btn.acc{color:var(--acc);border-color:var(--accd)}.btn.big{padding:8px 18px;font-weight:600}
+.body{display:grid;grid-template-columns:220px minmax(0,1fr) 380px;min-height:0;min-width:0}
+.browser,.insp{background:var(--panel);overflow:auto;padding:8px}.browser{border-right:1px solid var(--border)}.insp{border-left:1px solid var(--border)}
+h4{margin:6px 4px 4px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--t3);font-weight:600}
+.row{display:flex;align-items:center;gap:8px;padding:4px 6px;border-radius:5px;color:var(--t2)}.row.sel{background:var(--raised);color:var(--t1);box-shadow:inset 2px 0 0 var(--acc)}.row .g{width:14px;text-align:center;color:var(--t3)}.row .st{margin-left:auto;color:var(--t3);font-size:11px}.row .st .live{color:var(--ok)}.row .st .next{color:var(--acc)}
+.row.add{color:var(--t3);font-style:italic}.indent{padding-left:18px}
+.stage{position:relative;background:var(--deep);display:flex;flex-direction:column;padding:14px}
+.frame{flex:1;position:relative;border:1px solid var(--border);border-radius:3px;background:#0d0e12}.frame.layer{border-color:#3a3d45}.frame.warp{border-color:var(--accd)}.frame.mask{border-color:var(--mask)}.frame.rig{border-color:#3d6f5a}
+.frame .lbl{position:absolute;top:-9px;left:10px;background:var(--deep);padding:0 6px;font-size:11px;color:var(--t3)}
+.q{position:absolute;border:1.5px solid var(--acc);background:rgba(235,190,110,.06)}.q i{position:absolute;width:9px;height:9px;border-radius:50%;background:var(--acc);border:1.5px solid #222;margin:-5px}
+.ghost{position:absolute;border:1px dashed rgba(140,100,200,.35)}
+.poly{position:absolute;inset:0;width:100%;height:100%}.vtx{position:absolute;width:9px;height:9px;margin:-5px;border-radius:50%;background:var(--mask);border:1.5px solid #222}.poly polygon{fill:rgba(140,100,200,.08);stroke:var(--mask);stroke-width:1.5;vector-effect:non-scaling-stroke}.poly circle{fill:var(--mask);stroke:#222;stroke-width:1.5}
+.banner{margin-top:10px;font-size:12px;color:var(--t2)}.banner kbd{background:var(--raised);border:1px solid var(--border);border-radius:3px;padding:0 4px;font-size:11px;color:var(--t1)}
+.sec{margin:8px 0 2px;padding:6px 8px;border-radius:6px;background:var(--deep)}.sec h5{margin:0 0 6px;font-size:12px;color:var(--t1);display:flex;justify-content:space-between}.sec h5 span{color:var(--t3);font-weight:400;font-size:11px}
+.kv{display:grid;grid-template-columns:1fr auto;gap:3px 10px;font-size:12.5px;color:var(--t2)}.kv b{color:var(--t1);font-weight:500;text-align:right}
+.sl{display:grid;grid-template-columns:70px 1fr 56px;gap:8px;align-items:center;font-size:12px;color:var(--t2);margin:4px 0}.sl .tr{height:4px;background:var(--raised);border-radius:2px;position:relative}.sl .tr i{position:absolute;top:-4px;width:12px;height:12px;border-radius:50%;background:var(--t2)}.sl b{text-align:right;color:var(--t1);font-weight:500}
+.hdr{display:flex;align-items:center;gap:8px;padding:6px 6px 8px;border-bottom:1px solid var(--border);margin-bottom:4px}.hdr .name{font-weight:600;color:var(--t1)}.hdr .kind{color:var(--t3);font-size:11px}.hdr .mchip{margin-left:auto;font-size:11px;color:var(--mask);border:1px solid var(--mask);border-radius:10px;padding:1px 8px}
+.perf{display:flex;align-items:center;gap:8px;padding:0 10px;background:var(--panel);border-top:1px solid var(--border);font-size:12.5px}
+.blk{background:var(--bad);color:#160606;font-weight:700;padding:9px 18px;border-radius:6px;letter-spacing:.04em}.go{margin-left:auto;margin-right:auto;display:flex;align-items:center;gap:8px}.go .btn.big{border-color:var(--acc);color:var(--acc)}
+.meters{color:var(--t3);font-size:12px}.meters b{color:var(--ok);font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:12px}th{text-align:left;color:var(--t3);font-weight:600;font-size:11px;padding:4px 6px;border-bottom:1px solid var(--border)}td{padding:5px 6px;border-bottom:1px solid #1c1f26;color:var(--t2)}td:first-child{color:var(--t1)}tr.warnr td{color:var(--warn)}
+.perform{display:grid;grid-template-columns:1fr 320px;gap:12px;padding:12px}.cue{display:grid;grid-template-columns:34px 1fr 200px 90px;align-items:center;padding:10px 12px;border-radius:8px;background:var(--panel);margin-bottom:6px;font-size:15px}.cue small{color:var(--t3);font-size:12px}.cue.live{box-shadow:inset 3px 0 0 var(--ok)}.cue.next{box-shadow:inset 3px 0 0 var(--acc)}.cue .tag{text-align:right;font-size:12px}.cue.live .tag{color:var(--ok)}.cue.next .tag{color:var(--acc)}
+.prev{background:var(--panel);border-radius:8px;padding:10px;color:var(--t3);font-size:12px;display:flex;flex-direction:column}.prev .ph{flex:1;background:#0d0e12;border:1px solid var(--border);border-radius:4px;margin-top:6px}
+[hidden]{display:none!important}
+</style></head><body>
+<p class="note"><b>rmap — proposed workspace</b> (wireframe for <code>specs/006-ui-review.md</code> §D). Same window, four states. Colours are the existing <code>theme.rs</code> tokens. Nothing here is interactive beyond the state tabs.</p>
+<div class="tabs"><button class="on" data-s="layer">Build · Layer</button><button data-s="mask">Build · Mask</button><button data-s="rig">Build · Rig</button><button data-s="perform">Perform</button></div>
+
+<div class="win" id="build">
+ <div class="bar"><span style="color:var(--t1)">● MyShow.rmap.json</span><span>· 4 s</span><span class="sep"></span>
+  <div class="pill" id="modes"><span data-m="layer" class="on">Layer <small>V</small></span><span data-m="warp">Warp <small>W</small></span><span data-m="mask">Mask <small>M</small></span><span data-m="rig">Rig <small>R</small></span></div>
+  <span class="sep"></span><span>♩ 124</span><span class="chip">Tap</span><span>Cue 3/8 ▸ Chorus</span><span class="grow"></span>
+  <span class="chip ok">BenQ LU935</span><span class="chip ok">Art-Net U1</span><span class="btn acc big">Perform ▶</span></div>
+ <div class="body">
+  <div class="browser">
+   <h4>Layers</h4>
+   <div class="row sel"><span class="g">▣</span>Back wall<span class="st">◉</span></div>
+   <div class="row"><span class="g">▤</span>Logo<span class="st">◉</span></div>
+   <div class="row"><span class="g">✦</span>Ripple FX<span class="st">S</span></div>
+   <div class="row add">+ Add layer ▾</div>
+   <h4>Rig</h4>
+   <div class="row" id="rigrow"><span class="g">▭</span>BenQ LU935<span class="st">1920×1200</span></div>
+   <div class="row"><span class="g">⌁</span>Universe 1<span class="st">312/512</span></div>
+   <div class="row indent"><span class="g">┈</span>Strip A<span class="st">100 px</span></div>
+   <div class="row indent"><span class="g">◍</span>Wash L / R<span class="st">RGBW</span></div>
+   <div class="row add">+ Patch…</div>
+   <h4>Cues</h4>
+   <div class="row"><span class="g">1</span>Intro<span class="st"></span></div>
+   <div class="row"><span class="g">2</span>Verse<span class="st live">▶ LIVE</span></div>
+   <div class="row"><span class="g">3</span>Chorus<span class="st next">● NEXT</span></div>
+   <div class="row"><span class="g">4</span>Bridge<span class="st"></span></div>
+   <div class="row add">+ Save cue</div>
+  </div>
+  <div class="stage">
+   <div class="frame layer" id="frame"><span class="lbl">BenQ LU935 · 1920 × 1200 · 60 Hz</span>
+    <div class="ghost" style="left:8%;top:12%;width:22%;height:30%"></div>
+    <div class="ghost" style="left:66%;top:58%;width:26%;height:28%"></div>
+    <div class="q" id="quad" style="left:30%;top:22%;width:38%;height:48%"><i style="left:0;top:0"></i><i style="right:0;top:0"></i><i style="left:0;bottom:0"></i><i style="right:0;bottom:0"></i></div>
+    <svg class="poly" id="polysvg" viewBox="0 0 100 100" preserveAspectRatio="none" hidden><polygon points="34,30 62,26 66,48 58,68 38,64"/></svg>
+    <div id="polydots" hidden><i class="vtx" style="left:34%;top:30%"></i><i class="vtx" style="left:62%;top:26%"></i><i class="vtx" style="left:66%;top:48%"></i><i class="vtx" style="left:58%;top:68%"></i><i class="vtx" style="left:38%;top:64%"></i></div>
+    <div id="rigglyphs" hidden>
+     <div style="position:absolute;left:12%;bottom:6%;width:76%;height:3px;background:linear-gradient(90deg,#ff5a5a,#ffd25a,#5affa0,#5ab4ff);border-radius:2px"></div>
+     <div style="position:absolute;left:12%;bottom:9%;font-size:11px;color:var(--t2)">Strip A · 100 px · Energy</div>
+     <div style="position:absolute;left:4%;top:40%;width:22px;height:22px;border-radius:50%;border:2px solid var(--ok)"></div>
+     <div style="position:absolute;right:4%;top:40%;width:22px;height:22px;border-radius:50%;border:2px solid var(--ok)"></div>
+    </div>
+   </div>
+   <div class="banner" id="banner">Layer mode — drag to move · <kbd>⇧</kbd> scale · <kbd>⌥</kbd> rotate · <kbd>⌘0</kbd> fit</div>
+  </div>
+  <div class="insp" id="insp">
+   <div class="hdr"><span class="g">▣</span><span class="name">Back wall</span><span class="kind">Image · photo.jpg</span><span class="mchip">Mask · 5</span></div>
+   <div class="sec"><h5>Source <span>Image</span></h5><div class="kv"><span>File</span><b>photo.jpg</b><span>Fit</span><b>Cover · focal ⊙</b><span>Blend</span><b>Normal</b></div><div class="sl"><span>Opacity</span><div class="tr"><i style="left:92%"></i></div><b>100 %</b></div></div>
+   <div class="sec"><h5>Look <span>3 nodes · A/B</span></h5>
+    <div class="row"><span class="g">◐</span>Color grade<span class="st">♪ CC 7</span></div>
+    <div class="row sel"><span class="g">◌</span>Blur<span class="st">on</span></div>
+    <div class="row"><span class="g">≋</span>Ripple lens<span class="st">bypass</span></div>
+    <div class="row add">+ Add to chain ▾</div></div>
+   <div class="sec"><h5>Geometry <span>Warp 2×2</span></h5><div class="kv"><span>TL</span><b>128 px · 6.7 %</b><span>TR</span><b>1738 px · 90.5 %</b><span>Rotation</span><b>0.0°</b></div></div>
+   <div class="sec" id="masksec"><h5>Mask <span>5 vertices</span></h5><div class="sl"><span>Feather</span><div class="tr"><i style="left:8%"></i></div><b>0.02</b></div><div class="kv"><span>Zone role</span><b>Window</b><span>Templates</span><b>▭ ⌒ ○ ▮</b></div></div>
+   <div class="sec"><h5>Bindings <span>1</span></h5><div class="kv"><span>Opacity</span><b>♪ MIDI CC 7</b><span>Blur radius</span><b>+ Bind…</b></div></div>
+   <div id="patch" hidden>
+    <div class="hdr"><span class="g">⌁</span><span class="name">Universe 1</span><span class="kind">Art-Net 2.0.0.10 · 44 Hz · 312 / 512 ch</span></div>
+    <table><tr><th>Ch</th><th>Name</th><th>Personality</th><th>Mode</th><th>Qty</th><th>Sampling</th></tr>
+     <tr><td>1</td><td>Strip A</td><td>WLED RGB</td><td>GRB</td><td>100</td><td>Energy ▾</td></tr>
+     <tr><td>301</td><td>Wash L</td><td>Generic RGBW</td><td>4 ch</td><td>1</td><td>Zone: L</td></tr>
+     <tr class="warnr"><td>303</td><td>Wash R</td><td>Generic RGBW</td><td>4 ch</td><td>1</td><td>⚠ overlaps 301–304</td></tr></table>
+    <div class="row add" style="margin-top:6px">+ Add fixture ▾ &nbsp; + Add strip ▾</div>
+    <div style="display:flex;gap:6px;margin:8px 6px"><span class="btn">Identify</span><span class="btn">Blackout universe</span></div>
+   </div>
+  </div>
+ </div>
+ <div class="perf"><span class="blk">■ BLACKOUT &nbsp;B</span><span class="btn">Freeze F</span><span class="btn">Test T</span>
+  <div class="go"><span class="btn">◀</span><span class="btn big">GO &nbsp;<small>Space</small></span><span class="btn">▶</span></div>
+  <span class="meters"><b>60</b> fps · DMX <b>●</b> · ♪ ▂▃▅▃</span></div>
+</div>
+
+<div class="win" id="perform" hidden style="grid-template-rows:38px 1fr 44px">
+ <div class="bar"><span style="color:var(--t1)">MyShow</span><span class="chip ok">LIVE · BenQ LU935</span><span>♩ 124</span><span class="grow"></span><span class="btn">Build ◼</span></div>
+ <div class="perform">
+  <div>
+   <div class="cue"><span>1</span><span>Intro<br><small>in 2.0 · hold ∞ · out 1.0</small></span><span></span><span class="tag"></span></div>
+   <div class="cue live"><span>2</span><span>Verse<br><small>in 1.0 · hold ∞ · out 1.0</small></span><span></span><span class="tag">▶ LIVE</span></div>
+   <div class="cue next"><span>3</span><span>Chorus<br><small>in 0.5 · hold 32 beats · follow</small></span><span class="btn big" style="justify-self:end">GO &nbsp;<small>Space</small></span><span class="tag">● NEXT</span></div>
+   <div class="cue"><span>4</span><span>Bridge<br><small>in 2.0</small></span><span></span><span class="tag"></span></div>
+   <div class="cue"><span>5</span><span>Outro<br><small>in 4.0 · out 6.0</small></span><span></span><span class="tag"></span></div>
+  </div>
+  <div class="prev">Output feed<div class="ph"></div><div style="margin-top:8px">Art-Net · U1 312 ch · 44 Hz <b style="color:var(--ok)">●</b></div></div>
+ </div>
+ <div class="perf"><span class="blk">■ BLACKOUT &nbsp;B</span><span class="btn">Freeze F</span><span class="grow"></span><span class="meters"><b>60</b> fps · DMX <b>●</b> · ♪ ▂▃▅▃</span></div>
+</div>
+
+<script>
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const banners={layer:'Layer mode — drag to move · <kbd>⇧</kbd> scale · <kbd>⌥</kbd> rotate · <kbd>⌘0</kbd> fit',
+ warp:'Warp mode — drag corners to place the layer on the wall · <kbd>←↑↓→</kbd> nudge 1 px · <kbd>⇧</kbd> 10 px',
+ mask:'Mask mode — drag a vertex · double-click an edge to insert · <kbd>⇧</kbd>-click to delete · <kbd>Esc</kbd> back to Layer',
+ rig:'Rig mode — click a fixture to patch · <kbd>I</kbd> identify · strips sample the canvas along their line'};
+function setMode(m){$$('#modes span').forEach(s=>s.classList.toggle('on',s.dataset.m===m));
+ const f=$('#frame');f.className='frame '+m;$('#banner').innerHTML=banners[m];
+ $('#quad').hidden=(m==='mask'||m==='rig');$('#polysvg').toggleAttribute('hidden',m!=='mask');$('#polydots').hidden=m!=='mask';$('#rigglyphs').hidden=m!=='rig';
+ $('#patch').hidden=m!=='rig';$$('#insp > .sec, #insp > .hdr').forEach(e=>e.hidden=(m==='rig'));
+ $('#masksec').style.boxShadow=m==='mask'?'inset 0 0 0 1px var(--mask)':'';}
+$$('#modes span').forEach(s=>s.onclick=()=>setMode(s.dataset.m));
+$$('.tabs button').forEach(b=>b.onclick=()=>{$$('.tabs button').forEach(x=>x.classList.toggle('on',x===b));
+ const s=b.dataset.s;$('#perform').hidden=s!=='perform';$('#build').hidden=s==='perform';if(s!=='perform')setMode(s);});
+</script></body></html>

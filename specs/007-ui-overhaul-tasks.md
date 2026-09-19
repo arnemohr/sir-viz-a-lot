@@ -1,0 +1,148 @@
+# 007 — UI overhaul: task breakdown
+
+Companion to `007-ui-overhaul.md`. One commit per task, message `007-T<w>.<n>: <title>`.
+**Model:** `S` = Sonnet (well-bounded, pattern-following), `O` = Opus (architecture,
+cross-cutting, app.rs wiring, review). Tick `[x]` with the commit hash on landing.
+Every task: `cargo check --all-targets`, `cargo nextest run`, rustfmt on touched files.
+No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
+
+## Wave 0 — Foundations (sequential; everything depends on these)
+
+- [ ] **007-T0.1 (O)** Remove the v2 UI and the `v3` cargo feature. Delete every
+  `#[cfg(not(feature = "v3"))]` branch (53 sites) and drop every `#[cfg(feature = "v3")]`
+  / `cfg_attr(feature = "v3", …)` guard (410 sites) so the v3 path is unconditional.
+  Remove `v3` from `Cargo.toml` `[features]` + `default`; update CLAUDE.md, README
+  build notes, `windows/mod.rs`. Accept: `cargo build --no-default-features` and default
+  build both compile; `make test` green; no `v3` string left in `src/` or `Cargo.toml`.
+- [ ] **007-T0.2 (S)** Esc never quits. `app.rs` output-window `Escape`: cancel MIDI-learn
+  → clear selection → `EditMode::Layer`; never `event_loop.exit()`. Update
+  `keyboard-accelerators.md` (A.1 + the Quit row). Accept: unit test on a pure
+  `escape_transition(state) -> EscapeAction` helper; grep shows no `exit()` on Escape.
+- [ ] **007-T0.3 (S)** Schema v14: `LayerConfig.name: Option<String>` +
+  `LayerConfig::display_name()`, `Project.rig: Rig` (types in new `src/rig/schema.rs`:
+  `Rig`, `UniverseConfig`, `RigFixture`, `FixtureKind{Strip,Panel,Group}`, `Wiring`,
+  `PanelOrigin`, `ColorOrder`, `Patch`, `Placement`, `FixtureContent`, `RigFixtureId`),
+  `migrate_v13_to_v14` (additive), tests + proptest round-trip of `Rig`. Accept: v13
+  fixture loads with empty rig and `name: None`; `CURRENT_SCHEMA_VERSION == 14`.
+- [ ] **007-T0.4 (S)** Flip `lighting` and `audio` to default-on in `Cargo.toml`; keep the
+  cfg gates; `cargo build --no-default-features` must still compile. Update README
+  "Building with audio support" and CHANGELOG. Accept: default build links artnet + cpal.
+- [ ] **007-T0.5 (O)** UI architecture skeleton `src/ui/`: `mod.rs` (Workspace{Build,Perform},
+  `UiState` consolidating `controls_open/output_panel_open/glossary_open/selected_cue/…`
+  from `ControlPanelState`), `selection.rs` (unified `Selection` per spec §3.3, replacing
+  `scene_editor::Selection` + `selected_layer`), `action.rs` (`UiAction` superseding
+  `ControlPanelAction`), `inspector/{mod,registry}.rs` (`InspectorSection` trait +
+  `REGISTRY`), `browser/{mod,registry}.rs` (`BrowserSection`), `stage/{mod,overlay}.rs`
+  (`StageOverlay`), `primitives.rs` (section card, row, slider row `label · track ·
+  value+unit` with double-click reset + scrub, chip, kbd hint), `theme` additions
+  (spacing scale, `MESH`, `MASK`, `LIVE` semantic consts). Wire `control_panel::show` to
+  call the new shell with the *existing* content mounted as placeholder sections so the
+  app still runs. Accept: app boots and edits as before; `cargo doc` renders the traits;
+  doc comment in `src/ui/mod.rs` explains how to add a section (≤ 2 files).
+
+## Wave 1 — Build workspace (T1.1–T1.3 sequential; T1.4–T1.10 may run in parallel after T1.3)
+
+- [ ] **007-T1.1 (S)** Top bar per spec §3.2: fixed groups `file · undo/redo ┃ mode pills
+  V/W/M/R ┃ BPM · Tap · Quantize · Cue n/N ┃ output chips ┃ Perform ▶`; no panel toggles;
+  never wraps (transport group collapses to a menu below 1100 pt). Mode pills write
+  `EditMode`. Accept: driven capture at 1280 and 1800 pt shows one row.
+- [ ] **007-T1.2 (S)** Browser replaces `layer_strip.rs`: `ui/browser/layers.rs` — kind glyph,
+  `display_name()`, double-click inline rename (→ `Mutation::SetLayerName`, new), drag
+  reorder (→ existing reorder mutation), hover-revealed eye/S/M, selected row accent bar,
+  `+ Add layer ▾`. Accept: rename/undo round-trip test; strip file deleted.
+- [ ] **007-T1.3 (O)** Docked inspector: `ui/inspector/*` as a permanent right `SidePanel`
+  (340–440, collapsible rail). Sections `source.rs`, `look.rs` (wraps `look_chain`),
+  `geometry.rs`, `mask.rs`, `bindings.rs` (initial: read-only list of bound params +
+  learn button), `output.rs` (moves `output_panel.rs` content incl. edge blend),
+  `show.rs` (Master, Outputs, Art-Net dest, Project, Diagnostics). Delete floating
+  Controls window, `inspector.rs` Selection-details window, the bottom `Selected:` band,
+  the `Output` SidePanel, the legacy `Effect chain` section and `Advanced/Placement/Mapping`.
+  Accept: every control reachable before is reachable in ≤ 2 clicks; no `egui::Window`
+  remains except toasts and modals.
+- [ ] **007-T1.4 (S)** Stage: letterbox re-fit on any panel resize, `⌘0` fit, `⌘=`/`⌘-`
+  zoom; output-frame label (name · W×H · Hz); mode-tinted frame; persistent banner using
+  `mode_banner_copy`; selected geometry in accent, others ghosted 25 %; masks only
+  drawn for selected layer unless in Mask mode. Accept: driven captures in each mode.
+- [ ] **007-T1.5 (S)** Perform bar: Blackout `DESTRUCTIVE`, 1.5× height, leftmost; Freeze,
+  Test; ◀ GO ▶ (Space) wired to next-cue fire; meters (fps, DMX ●, audio bands mini);
+  `Outlines` → native View menu item. Accept: capture; `Space` fires next cue.
+- [ ] **007-T1.6 (S)** Cue model UX: `UiState.next_cue`, idle/next/live states in browser
+  Cues section and cue strip tiles (numbered); `1–9` fire cue n from either window; cue
+  detail becomes inspector `cue.rs`. Accept: state test for next-pointer advance.
+- [ ] **007-T1.7 (S)** Add flows: `+ Add layer ▾` (Image… / Video… / SVG… / FX preset…);
+  FX opens a modal picker (reuse `preset_browser` grid) — create only after choice;
+  every new layer/fixture becomes the selection and the inspector scrolls to top.
+  Accept: driven capture after Add FX shows selection on the new layer.
+- [ ] **007-T1.8 (S)** Look-chain add picker: 2-column grid, one-line description per
+  entry, group headers, search box, max-height with scroll, capability hint inline.
+  Accept: picker fits a 700 pt window.
+- [ ] **007-T1.9 (S)** Adopt `primitives::slider_row` / `drag_row` across all inspector
+  sections (label left, value+unit right, double-click reset, scrub). Accept: no raw
+  `egui::Slider::new(..).text(..)` left in `src/ui`.
+- [ ] **007-T1.10 (S)** Keyboard unification: one `keymap.rs` table consumed by both windows
+  (`V W M R Esc Space B F T L ⌘0 ⌘= ⌘- arrows 1–9 Delete`); `keyboard-accelerators.md`
+  regenerated from the table via a test that asserts the doc lists every binding.
+
+## Wave 2 — Rig (T2.1→T2.3 sequential; T2.4 after; T2.5/T2.6/T2.7 parallel)
+
+- [ ] **007-T2.1 (S)** Rig mutations: `AddRigFixture`, `RemoveRigFixture`,
+  `SetRigFixture{params}`, `SetFixturePlacement`, `SetFixturePatch`, `SetFixtureContent`,
+  `AddUniverse`, `SetUniverse`, `RemoveUniverse` with Reverse storage per
+  `src/project/CLAUDE.md`; proptest round-trips. Accept: proptest green.
+- [ ] **007-T2.2 (S)** Strip effect engine `src/rig/effects/`: `StripEffect` trait,
+  `ParamDesc`, `REGISTRY`, palettes (8 curated + custom), effects Solid, Gradient,
+  Rainbow, Chase, Breathe, EnergyGradient (audio optional, LFO idle), Sparkle; pure
+  functions, deterministic per seed; unit tests per effect (length, range, determinism).
+- [ ] **007-T2.3 (S)** Pixel mapper + packer `src/rig/mapper.rs`: strip/panel pixel positions
+  (serpentine/progressive, origin corner, reverse), `build_rig_frames(rig, colors) ->
+  Vec<UniverseFrame>` (colour order, 170-px universe rollover, conflicts report).
+  Tests: 16×16 serpentine ordering, rollover at 512 ch, GRB swap.
+- [ ] **007-T2.4 (O)** Rig runtime in `app.rs`: per-frame `RigFrame` compute (effects →
+  colours → frames), cached for the stage; send to `LightingThread` for universes with a
+  dest; blackout/go-live via `LightSubscriber`; DMX activity counter for meters. Accept:
+  frame cost < 1 ms for 1000 px in release; `tests/artnet_blackout.rs` extended.
+- [ ] **007-T2.5 (S)** Rig stage overlay `ui/stage/rig.rs`: draw fixtures at placement with
+  live colours (pixels as rounded rects, panels as grids); select on click; drag move,
+  corner scale, ⌥ rotate, arrow nudge, edge snap; new fixtures spawn selected at centre
+  with Rainbow. Accept: driven capture with strip + panel visibly animating.
+- [ ] **007-T2.6 (S)** Rig inspector + browser: sections `fixture.rs`, `content.rs`
+  (effect picker + params + palette + 1-row preview), `universe.rs` (patch table with
+  conflict highlight, Identify, Blackout universe); browser `rig.rs` section (universes →
+  fixtures, `+ Add strip / panel / universe`). Accept: table shows a red row for an
+  overlapping patch; Identify flashes white for 1 s.
+- [ ] **007-T2.7 (S)** Show-state Art-Net settings (per-universe dest, rate) + DMX meter in
+  Perform bar; `docs/show-day-checklist.md` LED section. Accept: dest change persists.
+
+## Wave 3 — Mapping depth (parallel)
+
+- [ ] **007-T3.1 (O)** Bezier editor: Geometry section toggle corner-pin ↔ bezier
+  (`BezierMesh` from corner quad; back-conversion with confirm); Warp-mode overlay draws
+  anchors + tangent handles; drag → existing `MoveBezierAnchor` / `SetBezierHandle`.
+  Accept: undo round-trip proptests still green; driven capture.
+- [ ] **007-T3.2 (S)** Mask graph editor: Mask section lists nodes; `+ Subtract polygon`
+  / `+ Union polygon` start a stage draw interaction (click adds vertex, double-click
+  closes → `SetLayerMaskGraph`); invert / delete node; vertex nudge. Accept: a subtract
+  polygon visibly cuts a hole in the demo layer.
+- [ ] **007-T3.3 (S)** Warp ergonomics: zoom-aware hit radius, `Reset all corners` with
+  confirm, arrow nudge for corners, per-output test pattern from Perform bar `T` cycles
+  outputs. Accept: unit test for hit radius scaling.
+
+## Wave 4 — Perform, launcher, polish, docs
+
+- [ ] **007-T4.1 (S)** Perform space `ui/perform.rs`: layout swap on GoLive / `L` / toolbar;
+  cue rows (number, name, timing, NEXT/LIVE), large GO, Blackout/Freeze, meters, live
+  output thumbnail; `Build ◼` returns. Accept: driven capture; Space fires; Esc does nothing.
+- [ ] **007-T4.2 (S)** Launcher + demos: Recent / New show / Demos; copy rig-first; fix
+  relative asset resolution in the raster worker (project-dir relative); replace the
+  64×96 placeholder with procedurally generated 1280×800 demo media
+  (`examples/gen_demo_photo.rs`); add a `led-wall` demo with 2 strips + 1 panel. Accept:
+  all demos render non-black on launch.
+- [ ] **007-T4.3 (S)** Visual polish pass: glyph set, spacing, hover/pressed states, empty
+  states with next action, chips, section cards; glossary becomes `?` hover on section
+  headers; remove toolbar Glossary/`?`; audit accent usage against §8 meaning rules.
+  Accept: driven tour screenshots saved to `specs/screenshots/2026-09-*-v4-*.jpg`.
+- [ ] **007-T4.4 (S)** Docs: README (workspace, Rig, keyboard), CHANGELOG `1.2.0`,
+  `keyboard-accelerators.md`, CLAUDE.md (ui/ module guide), `src/ui/CLAUDE.md`
+  (how to add a section/overlay/effect).
+- [ ] **007-T4.5 (O)** Final review: `make ci`, `make test-gpu` (report), full driven tour
+  against spec §11 acceptance, fix findings, tick tracker.
