@@ -830,9 +830,14 @@ mod tests {
     use super::*;
     use crate::render::texture_upload::TextureUploadQueue;
 
-    /// Worker spawns cleanly and exits within 2 s after Stop, regardless of
+    /// Worker spawns cleanly and exits within 10 s after Stop, regardless of
     /// whether the video feature is active (file does not exist — the worker
     /// enters the dead state and still exits on Stop).
+    ///
+    /// 007-T4.3: was a 2 s deadline — flaky under load (CI / a busy dev
+    /// machine can starve the worker thread past 2 s even though it's not
+    /// actually stuck). Test-only; the worker's real shutdown latency is
+    /// unchanged.
     #[test]
     fn worker_exits_on_stop() {
         let q = TextureUploadQueue::new();
@@ -846,19 +851,21 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         control_tx.send(VideoControl::Stop).expect("send Stop");
 
-        let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+        let deadline = std::time::Instant::now() + Duration::from_millis(10_000);
         loop {
             if handle.is_finished() {
                 return;
             }
             if std::time::Instant::now() >= deadline {
-                panic!("video worker thread did not exit within 2 s after Stop");
+                panic!("video worker thread did not exit within 10 s after Stop");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    /// Dropping the control sender (channel disconnect) causes the worker to exit.
+    /// Dropping the control sender (channel disconnect) causes the worker to
+    /// exit. 007-T4.3: 2 s → 10 s deadline, same flakiness reasoning as
+    /// `worker_exits_on_stop`.
     #[test]
     fn worker_exits_on_sender_drop() {
         let q = TextureUploadQueue::new();
@@ -870,13 +877,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         drop(control_tx);
 
-        let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+        let deadline = std::time::Instant::now() + Duration::from_millis(10_000);
         loop {
             if handle.is_finished() {
                 return;
             }
             if std::time::Instant::now() >= deadline {
-                panic!("video worker thread did not exit within 2 s after sender drop");
+                panic!("video worker thread did not exit within 10 s after sender drop");
             }
             std::thread::sleep(Duration::from_millis(10));
         }

@@ -77,7 +77,6 @@ fn cue_row(
     let is_selected = matches!(cx.selection, Selection::Cue(i) if i == idx);
     let state = cue_state(idx, next_cue, live_cue);
 
-    let row_id = ui.id().with(("browser_cue_row", idx));
     let (rect, row_resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
     let hovered = row_resp.hovered();
@@ -134,7 +133,6 @@ fn cue_row(
     let renaming_key = ui.id().with("browser_cues_renaming");
     let focused_key = ui.id().with("browser_cues_rename_focused");
     let renaming: Option<usize> = ui.memory(|m| m.data.get_temp(renaming_key)).unwrap_or(None);
-    let mut name_double_clicked = false;
     let mut start_rename = false;
 
     if renaming == Some(idx) {
@@ -175,8 +173,13 @@ fn cue_row(
             });
         }
     } else {
-        let name_hit = ui.interact(name_rect, row_id.with("name"), Sense::click());
-        name_double_clicked = name_hit.double_clicked();
+        // 007-T4.3 (T1.7 pattern, `browser::layers::layer_row`'s doc):
+        // no separate `ui.interact` over `name_rect` here — a second
+        // interact on top of `row_resp` shadows it for anything under that
+        // rect, so a click on the cue name never reached `row_resp` and the
+        // row never selected. `row_resp.double_clicked()` already fires the
+        // cue for a double-click anywhere on the row, name text included,
+        // so the shadowing interact bought nothing but the bug.
         painter.text(
             egui::pos2(name_rect.left(), name_rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -204,7 +207,7 @@ fn cue_row(
     );
 
     // ── click → select; double-click → fire ─────────────────────────────
-    if name_double_clicked || row_resp.double_clicked() {
+    if row_resp.double_clicked() {
         cx.act(UiAction::EmitCommand(
             crate::controls::Command::SceneRecall(idx),
         ));

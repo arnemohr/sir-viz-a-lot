@@ -30,7 +30,7 @@ impl InspectorSection for MaskSection {
         "Mask"
     }
     fn glyph(&self) -> &'static str {
-        "\u{2B21}" // ⬡
+        "\u{25C9}" // ◉ (007-T4.3: ⬡ is tofu; matches Selection::MaskVertex)
     }
     fn applies(&self, sel: &Selection, p: &Project) -> bool {
         match sel {
@@ -387,6 +387,18 @@ mod graph {
                 {
                     cx.ui_state.selected_mask_node = if is_selected { None } else { Some(row.id) };
                 }
+                // 007-T4.3 / T3.1c loose end: Luma/Chroma key nodes are a
+                // render no-op today (the GPU key pass isn't wired up yet).
+                // A project that already has one (migrated, or scripted)
+                // still needs to say so on the row itself, not just at the
+                // now-hidden `+` buttons below.
+                if matches!(
+                    row.kind,
+                    MaskGraphRowKind::LumaKey | MaskGraphRowKind::ChromaKey
+                ) {
+                    crate::ui::primitives::chip(ui, "not rendered yet", theme::WARNING)
+                        .on_hover_text("GPU key pass pending — this node has no visual effect yet");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("Delete")
@@ -594,38 +606,20 @@ mod graph {
             {
                 cx.ui_state.mask_draw = Some(MaskDraw::start(idx, MaskDrawOp::Union));
             }
-            if ui.small_button("+ Luma key\u{2026}").clicked() {
-                if let Some(mut graph) = graph_or_migrate(cx, idx) {
-                    let new_id = graph.add_luma_key(0.5, 0.1);
-                    let m = cx.project.set_layer_mask_graph_mutation(idx, Some(graph));
-                    cx.push_mutation(m);
-                    cx.ui_state.selected_mask_node = Some(new_id);
-                }
-            }
-            if ui.small_button("+ Chroma key\u{2026}").clicked() {
-                if let Some(mut graph) = graph_or_migrate(cx, idx) {
-                    let new_id = graph.add_chroma_key(120.0, 30.0, 0.3, 0.1);
-                    let m = cx.project.set_layer_mask_graph_mutation(idx, Some(graph));
-                    cx.push_mutation(m);
-                    cx.ui_state.selected_mask_node = Some(new_id);
-                }
-            }
         });
-    }
-
-    /// The layer's `mask_graph`, or a lazily-migrated one built from its
-    /// legacy `warp.mask_polygon` + `mask_feather` (spec bullet 1's "first
-    /// time the operator adds a second polygon" — the Luma/Chroma key
-    /// buttons are the immediate-add equivalent of a drawn polygon, so they
-    /// trigger the same migration). `None` only if `idx` is stale.
-    fn graph_or_migrate(cx: &SectionCx, idx: usize) -> Option<crate::project::schema::MaskGraph> {
-        let layer = cx.project.layers.get(idx)?;
-        Some(layer.mask_graph.clone().unwrap_or_else(|| {
-            crate::project::schema::MaskGraph::from_legacy(
-                layer.warp.mask_polygon.clone(),
-                layer.warp.mask_feather,
-            )
-        }))
+        // 007-T4.3: the `+ Luma key…` / `+ Chroma key…` buttons used to sit
+        // right here. Both node kinds are a render no-op (`add_luma_key` /
+        // `add_chroma_key` still exist and are exercised by
+        // `project::mask_graph`'s tests — only the GPU key pass that would
+        // draw them is unbuilt), so offering them as if they worked is a
+        // dead control the operator has no way to discover is dead until
+        // nothing changes on the stage. Fewer dead controls: hidden, with a
+        // one-line note, rather than kept and disabled.
+        ui.label(
+            egui::RichText::new("Luma / chroma key: not rendered yet (GPU key pass pending)")
+                .small()
+                .color(theme::TEXT_TERTIARY),
+        );
     }
 
     /// Selected-vertex readout for `Selection::MaskGraphVertex` — mirrors

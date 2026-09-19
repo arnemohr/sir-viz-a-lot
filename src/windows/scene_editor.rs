@@ -694,32 +694,57 @@ fn rotated_grid(grid: &[Vec<[f32; 2]>], theta_rad: f32) -> Vec<Vec<[f32; 2]>> {
         .collect()
 }
 
+/// The layer's on-screen quad for hit-testing: the warp mesh's four outer
+/// corners (`(0,0)`, `(0,cols)`, `(rows,0)`, `(rows,cols)`), wound
+/// clockwise/y-down (TL → TR → BR → BL) to match
+/// `zone_templates::window_rectangle`'s convention.
+///
+/// 007-T4.3 — `hit_layer` used to test the *inert* `Effect::Transform`
+/// translate/scale instead of this (006/007-T3.4 moved placement authority
+/// to the warp mesh; `LayerConfig.transform` is no longer editable UI, see
+/// `src/ui/CLAUDE.md`). Since every layer's `Effect::Transform` sits at its
+/// identity default, that hit rect was the *full output frame* for every
+/// layer regardless of where its warp mesh actually placed it on stage —
+/// so a plain click anywhere in frame always matched the topmost enabled
+/// layer, and only a click genuinely outside the frame (rare) matched
+/// nothing. Using the mesh's corners instead of a Transform-derived box
+/// makes the clickable region track what's actually drawn. This ignores
+/// bezier bulge on a `BezierMesh`-edited layer (the straight-edge quad
+/// through the same four corners is a close enough approximation for
+/// picking; exact curve hit-testing is out of scope here).
+fn layer_hit_quad(layer: &LayerConfig) -> [[f32; 2]; 4] {
+    let warp = &layer.warp;
+    let rows = warp.rows as usize;
+    let cols = warp.cols as usize;
+    let corner = |r: usize, c: usize| {
+        warp.grid
+            .get(r)
+            .and_then(|row| row.get(c))
+            .copied()
+            .unwrap_or([c as f32 / cols.max(1) as f32, r as f32 / rows.max(1) as f32])
+    };
+    [
+        corner(0, 0),
+        corner(0, cols),
+        corner(rows, cols),
+        corner(rows, 0),
+    ]
+}
+
 /// Hit-test screen-space `pos` against every layer in `project`, walking
 /// reverse draw order so the topmost layer wins. Returns the layer index
-/// of the topmost match.
-///
-/// Each layer's hit rect is the unit-quad shifted by its static
-/// `Effect::Transform.translate` and shrunk by `scale_x / scale_y`. The
-/// renderer's textured-quad pipeline always covers the full layer rect
-/// in normalized output space; `Effect::Transform` shifts and scales
-/// the *content* within that rect, so for picking purposes we treat the
-/// transform-shifted box as the "where the layer is on-screen" region.
-/// Modulator-animated Transform fields fall back to identity (see
-/// `effective_static_transform`) so drag-pick doesn't drift mid-music.
+/// of the topmost match — the topmost layer whose warp-mesh quad
+/// ([`layer_hit_quad`]) actually contains the point, not just "the topmost
+/// layer, full stop" (007-T4.3 fix; see that function's doc for why the
+/// previous transform-based box always degenerated to the full frame).
 pub fn hit_layer(project: &Project, pos_screen: Pos2, preview_rect: egui::Rect) -> Option<usize> {
     let pos_norm = screen_to_normalized(pos_screen, preview_rect)?;
     for (idx, layer) in project.layers.iter().enumerate().rev() {
         if !layer.enabled {
             continue;
         }
-        let (translate, scale, _rot) = effective_static_transform(layer);
-        let half = [scale[0].abs() * 0.5, scale[1].abs() * 0.5];
-        let center = [0.5 + translate[0], 0.5 + translate[1]];
-        if pos_norm[0] >= center[0] - half[0]
-            && pos_norm[0] <= center[0] + half[0]
-            && pos_norm[1] >= center[1] - half[1]
-            && pos_norm[1] <= center[1] + half[1]
-        {
+        let quad = layer_hit_quad(layer);
+        if crate::render::sdf::point_in_polygon(pos_norm[0], pos_norm[1], &quad) {
             return Some(idx);
         }
     }
@@ -1748,7 +1773,9 @@ pub fn mode_banner_copy(mode: EditMode, has_layer_selected: bool) -> &'static st
         // each (keep-aspect on scale, 15° snap on rotate) the same way it
         // does everywhere else in the workspace.
         EditMode::Rig => {
-            "Rig mode \u{2014} drag to move \u{00B7} corner to scale \u{00B7} \u{2325}-drag to rotate \u{00B7} \u{21e7} constrains \u{00B7} arrows nudge \u{00B7} right-click to add"
+            // 007-T4.3: ⌥ is tofu at UI text size; spelled out like the mask
+            // template labels (`inspector/mask.rs::template_label`) are.
+            "Rig mode \u{2014} drag to move \u{00B7} corner to scale \u{00B7} Opt-drag to rotate \u{00B7} \u{21e7} constrains \u{00B7} arrows nudge \u{00B7} right-click to add"
         }
         EditMode::Inspect => "Click anything to inspect.",
     }
@@ -2560,7 +2587,24 @@ mod tests {
     /// Build a layer whose Effect::Transform produces the given static
     /// translate / scale. Hit-testing reads the chain, so the static
     /// `LayerConfig.transform` field is left at its (unused) default.
+    /// Builds a layer whose `Effect::Transform` *and* warp-mesh quad both
+    /// reflect `translate`/`scale` — `hit_layer` (007-T4.3) reads the warp
+    /// mesh, not the (inert) Transform, so a test layer needs both in
+    /// agreement or it hit-tests as a full-frame quad regardless of `scale`.
     fn dummy_layer(id: &str, translate: [f32; 2], scale: [f32; 2]) -> LayerConfig {
+        let center = [0.5 + translate[0], 0.5 + translate[1]];
+        let half = [scale[0].abs() * 0.5, scale[1].abs() * 0.5];
+        let mut warp = WarpMesh::identity();
+        warp.grid = vec![
+            vec![
+                [center[0] - half[0], center[1] - half[1]],
+                [center[0] + half[0], center[1] - half[1]],
+            ],
+            vec![
+                [center[0] - half[0], center[1] + half[1]],
+                [center[0] + half[0], center[1] + half[1]],
+            ],
+        ];
         LayerConfig {
             id: id.into(),
             name: None,
@@ -2581,7 +2625,7 @@ mod tests {
             }],
             blend_mode: BlendMode::Normal,
             opacity: 1.0,
-            warp: WarpMesh::identity(),
+            warp,
             muted: false,
             bezier_mesh: None,
             mask_graph: None,
@@ -2618,6 +2662,31 @@ mod tests {
         // Edge hits only bottom (top is half-size).
         let pos_edge = egui::pos2(10.0, 50.0);
         assert_eq!(hit_layer(&project, pos_edge, rect), Some(0));
+    }
+
+    /// 007-T4.3 regression: `hit_layer` used to test the (inert)
+    /// `Effect::Transform` box, which sits at its identity default for
+    /// every layer once placement moved to the warp mesh — so *any* click
+    /// in frame matched "the topmost layer", full stop, never mind where
+    /// its mesh actually put it. Two layers here share the exact same
+    /// (full-frame, identity) `Effect::Transform`; only their warp meshes
+    /// differ. If `hit_layer` were still reading Transform, both assertions
+    /// below would resolve to the topmost layer.
+    #[test]
+    fn hit_layer_follows_the_warp_mesh_not_the_inert_transform() {
+        let mut project = Project::default();
+        project
+            .layers
+            .push(dummy_layer("bottom", [0.0, 0.0], [1.0, 1.0]));
+        let mut top = dummy_layer("top", [0.0, 0.0], [1.0, 1.0]);
+        // Right half of the frame only.
+        top.warp.grid = vec![vec![[0.5, 0.0], [1.0, 0.0]], vec![[0.5, 1.0], [1.0, 1.0]]];
+        project.layers.push(top);
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+        // Left half: only bottom's mesh covers it.
+        assert_eq!(hit_layer(&project, egui::pos2(25.0, 50.0), rect), Some(0));
+        // Right half: both meshes cover it; top (drawn later) wins.
+        assert_eq!(hit_layer(&project, egui::pos2(75.0, 50.0), rect), Some(1));
     }
 
     #[test]

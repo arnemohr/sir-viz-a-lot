@@ -100,11 +100,29 @@ impl Watcher {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use crossbeam_channel::TryRecvError;
+    use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// Poll `rx` until 300 ms pass with no new event — comfortably past the
+    /// 250 ms debounce window, so that quiet means the debouncer has
+    /// flushed everything it's going to for this batch of writes — or
+    /// `deadline` (wall-clock, from the first call) elapses, whichever
+    /// comes first (007-T4.3: replaces a flat sleep-then-drain in both
+    /// tests below, which flaked under load when FSEvents delivery + the
+    /// debounce took longer than the fixed sleep without the watcher
+    /// actually being stuck).
+    fn drain_settled(rx: &Receiver<WatchEvent>, deadline: Duration) -> Vec<WatchEvent> {
+        let start = Instant::now();
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(300)) {
+            events.push(ev);
+            if start.elapsed() >= deadline {
+                break;
+            }
+        }
+        events
+    }
 
     /// Verify that three rapid writes to the same path within the debounce
     /// window (250 ms) are coalesced into exactly one [`WatchEvent`].
@@ -116,8 +134,12 @@ mod tests {
     ///   watcher hasn't subscribed yet.
     /// - 3 back-to-back `fs::write` calls: complete in microseconds, well
     ///   within the 100 ms window specified in the task.
-    /// - 500 ms post-write sleep: well past the 250 ms debounce window, so
-    ///   the debouncer has had ample time to flush.
+    /// - a bounded poll loop (007-T4.3: was a flat 500 ms sleep — flaky
+    ///   under load, where a busy CI box can push FSEvents delivery + the
+    ///   250 ms debounce past 500 ms without the watcher actually being
+    ///   stuck) waits for the first event, then for 300 ms of quiet after
+    ///   it (comfortably past the debounce window) to call it settled, up
+    ///   to a 10 s deadline overall.
     #[test]
     fn hot_reload_event_coalescing() {
         let path = std::env::temp_dir().join("rmap_t-m3-07_coalesce.svg");
@@ -140,18 +162,7 @@ mod tests {
         std::fs::write(&path, b"<svg>2</svg>").expect("write 2");
         std::fs::write(&path, b"<svg>3</svg>").expect("write 3");
 
-        // Wait well past the 250 ms debounce window.
-        std::thread::sleep(Duration::from_millis(500));
-
-        // Drain all events that arrived.
-        let mut events: Vec<WatchEvent> = Vec::new();
-        loop {
-            match rx.try_recv() {
-                Ok(ev) => events.push(ev),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
-        }
+        let events = drain_settled(&rx, Duration::from_secs(10));
 
         // Cleanup before asserting so the file is removed even on failure.
         let _ = std::fs::remove_file(&path);
@@ -199,17 +210,18 @@ mod tests {
             std::fs::write(&path, format!("<svg>{}</svg>", i).as_bytes()).expect("write");
             std::thread::sleep(Duration::from_millis(300)); // > debounce window
         }
-        std::thread::sleep(Duration::from_millis(300));
 
         // The "hot-reload handler" in app.rs takes a WatchEvent and
         // dispatches raster work; UndoStack is never reached. We
         // simulate that by draining events here without constructing
         // any Mutation, and asserting UndoStack stays empty.
+        //
+        // 007-T4.3: was a flat 300 ms sleep then a plain `try_recv` drain —
+        // flaky under load for the same reason as `hot_reload_event_
+        // coalescing`'s old sleep. `drain_settled` waits for actual quiet
+        // instead of a fixed duration, up to a 10 s deadline.
         let stack = UndoStack::new();
-        let mut event_count = 0;
-        while let Ok(_ev) = rx.try_recv() {
-            event_count += 1;
-        }
+        let event_count = drain_settled(&rx, Duration::from_secs(10)).len();
 
         let _ = std::fs::remove_file(&path);
         drop(_watcher);

@@ -158,38 +158,18 @@ fn trim_rows(ui: &mut Ui, cx: &mut SectionCx, i: usize) {
     ];
 
     for (slot, (label, range)) in specs.into_iter().enumerate() {
-        let mut enabled = current[slot].is_some();
-        let mut new_value: Option<Option<f32>> = None;
-        ui.horizontal(|ui| {
-            ui.set_min_height(theme::ROW_H);
-            if ui.checkbox(&mut enabled, label).changed() {
-                new_value = Some(enabled.then_some(inherited[slot]));
-            }
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| match current[slot] {
-                    Some(v) => {
-                        let mut edit = v;
-                        let resp = ui.add(
-                            egui::DragValue::new(&mut edit)
-                                .range(range.clone())
-                                .speed((range.end() - range.start()) / 400.0)
-                                .fixed_decimals(2),
-                        );
-                        if (resp.drag_stopped() || resp.lost_focus()) && (edit - v).abs() > 1e-4 {
-                            new_value = Some(Some(edit));
-                        }
-                    }
-                    None => {
-                        ui.label(
-                            egui::RichText::new(format!("inherits {:.2}", inherited[slot]))
-                                .small()
-                                .color(theme::TEXT_TERTIARY),
-                        );
-                    }
-                },
-            );
-        });
+        // 007-T4.3: this used to hand-roll the checkbox + DragValue pair
+        // T1.9 gave every other row primitive — `optional_drag_row` is that
+        // primitive, generalised to an `Option<f32>` override-of-a-default.
+        let new_value = crate::ui::primitives::optional_drag_row(
+            ui,
+            &format!("output_trim_{i}_{slot}"),
+            label,
+            current[slot],
+            inherited[slot],
+            range,
+            "",
+        );
         let Some(v) = new_value else { continue };
         let m = match slot {
             0 => cx.project.set_output_gamma_override_mutation(i, v),
@@ -217,25 +197,29 @@ fn edge_blend_rows(ui: &mut Ui, cx: &mut SectionCx) {
         return;
     };
 
-    ui.horizontal(|ui| {
-        ui.set_min_height(theme::ROW_H);
-        ui.label(egui::RichText::new("Overlap").color(theme::TEXT_SECONDARY));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut px = cfg.overlap_px;
-            let resp = ui.add(
-                egui::DragValue::new(&mut px)
-                    .range(0u32..=512)
-                    .suffix(" px"),
-            );
-            if (resp.drag_stopped() || resp.lost_focus()) && px != cfg.overlap_px {
-                let m = cx.project.set_edge_blend_mutation(Some(EdgeBlendConfig {
-                    overlap_px: px,
-                    falloff_curve: cfg.falloff_curve,
-                }));
-                cx.push_mutation(m);
-            }
-        });
-    });
+    // 007-T4.3: adopts `primitives::drag_row` instead of a hand-rolled
+    // `DragValue` — `overlap_px` isn't itself optional (it only exists once
+    // `edge_blend` is `Some`, gated by the checkbox above it), so this is
+    // `drag_row`, not `optional_drag_row`.
+    if let Some(new_px) = crate::ui::primitives::drag_row(
+        ui,
+        "edge_blend_overlap",
+        "Overlap",
+        cfg.overlap_px as f32,
+        0.0..=512.0,
+        "px",
+        Some(EdgeBlendConfig::default().overlap_px as f32),
+        None,
+    ) {
+        let px = new_px.round().clamp(0.0, 512.0) as u32;
+        if px != cfg.overlap_px {
+            let m = cx.project.set_edge_blend_mutation(Some(EdgeBlendConfig {
+                overlap_px: px,
+                falloff_curve: cfg.falloff_curve,
+            }));
+            cx.push_mutation(m);
+        }
+    }
 
     let mut staged: Option<FalloffCurve> = None;
     ui.horizontal(|ui| {
@@ -294,7 +278,11 @@ fn show_rgb_matrix_editor(
     ui.horizontal(|ui| {
         glossary_label(ui, GlossaryTerm::RgbMatrix);
         if !is_identity {
-            ui.colored_label(theme::ACCENT, "\u{25CF}");
+            // 007-T4.3: was `theme::ACCENT` — this dot means "overridden from
+            // identity", not a selection, so it takes the same WARNING
+            // treatment as every other non-default-value indicator.
+            ui.colored_label(theme::WARNING, "\u{25CF}")
+                .on_hover_text("Overridden from identity");
         }
     });
 
@@ -416,7 +404,7 @@ fn show_lighting_section(ui: &mut Ui, project: &mut Project, st: &mut ControlPan
 
                         // Delete button.
                         if ui
-                            .button(egui::RichText::new("✕").color(egui::Color32::from_rgb(200, 60, 60)))
+                            .button(egui::RichText::new("×").color(egui::Color32::from_rgb(200, 60, 60)))
                             .on_hover_text("Remove this fixture group")
                             .clicked()
                         {
