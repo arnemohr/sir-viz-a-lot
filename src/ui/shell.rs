@@ -112,7 +112,7 @@ pub fn show(
                 // doc comment), so the call below is unconditional.
                 arrow = Some((dir, big));
             } else {
-                apply_key_action(action, &mut cx, text_focus);
+                apply_key_action(action, &mut cx, ui.ctx(), text_focus);
             }
         }
         // Build-only: the Perform space has no stage, no warp corners, no
@@ -381,7 +381,9 @@ fn first_action(actions: Vec<UiAction>) -> UiAction {
 /// `text_focus` is passed in rather than re-read from `cx` — `SectionCx` has
 /// no such field, and re-querying `egui::Context` here would be redundant
 /// with the snapshot `show` already took to build this frame's `KeyCtx`.
-fn apply_key_action(action: KeyAction, cx: &mut SectionCx, text_focus: bool) {
+/// `ctx` is `egui`'s own `Context` (not part of `SectionCx`), needed only for
+/// `Escape`'s text-focus blur below.
+fn apply_key_action(action: KeyAction, cx: &mut SectionCx, ctx: &egui::Context, text_focus: bool) {
     use crate::controls::Command;
 
     match action {
@@ -394,13 +396,21 @@ fn apply_key_action(action: KeyAction, cx: &mut SectionCx, text_focus: bool) {
             }
         }
         KeyAction::Escape => {
-            // A focused text widget (today: the browser's inline layer-
-            // rename box) owns `Escape` itself this frame — see
-            // `keymap::dispatch_egui`'s doc comment on why the key is left
-            // unconsumed for it. Running the ladder here too would also
-            // clear the scene selection/mode out from under an in-progress
-            // rename, which the text widget's own handling doesn't expect.
+            // `keymap::dispatch_egui` leaves `Escape` unconsumed while a text
+            // field has focus, precisely so this arm can be the "first rung
+            // is blur the field" the spec asks for, generically, for *any*
+            // text widget — not just the one that happens to have its own
+            // local Escape handling today (the browser's inline layer-rename
+            // box, which additionally clears its own rename buffer via its
+            // own `ui.input` read; that keeps working unchanged, since we
+            // never consumed the key). Running the *ladder* here too would
+            // also clear the scene selection/mode out from under an
+            // in-progress edit, which no text widget expects — so it's
+            // gated off, same as before.
             if text_focus {
+                if let Some(id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(id));
+                }
                 return;
             }
             use crate::windows::scene_editor::{EscapeAction, escape_action};

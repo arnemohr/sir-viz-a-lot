@@ -819,14 +819,14 @@ pub fn resolve(input: KeyInput, ctx: &KeyCtx) -> Option<KeyAction> {
 /// happens before the widget that would otherwise steal the key.
 ///
 /// `Escape` is deliberately exempted from consumption while
-/// `ctx.text_focus` is true: a focused text widget (the browser's inline
-/// rename box is the one that exists today) reads `Escape` itself to cancel
-/// its own edit, and `resolve` already keeps the scene-editor ladder from
-/// also running in that case (`ctx.text_focus` blocks every `When` except
-/// `Always`, and the ladder application in `shell.rs` no-ops when
-/// `text_focus` was set). Consuming it here would silently break that local
-/// cancel with no compensating behaviour, since nothing else in this module
-/// takes over "please blur the rename box and restore its pre-edit state".
+/// `ctx.text_focus` is true: `shell::apply_key_action` handles that case by
+/// surrendering whatever widget currently holds focus (a generic blur, for
+/// any text field) rather than running the scene-editor ladder (which would
+/// also clear the selection/mode out from under an in-progress edit — see
+/// that function's doc comment). A focused text widget with its *own* local
+/// `Escape` handling (today: the browser's inline layer-rename box, which
+/// also clears its own rename buffer) still gets to react to the same,
+/// un-consumed key event — the two aren't mutually exclusive.
 pub fn dispatch_egui(ctx: &egui::Context, kctx: &KeyCtx) -> Vec<KeyAction> {
     let mut actions = Vec::new();
     let mut to_consume: Vec<(egui::Modifiers, egui::Key)> = Vec::new();
