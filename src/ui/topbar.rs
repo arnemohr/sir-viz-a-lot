@@ -32,7 +32,7 @@
 //!
 //! * **Save / Save as…** — already live in the native File menu
 //!   (`src/macos/menu.rs`); the bar no longer duplicates them.
-//! * **New scene… / Preview toggle** — moved into the `…` overflow menu at
+//! * **Scene wizard… / Preview toggle** — moved into the `…` overflow menu at
 //!   the right edge. `app.rs` and `src/macos/menu.rs` are being edited
 //!   concurrently by other 007 tasks; wiring new `NSMenuItem`s is out of
 //!   scope for this task; the overflow menu is spec's explicitly sanctioned
@@ -493,11 +493,17 @@ fn perform_group(ui: &mut Ui, inputs: &ControlPanelInputs, action: &mut Option<U
 
     ui.add_space(theme::SP_2);
 
-    // Overflow menu: "New scene…" (wizard) and the preview-window toggle —
-    // both used to be primary buttons (006 §B1); spec §3.2 wants only
-    // Perform ▶ as a primary action here.
+    // Overflow menu: "Scene wizard…" and the preview-window toggle — both
+    // used to be primary buttons (006 §B1); spec §3.2 wants only Perform ▶
+    // as a primary action here.
+    //
+    // 007-T1.7 renamed this from "New scene…": the browser `+ Add layer ▾`
+    // menu now has its own `Scene wizard…` entry at the bottom emitting the
+    // same `RequestEnterSceneWizard` action (`ui::browser::layers`), so two
+    // menus said "New scene…" for the same destination — "Scene wizard…"
+    // names what actually opens, in both places.
     ui.menu_button("\u{2026}", |menu| {
-        if !inputs.is_go_live && menu.button("New scene\u{2026}").clicked() {
+        if !inputs.is_go_live && menu.button("Scene wizard\u{2026}").clicked() {
             *action = Some(UiAction::RequestEnterSceneWizard);
             menu.close();
         }

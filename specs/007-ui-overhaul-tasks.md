@@ -78,7 +78,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 - [x] **007-T1.6 (S)** Cue model UX: `UiState.next_cue`, idle/next/live states in browser
   Cues section and cue strip tiles (numbered); `1–9` fire cue n from either window; cue
   detail becomes inspector `cue.rs`. Accept: state test for next-pointer advance.
-- [ ] **007-T1.7 (S)** Add flows: `+ Add layer ▾` (Image… / Video… / SVG… / FX preset…);
+- [x] **007-T1.7 (S)** Add flows: `+ Add layer ▾` (Image… / Video… / SVG… / FX preset…);
   FX opens a modal picker (reuse `preset_browser` grid) — create only after choice;
   every new layer/fixture becomes the selection and the inspector scrolls to top.
   Accept: driven capture after Add FX shows selection on the new layer.

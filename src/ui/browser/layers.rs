@@ -202,7 +202,6 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
     let renaming_key = ui.id().with("browser_layers_renaming");
     let focused_key = ui.id().with("browser_layers_rename_focused");
     let renaming: Option<usize> = ui.memory(|m| m.data.get_temp(renaming_key)).unwrap_or(None);
-    let mut name_double_clicked = false;
 
     if renaming == Some(idx) {
         let buf_key = ui.id().with(("browser_layers_rename_buf", idx));
@@ -240,9 +239,14 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
             });
         }
     } else {
-        let name_hit = ui.interact(name_rect, row_id.with("name"), Sense::click());
-        name_double_clicked = name_hit.double_clicked();
-
+        // No separate `ui.interact` over `name_rect` here — a second
+        // interact on top of `row_resp` shadows it for anything under that
+        // rect (egui resolves an overlapping click to the most-recently
+        // added interactive region), so a click on the name text never
+        // reached `row_resp` and the row never selected. A plain `Label`
+        // has no sense of its own, so it doesn't shadow `row_resp`, and the
+        // single interact below now sees clicks anywhere on the row,
+        // name text included.
         let text_color = if muted {
             theme::TEXT_TERTIARY
         } else {
@@ -254,22 +258,27 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         );
     }
 
-    if name_double_clicked {
-        let buf_key = ui.id().with(("browser_layers_rename_buf", idx));
-        ui.memory_mut(|m| {
-            m.data.insert_temp(renaming_key, Some(idx));
-            m.data.insert_temp(buf_key, display_name);
-            m.data.remove::<bool>(focused_key);
-        });
-    }
-
     // ── drag payload ─────────────────────────────────────────────────────
     row_resp.dnd_set_drag_payload(idx);
 
-    // ── click → select ───────────────────────────────────────────────────
-    if row_resp.clicked() && !eye_clicked && !solo_clicked && !mute_clicked && !name_double_clicked
-    {
-        cx.select(Selection::Layer(idx));
+    // ── click resolution ─────────────────────────────────────────────────
+    // Icon clicks (eye/solo/mute) win outright — they have their own small
+    // interacts and already shadow `row_resp` inside their rects, but the
+    // explicit check keeps `resolve_row_click`'s precedence order legible
+    // and unit-testable without an egui `Ui`. Otherwise a double-click
+    // starts an inline rename and a single click selects the row.
+    let icon_clicked = eye_clicked || solo_clicked || mute_clicked;
+    match resolve_row_click(icon_clicked, row_resp.double_clicked(), row_resp.clicked()) {
+        RowClickAction::Select => cx.select(Selection::Layer(idx)),
+        RowClickAction::StartRename => {
+            let buf_key = ui.id().with(("browser_layers_rename_buf", idx));
+            ui.memory_mut(|m| {
+                m.data.insert_temp(renaming_key, Some(idx));
+                m.data.insert_temp(buf_key, display_name);
+                m.data.remove::<bool>(focused_key);
+            });
+        }
+        RowClickAction::None => {}
     }
 
     // ── state toggles ────────────────────────────────────────────────────
@@ -354,27 +363,22 @@ fn add_layer_menu(ui: &mut Ui, cx: &mut SectionCx) {
                 add_layer(cx, layer);
             }
         }
-        // T1.7 replaces this with a modal preset picker; for now, mirror
-        // the old "+ Add FX layer" button (a fixed Ripple Wash default).
+        // 007-T1.7 — "create only after choice" (006 §B0): this used to
+        // build a fixed Ripple-Wash layer the instant the item was clicked.
+        // It now just opens the modal picker; the picker itself pushes the
+        // `AddLayer` mutation once the operator confirms a preset.
         if ui.button("FX preset\u{2026}").clicked() {
             ui.close();
-            let id = unique_fx_layer_id(cx);
-            let params = crate::windows::preset_browser::default_params(
-                crate::render::fx_presets::RIPPLE_WASH_PRESET_ID,
-            );
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            let layer = schema::layer_from_fx_preset(
-                id,
-                crate::render::fx_presets::RIPPLE_WASH_PRESET_ID,
-                params,
-                seed,
-            );
-            add_layer(cx, layer);
+            crate::ui::fx_picker::open(ui);
+        }
+        ui.separator();
+        if ui.button("Scene wizard\u{2026}").clicked() {
+            ui.close();
+            cx.act(crate::ui::UiAction::RequestEnterSceneWizard);
         }
     });
+
+    crate::ui::fx_picker::show(ui, cx);
 }
 
 fn add_image_or_svg(cx: &mut SectionCx, path: std::path::PathBuf) {
@@ -413,8 +417,10 @@ fn layer_id_from_path(path: &std::path::Path) -> String {
 }
 
 /// Generate a non-colliding id for a new FX layer: `fx_1`, `fx_2`, … .
-/// Ported from `windows::layer_strip` unchanged.
-fn unique_fx_layer_id(cx: &SectionCx) -> String {
+/// Ported from `windows::layer_strip` unchanged. `pub(crate)` so
+/// `ui::fx_picker` (007-T1.7's "New FX layer" modal) can reuse it instead of
+/// duplicating the collision scan.
+pub(crate) fn unique_fx_layer_id(cx: &SectionCx) -> String {
     let mut n = 1u32;
     loop {
         let candidate = format!("fx_{n}");
@@ -426,6 +432,45 @@ fn unique_fx_layer_id(cx: &SectionCx) -> String {
 }
 
 // ── pure helpers (unit-tested below) ────────────────────────────────────
+
+/// What a click on a layer row should do, once icon clicks (eye/solo/mute)
+/// have been ruled out. Extracted from `layer_row` so the precedence order —
+/// an icon click wins outright, then a double-click starts a rename, then a
+/// plain click selects — is unit-testable without an egui `Ui`.
+///
+/// This exists because of a real bug (007-T1.7): the row used to run a
+/// *second* `ui.interact` over just the name-text sub-rect to detect a
+/// double-click there, and that second interact shadowed the row's own
+/// click response for anything under it — so clicking the name text (as
+/// opposed to the glyph/thumbnail margin) never selected the row. The fix is
+/// one interact for the whole row; this function is the branch that used to
+/// be inlined at the call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowClickAction {
+    /// Nothing to do — no relevant click this frame, or an icon consumed it.
+    None,
+    /// A plain click on the row: make it the selection.
+    Select,
+    /// A double-click on the row: enter inline rename.
+    StartRename,
+}
+
+/// Resolve one frame's row-click state into a [`RowClickAction`].
+pub fn resolve_row_click(
+    icon_clicked: bool,
+    double_clicked: bool,
+    clicked: bool,
+) -> RowClickAction {
+    if icon_clicked {
+        RowClickAction::None
+    } else if double_clicked {
+        RowClickAction::StartRename
+    } else if clicked {
+        RowClickAction::Select
+    } else {
+        RowClickAction::None
+    }
+}
 
 /// Compute the next `Project.solo` value when the operator clicks the `S`
 /// icon on `clicked_idx`. Ported from `windows::layer_strip` unchanged.
@@ -496,6 +541,40 @@ pub fn adjacent_swaps(from: usize, to: usize) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── resolve_row_click (007-T1.7 name-click-doesn't-select fix) ───────
+
+    #[test]
+    fn resolve_row_click_icon_wins_over_everything() {
+        assert_eq!(resolve_row_click(true, true, true), RowClickAction::None);
+        assert_eq!(resolve_row_click(true, false, true), RowClickAction::None);
+        assert_eq!(resolve_row_click(true, true, false), RowClickAction::None);
+    }
+
+    #[test]
+    fn resolve_row_click_double_click_starts_rename() {
+        assert_eq!(
+            resolve_row_click(false, true, true),
+            RowClickAction::StartRename
+        );
+        assert_eq!(
+            resolve_row_click(false, true, false),
+            RowClickAction::StartRename
+        );
+    }
+
+    #[test]
+    fn resolve_row_click_plain_click_selects() {
+        assert_eq!(
+            resolve_row_click(false, false, true),
+            RowClickAction::Select
+        );
+    }
+
+    #[test]
+    fn resolve_row_click_no_input_is_noop() {
+        assert_eq!(resolve_row_click(false, false, false), RowClickAction::None);
+    }
 
     // ── next_solo (ported from windows::layer_strip) ────────────────────
 

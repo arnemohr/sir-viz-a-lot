@@ -93,6 +93,11 @@ pub struct FxPresetEntry {
     pub label: &'static str,
     /// Pipeline shape tag; drives dispatch routing once P2.2.3 lands.
     pub family: FxFamily,
+    /// 007-T1.7 — one honest sentence for the "New FX layer" picker
+    /// (`ui::fx_picker`) and the in-place preset-swap browser
+    /// (`preset_browser`): what the preset actually does, including the
+    /// "only visible when tagged X" caveat for zone-consuming presets.
+    pub description: &'static str,
 }
 
 /// All registered FX presets. Zero-allocation static slice — mirrors the
@@ -104,66 +109,123 @@ pub fn fx_registry() -> &'static [FxPresetEntry] {
             preset_id: RIPPLE_WASH_PRESET_ID,
             label: "Mask-edge ripple wash",
             family: FxFamily::Fragment,
+            description: "Concentric rings ripple outward from the mask edge. \
+                Renders as soon as it's added — no zone tag needed.",
         },
         FxPresetEntry {
             preset_id: EDGE_WAVE_WASH_PRESET_ID,
             label: "Mask-edge wave wash",
             family: FxFamily::Fragment,
+            description: "A wave travels along the mask boundary, rather than \
+                rippling outward from it. Renders immediately, no zone tag needed.",
         },
         FxPresetEntry {
             preset_id: PARTICLES_IDENTITY_PRESET_ID,
             label: "Particles (identity)",
             family: FxFamily::ComputeParticle,
+            description: "Baseline particle field with no mask interaction — a \
+                proof-of-contract preset for the compute pipeline, not a finished look.",
         },
         FxPresetEntry {
             preset_id: CONSTRAINED_DRIFT_PRESET_ID,
             label: "Mask-constrained drift",
             family: FxFamily::ComputeParticle,
+            description: "Particles drift slowly inside the mask and respawn \
+                wherever they cross its boundary.",
         },
         FxPresetEntry {
             preset_id: EDGE_EMISSION_PRESET_ID,
             label: "Mask-edge emission",
             family: FxFamily::ComputeParticle,
+            description: "Particles spawn along the mask edge and travel outward, \
+                ageing out and respawning at a new edge position.",
         },
         FxPresetEntry {
             preset_id: FIELD_FLOW_PRESET_ID,
             label: "Mask field flow",
             family: FxFamily::ComputeParticle,
+            description: "Particles follow the mask's distance-field gradient, \
+                flowing toward or away from its edge.",
         },
         FxPresetEntry {
             preset_id: COLLISION_REFLECTION_PRESET_ID,
             label: "Mask collision reflection",
             family: FxFamily::ComputeParticle,
+            description: "Particles bounce elastically off the mask boundary, \
+                reflecting off its surface normal.",
         },
         // P2.6.1 — fluid family
         FxPresetEntry {
             preset_id: FLUID_IDENTITY_PRESET_ID,
             label: "Fluid (identity)",
             family: FxFamily::ComputeFluid,
+            description: "Renders the raw fluid velocity field as colour — a \
+                proof-of-contract preset, not a finished look.",
         },
         // P2.6.2
         FxPresetEntry {
             preset_id: BOUNDED_FLUID_PRESET_ID,
             label: "Mask-bounded fluid",
             family: FxFamily::ComputeFluid,
+            description: "A smoke-like fluid simulation confined to the mask \
+                interior.",
         },
         // P3.5.1-3 — zone-consuming presets (Fragment family; zone-aware).
         FxPresetEntry {
             preset_id: ZONE_LIGHT_SPILL_PRESET_ID,
             label: "Light spill from window zones",
             family: FxFamily::Fragment,
+            description: "Warm glow spills inward from the mask edge — only \
+                visible once the layer's zone role is set to Window.",
         },
         FxPresetEntry {
             preset_id: ZONE_EDGE_RIPPLE_PRESET_ID,
             label: "Ripple at edge zones",
             family: FxFamily::Fragment,
+            description: "A tight, high-frequency ripple at the boundary — only \
+                visible once the layer's zone role is set to Edge.",
         },
         FxPresetEntry {
             preset_id: ZONE_PORTAL_DRIFT_PRESET_ID,
             label: "Particle drift through portal zones",
             family: FxFamily::Fragment,
+            description: "Particles drift through the mask interior — only \
+                visible once the layer's zone role is set to Portal.",
         },
     ]
+}
+
+/// 007-T1.7 — the `ZoneRole` a picker should stamp onto a freshly created
+/// layer so a zone-consuming preset renders unconditionally instead of the
+/// transparent black `fx_zone_*.wgsl` draws when `zone_tag` doesn't match its
+/// target role. `None` for every preset that ignores `u_zone.zone_tag`.
+///
+/// Deliberately *not* applied by [`crate::project::schema::layer_from_fx_preset`]
+/// itself — the project-audit `MissingZoneTag` finding depends on a
+/// zone-consuming preset being able to start life with `zone_role = None`
+/// (see `audit_missing_zone_tag_emits_finding`). Only the interactive
+/// create-a-new-layer path (`ui::fx_picker`) auto-assigns it.
+pub fn fx_default_zone_role(preset_id: &str) -> Option<crate::project::schema::ZoneRole> {
+    use crate::project::schema::ZoneRole;
+    match preset_id {
+        "fx_zone_light_spill" => Some(ZoneRole::Window),
+        "fx_zone_edge_ripple" => Some(ZoneRole::Edge),
+        "fx_zone_portal_drift" => Some(ZoneRole::Portal),
+        _ => None,
+    }
+}
+
+/// 007-T1.7 — `true` when the preset reads the layer's mask-polygon SDF to
+/// decide where (or whether) it renders. Used by `ui::fx_picker` to decide
+/// whether the "its mask (M) shapes where it renders" toast belongs on a
+/// freshly created layer. Only the two "identity" proof-of-contract presets
+/// (no mask interaction, by design — see their descriptions above) return
+/// `false`; every other registered preset samples the SDF one way or another.
+pub fn fx_uses_mask(preset_id: &str) -> bool {
+    !matches!(
+        preset_id,
+        PARTICLES_IDENTITY_PRESET_ID | FLUID_IDENTITY_PRESET_ID
+    )
 }
 
 /// `true` if `preset_id` corresponds to a registered FX preset.
@@ -2897,6 +2959,77 @@ mod tests {
     #[test]
     fn unknown_preset_returns_false_for_fx_requires_zone() {
         assert!(!fx_requires_zone("bogus_unknown_preset"));
+    }
+
+    // --- 007-T1.7 FX picker support ---
+
+    /// Every registered FX preset ships a non-empty, honest description —
+    /// the picker (`ui::fx_picker`) has nothing else to show the operator
+    /// before they commit to creating the layer.
+    #[test]
+    fn every_registered_preset_has_a_description() {
+        for entry in fx_registry() {
+            assert!(
+                !entry.description.trim().is_empty(),
+                "preset {} ({}) has an empty description",
+                entry.preset_id,
+                entry.label
+            );
+        }
+    }
+
+    /// `fx_default_zone_role` agrees with `fx_requires_zone` for every
+    /// registered preset: a zone-consuming preset has a default role to
+    /// stamp on creation, and a non-zone preset has none.
+    #[test]
+    fn fx_default_zone_role_matches_fx_requires_zone() {
+        for entry in fx_registry() {
+            assert_eq!(
+                fx_default_zone_role(entry.preset_id).is_some(),
+                fx_requires_zone(entry.preset_id),
+                "preset {} disagrees between fx_default_zone_role and fx_requires_zone",
+                entry.preset_id
+            );
+        }
+    }
+
+    /// The three known zone-consuming presets get the role their shader
+    /// actually gates on (`fx_zone_*.wgsl`'s `if u_zone.zone_tag != ZONE_*`).
+    #[test]
+    fn fx_default_zone_role_matches_shader_gate() {
+        use crate::project::schema::ZoneRole;
+        assert_eq!(
+            fx_default_zone_role(ZONE_LIGHT_SPILL_PRESET_ID),
+            Some(ZoneRole::Window)
+        );
+        assert_eq!(
+            fx_default_zone_role(ZONE_EDGE_RIPPLE_PRESET_ID),
+            Some(ZoneRole::Edge)
+        );
+        assert_eq!(
+            fx_default_zone_role(ZONE_PORTAL_DRIFT_PRESET_ID),
+            Some(ZoneRole::Portal)
+        );
+    }
+
+    /// The two "identity" proof-of-contract presets ignore the mask; every
+    /// other registered preset samples its SDF one way or another.
+    #[test]
+    fn fx_uses_mask_excludes_only_identity_presets() {
+        assert!(!fx_uses_mask(PARTICLES_IDENTITY_PRESET_ID));
+        assert!(!fx_uses_mask(FLUID_IDENTITY_PRESET_ID));
+        for entry in fx_registry() {
+            if entry.preset_id == PARTICLES_IDENTITY_PRESET_ID
+                || entry.preset_id == FLUID_IDENTITY_PRESET_ID
+            {
+                continue;
+            }
+            assert!(
+                fx_uses_mask(entry.preset_id),
+                "preset {} should read the mask SDF",
+                entry.preset_id
+            );
+        }
     }
 
     // --- P3.5.x zone-consuming preset tests ---
