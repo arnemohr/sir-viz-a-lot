@@ -3,7 +3,7 @@
   "layers": [
     {
       "id": "demo_led_wall_backdrop",
-      "name": null,
+      "name": "Backdrop",
       "kind": {
         "Image": {
           "path": "window-glow/photo.jpg",
@@ -236,7 +236,7 @@
     "fixtures": [
       {
         "id": 1,
-        "name": "Strip A — bottom",
+        "name": "Strip A \u2014 bottom",
         "kind": {
           "Strip": {
             "count": 100,
@@ -270,7 +270,7 @@
       },
       {
         "id": 2,
-        "name": "Strip B — top",
+        "name": "Strip B \u2014 top",
         "kind": {
           "Strip": {
             "count": 100,
@@ -304,7 +304,7 @@
       },
       {
         "id": 3,
-        "name": "Panel — right",
+        "name": "Panel \u2014 right",
         "kind": {
           "Panel": {
             "cols": 16,

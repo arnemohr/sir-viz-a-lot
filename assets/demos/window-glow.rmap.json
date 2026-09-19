@@ -3,7 +3,7 @@
   "layers": [
     {
       "id": "demo_window_glow",
-      "name": null,
+      "name": "Window",
       "kind": {
         "Image": {
           "path": "window-glow/photo.jpg",

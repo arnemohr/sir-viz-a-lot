@@ -3,7 +3,7 @@
   "layers": [
     {
       "id": "demo_fx_ripple_wash",
-      "name": null,
+      "name": "Ripple wash",
       "kind": {
         "FxLayer": {
           "preset_id": "mask_edge_ripple_wash",

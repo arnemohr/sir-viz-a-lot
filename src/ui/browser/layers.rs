@@ -192,8 +192,20 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
     }
 
     // ── name / inline rename ─────────────────────────────────────────────
+    // 007-T4.5g — the icon zone is 58 pt and the thumb block 40 pt, which
+    // at the 200 pt minimum browser width left the *name* about 50 pt: a
+    // row that spends most of its width on a placeholder and three icons
+    // that aren't drawn. The icons are hover-revealed (spec §3.2), so the
+    // space they need is reserved only while one is actually painted —
+    // the name gets the full row the rest of the time, which is the state
+    // the operator reads the browser in.
+    let icon_zone_shown = show_eye || show_solo || show_mute;
     let name_left = thumb_rect.right() + 8.0;
-    let name_right = icons_left - 8.0;
+    let name_right = if icon_zone_shown {
+        icons_left - 8.0
+    } else {
+        icons_right
+    };
     let name_rect = Rect::from_min_max(
         egui::pos2(name_left, rect.top()),
         egui::pos2(name_right.max(name_left), rect.bottom()),
@@ -252,10 +264,17 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         } else {
             theme::TEXT_PRIMARY
         };
+        // 007-T4.5g — `.truncate()` elides at the *end*, and layer ids
+        // share their prefix ("demo_film_strip_frame_1", …2, …3…), so in a
+        // 200 pt browser four distinct layers all read "demo_…". The
+        // hover is the escape hatch for any name too long for the column,
+        // whatever the operator called it; the demos additionally carry
+        // real `LayerConfig.name`s now so the common case doesn't need it.
         ui.put(
             name_rect,
             egui::Label::new(egui::RichText::new(&display_name).color(text_color)).truncate(),
-        );
+        )
+        .on_hover_text(&display_name);
     }
 
     // ── drag payload ─────────────────────────────────────────────────────

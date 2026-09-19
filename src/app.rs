@@ -2521,7 +2521,30 @@ fn assemble_editing_state(
         ));
     }
 
+    // 007-T4.5g — spec §11.1: "all four layers visible, **the selected
+    // layer's controls are on screen without any click**". With
+    // `Selection::None` the inspector shows the Show state instead, so a
+    // cold start landed the operator on master trims and diagnostics with
+    // the layers they came to work on one click away. Select the first
+    // layer when the project has one. `initial_selection` is pure so the
+    // empty-project case (Show state, correctly) is pinned by a test.
+    state.scene_editor.selected = initial_selection(state.project.layers.len());
+
     state
+}
+
+/// 007-T4.5g — what a freshly assembled `EditingState` should have
+/// selected. First layer when the show has any; nothing (so the inspector
+/// shows the **Show** state — master trims, outputs, Art-Net, project,
+/// diagnostics) for an empty show, which is what a new show wants: there
+/// is no layer to configure yet, and the Show section is where the
+/// operator sets up the output.
+fn initial_selection(layer_count: usize) -> crate::ui::Selection {
+    if layer_count > 0 {
+        crate::ui::Selection::Layer(0)
+    } else {
+        crate::ui::Selection::None
+    }
 }
 
 /// 003-T2.3: resolve a [`crate::controls::ProjectSource`] into the
@@ -6539,6 +6562,23 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 007-T4.5g — spec §11.1: a cold start with a demo must put the
+    /// selected layer's controls on screen without a click, which means
+    /// something has to be selected before the first frame.
+    #[test]
+    fn a_show_with_layers_starts_with_the_first_one_selected() {
+        assert_eq!(initial_selection(4), crate::ui::Selection::Layer(0));
+        assert_eq!(initial_selection(1), crate::ui::Selection::Layer(0));
+    }
+
+    /// An empty show has nothing to select, and the inspector's **Show**
+    /// state (master trims, outputs, Art-Net, project) is the right
+    /// landing place for one — not an accident to be fixed later.
+    #[test]
+    fn an_empty_show_starts_on_the_show_state() {
+        assert_eq!(initial_selection(0), crate::ui::Selection::None);
+    }
 
     /// 003-T1.1 acceptance criterion 5: a freshly constructed
     /// `AppState` must be `Booting`. Using `matches!` avoids

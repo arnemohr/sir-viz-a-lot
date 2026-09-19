@@ -2055,7 +2055,11 @@ pub fn paint_layer_outlines(
         painter.text(
             label_pos,
             egui::Align2::LEFT_BOTTOM,
-            &layer.id,
+            // 007-T4.5g — the operator's name for the layer, the same
+            // string the browser row and the inspector header show.
+            // `layer.id` is the immutable key mutations and cues address
+            // it by; it is not what the layer is *called*.
+            layer.display_name(),
             egui::FontId::proportional(11.0),
             color,
         );

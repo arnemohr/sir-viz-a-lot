@@ -3,7 +3,7 @@
   "layers": [
     {
       "id": "demo_film_strip_frame_1",
-      "name": null,
+      "name": "Frame 1 \u00b7 Stripes",
       "kind": {
         "Image": {
           "path": "film-strip/frame-1.jpg",
@@ -175,7 +175,7 @@
     },
     {
       "id": "demo_film_strip_frame_2",
-      "name": null,
+      "name": "Frame 2 \u00b7 Rings",
       "kind": {
         "Image": {
           "path": "film-strip/frame-2.jpg",
@@ -347,7 +347,7 @@
     },
     {
       "id": "demo_film_strip_frame_3",
-      "name": null,
+      "name": "Frame 3 \u00b7 Steps",
       "kind": {
         "Image": {
           "path": "film-strip/frame-3.jpg",
@@ -519,7 +519,7 @@
     },
     {
       "id": "demo_film_strip_frame_4",
-      "name": null,
+      "name": "Frame 4 \u00b7 Spiral",
       "kind": {
         "Image": {
           "path": "film-strip/frame-4.jpg",

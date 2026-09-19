@@ -3,7 +3,7 @@
   "layers": [
     {
       "id": "demo_test_grid_svg",
-      "name": null,
+      "name": "Registration grid",
       "kind": {
         "Svg": {
           "svg_path": "test-grid/test-grid.svg"
@@ -170,7 +170,7 @@
     },
     {
       "id": "demo_test_grid_verifier",
-      "name": null,
+      "name": "Corner verifier",
       "kind": {
         "Image": {
           "path": "window-glow/photo.jpg",
