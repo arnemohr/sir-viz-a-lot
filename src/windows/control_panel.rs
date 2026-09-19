@@ -17,95 +17,17 @@ use crate::project::command::{ModulatorField, Mutation};
 use crate::project::schema::Project;
 use crate::windows::scene_editor::SceneEditorState;
 
-/// 003-T1.18 — live-preview slider that emits a `Mutation` on
-/// drag-stop instead of binding directly to a project field.
-///
-/// The slider operates on a per-widget staged copy of the value,
-/// kept in egui's transient memory keyed by `id`. While the user
-/// drags, only the staged copy moves; the project field stays at
-/// `project_value`. On `drag_stopped()` (or a text-edit / scroll
-/// commit), the helper returns `Some(new)` if the value changed —
-/// the caller builds the corresponding `Mutation` and pushes it
-/// through `UndoStack::push`. Returns `None` while still
-/// interacting or when nothing changed.
-///
-/// `id` must be unique per slider on screen; pass a literal like
-/// `"gamma"`. Egui derives the actual widget id from the parent
-/// `Ui` plus this string.
-pub(super) fn command_slider(
-    ui: &mut Ui,
-    id: &str,
-    label: &str,
-    project_value: f32,
-    range: std::ops::RangeInclusive<f32>,
-) -> Option<f32> {
-    let staged_id = ui.id().with("rmap_command_slider").with(id);
-    let staged: Option<f32> = ui.memory(|m| m.data.get_temp::<f32>(staged_id));
-    let mut shown = staged.unwrap_or(project_value);
-    let resp = ui.add(egui::Slider::new(&mut shown, range).text(label));
-
-    if resp.drag_stopped() {
-        ui.memory_mut(|m| m.data.remove::<f32>(staged_id));
-        return ((shown - project_value).abs() > 1e-6).then_some(shown);
-    }
-    if resp.dragged() {
-        ui.memory_mut(|m| m.data.insert_temp(staged_id, shown));
-        return None;
-    }
-    if resp.changed() && (shown - project_value).abs() > 1e-6 {
-        // Text-edit / scroll-wheel path: no drag start/stop, fire once.
-        ui.memory_mut(|m| m.data.remove::<f32>(staged_id));
-        return Some(shown);
-    }
-    None
-}
-
-/// 003-T1.18 — checkbox companion to [`command_slider`]. Boolean
-/// toggles have no drag, so the helper just emits on `changed()`.
-pub(super) fn command_checkbox(ui: &mut Ui, label: &str, project_value: bool) -> Option<bool> {
-    let mut shown = project_value;
-    let resp = ui.checkbox(&mut shown, label);
-    if resp.changed() && shown != project_value {
-        Some(shown)
-    } else {
-        None
-    }
-}
-
-/// 003-T1.18 — `DragValue<u32>` companion. Same staging idea as
-/// [`command_slider`]: the project value stays put while the user
-/// drags, and we emit on commit. Returns `Some(new)` once the
-/// edit finalises, `None` while interacting.
-pub(super) fn command_dragvalue_u32(
-    ui: &mut Ui,
-    id: &str,
-    project_value: u32,
-    range: std::ops::RangeInclusive<u32>,
-    prefix: &str,
-) -> Option<u32> {
-    let staged_id = ui.id().with("rmap_command_dragvalue_u32").with(id);
-    let staged: Option<u32> = ui.memory(|m| m.data.get_temp::<u32>(staged_id));
-    let mut shown = staged.unwrap_or(project_value);
-    let resp = ui.add(egui::DragValue::new(&mut shown).range(range).prefix(prefix));
-
-    if resp.drag_stopped() {
-        ui.memory_mut(|m| m.data.remove::<u32>(staged_id));
-        return (shown != project_value).then_some(shown);
-    }
-    if resp.dragged() {
-        ui.memory_mut(|m| m.data.insert_temp(staged_id, shown));
-        return None;
-    }
-    if resp.changed() && shown != project_value {
-        ui.memory_mut(|m| m.data.remove::<u32>(staged_id));
-        return Some(shown);
-    }
-    None
-}
-
 // 007-T1.3 — `command_dragvalue_f32` went with the sections that used it.
 // `ui::primitives::drag_row` is the replacement (same staged-commit contract,
 // plus a label, a unit and double-click-to-reset).
+// 007-T1.9 — `command_slider` / `command_checkbox` / `command_dragvalue_u32`
+// and `modulator_slider` / `modulator_slider_params` are gone: every call
+// site (look_chain.rs's effect-node params; the inspector sections migrated
+// earlier in Wave 1) now goes through `ui::primitives::{slider_row,
+// drag_row, modulator_row}`, which follow the same staged-commit contract
+// plus a label column, a unit and double-click-to-reset. `modulator_for_source`
+// and `bpm_divisor_combo` below are still shared — `primitives::modulator_row`
+// calls them directly.
 /// Operator-facing presets for `Modulator::Bpm.divisor`. The underlying
 /// field is `f32` (the period multiplier — see `Modulator::value`); we
 /// expose a small enumerated set instead of a free-form text edit so
@@ -139,7 +61,10 @@ fn bpm_divisor_preset_label(divisor: f32) -> &'static str {
 
 /// 003-T1.18 / PCleanup.bpm — command-style combo for `Modulator::Bpm.divisor`.
 /// Returns `Some(new_divisor)` when the operator picks a different preset.
-pub(super) fn bpm_divisor_combo(ui: &mut Ui, id: &str, project_value: f32) -> Option<f32> {
+///
+/// `pub(crate)` (not `pub(super)`) since 007-T1.9: `ui::primitives::modulator_row`
+/// calls this directly for the Bpm variant's sub-param rows.
+pub(crate) fn bpm_divisor_combo(ui: &mut Ui, id: &str, project_value: f32) -> Option<f32> {
     let mut picked: Option<f32> = None;
     egui::ComboBox::from_id_salt(ui.id().with("rmap_bpm_divisor").with(id))
         .selected_text(bpm_divisor_preset_label(project_value))
@@ -486,270 +411,12 @@ pub(crate) fn modulator_for_source(
     }
 }
 
-/// Inner body of `modulator_slider`. Returns
-/// `Some(EffectChange::ModulatorSwitch { .. })` on a variant switch.
-// P0.2.5 added `layer_idx` for the MIDI-learn context menu; clippy counts 8.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn modulator_slider(
-    ui: &mut Ui,
-    salt: (usize, &'static str),
-    label: &str,
-    m: &mut Modulator,
-    range: std::ops::RangeInclusive<f32>,
-    field: ModulatorField,
-    effect_idx: usize,
-    layer_idx: usize,
-) -> Option<EffectChange> {
-    use crate::windows::components::binding_picker::{BindingSource, binding_picker};
-
-    let mut change: Option<EffectChange> = None;
-
-    // P0.2.5: build the learn target for this row; used for the context menu
-    // and the armed-state pulse.
-    let learn_target = crate::controls::midi_learn::LearnTarget {
-        layer_idx,
-        effect_idx,
-        field,
-    };
-
-    ui.horizontal(|ui| {
-        // P0.2.5: label response carries the right-click context menu for
-        // "Learn next MIDI CC". The menu arms the global learn state; any
-        // subsequent CC in the MIDI callback fires `MidiLearnCapture`.
-        let label_resp = ui.label(label);
-        label_resp.context_menu(|ui| {
-            if ui.button("Learn next MIDI CC").clicked() {
-                // Pre-compute the range-derived scale/offset so the captured
-                // `MidiBound` sweeps the full parameter range — same shape
-                // `modulator_for_source(BindingSource::Midi, &range)` produces.
-                let scale = range.end() - range.start();
-                let offset = *range.start();
-                crate::controls::midi_learn::arm(learn_target, scale, offset);
-                ui.close_menu();
-            }
-        });
-
-        // P0.2.5: pulsing accent dot while this row is the armed learn target.
-        // We modulate alpha via a sine of the current egui time, giving a smooth
-        // 2 Hz pulse with no external animation state. `request_repaint_after`
-        // drives continuous redraws at ~50 ms intervals while armed.
-        if crate::controls::midi_learn::is_armed_for(learn_target) {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
-            let t = ui.input(|i| i.time);
-            let alpha = ((t * std::f64::consts::TAU).sin() * 0.5 + 0.5) as f32;
-            let warm =
-                egui::Color32::from_rgba_unmultiplied(0xd0, 0xa0, 0x40, (alpha * 255.0) as u8);
-            ui.colored_label(warm, "●");
-        }
-
-        // P0.2.3b/c — replace the bespoke ComboBox + Static/Sine arms
-        // with the shared `BindingPicker`. Operators can now switch
-        // to any of the 8 sources (was: only Static / Sine were
-        // selectable, even though every variant resolved at runtime).
-        let current = BindingSource::from_modulator(m);
-        if let Some(new_source) = binding_picker(ui, salt, current) {
-            change = Some(EffectChange::ModulatorSwitch {
-                effect_idx,
-                field,
-                new: modulator_for_source(new_source, &range),
-            });
-        }
-    });
-    // 003-T1.23: if the picker emitted a variant switch this frame, still
-    // render the parameter widgets for the *current* modulator so the UI
-    // doesn't go blank, but suppress any param emission (picker wins).
-    // If no picker change, wire param commits to EffectChange::ModulatorSwitch.
-    if change.is_none() {
-        if let Some(new) = modulator_slider_params(ui, salt, m, range.clone()) {
-            change = Some(EffectChange::ModulatorSwitch {
-                effect_idx,
-                field,
-                new,
-            });
-        }
-    } else {
-        let _ = modulator_slider_params(ui, salt, m, range);
-    }
-    change
-}
-
-/// Parameter sliders for the currently-active `Modulator` variant.
-///
-/// Reads `m` read-only, uses the `command_slider` /
-/// `command_dragvalue_u32` helpers, and returns `Some(new_modulator)`
-/// when a slider commits a value.  The caller (`modulator_slider`) wraps
-/// that into `EffectChange::ModulatorSwitch`.
-///
-/// `salt` is forwarded to the widget id so that each parameter slider has
-/// a globally-unique id even when the same variant appears on multiple
-/// effects or layers.
-fn modulator_slider_params(
-    ui: &mut Ui,
-    salt: (usize, &'static str),
-    m: &mut Modulator,
-    range: std::ops::RangeInclusive<f32>,
-) -> Option<Modulator> {
-    let mut new_modulator: Option<Modulator> = None;
-    match m {
-        Modulator::Static(v) => {
-            let id = format!("mod_{}_{}_static", salt.0, salt.1);
-            if let Some(new) = command_slider(ui, &id, "value", *v, range.clone()) {
-                new_modulator = Some(Modulator::Static(new));
-            }
-        }
-        Modulator::Sine {
-            period_s,
-            amp,
-            phase,
-            offset,
-        } => {
-            let span = range.end() - range.start();
-            let cur_period_s = *period_s;
-            let cur_amp = *amp;
-            let cur_phase = *phase;
-            let cur_offset = *offset;
-            let id_period = format!("mod_{}_{}_period", salt.0, salt.1);
-            let id_amp = format!("mod_{}_{}_amp", salt.0, salt.1);
-            let id_phase = format!("mod_{}_{}_phase", salt.0, salt.1);
-            let id_offset = format!("mod_{}_{}_offset", salt.0, salt.1);
-            if let Some(new) =
-                command_slider(ui, &id_period, "period (s)", cur_period_s, 0.05..=10.0)
-            {
-                new_modulator = Some(Modulator::Sine {
-                    period_s: new,
-                    amp: cur_amp,
-                    phase: cur_phase,
-                    offset: cur_offset,
-                });
-            }
-            if let Some(new) = command_slider(ui, &id_amp, "amp", cur_amp, 0.0..=span) {
-                new_modulator = new_modulator.or(Some(Modulator::Sine {
-                    period_s: cur_period_s,
-                    amp: new,
-                    phase: cur_phase,
-                    offset: cur_offset,
-                }));
-            }
-            if let Some(new) = command_slider(
-                ui,
-                &id_phase,
-                "phase",
-                cur_phase,
-                0.0..=std::f32::consts::TAU,
-            ) {
-                new_modulator = new_modulator.or(Some(Modulator::Sine {
-                    period_s: cur_period_s,
-                    amp: cur_amp,
-                    phase: new,
-                    offset: cur_offset,
-                }));
-            }
-            if let Some(new) = command_slider(ui, &id_offset, "offset", cur_offset, range.clone()) {
-                new_modulator = new_modulator.or(Some(Modulator::Sine {
-                    period_s: cur_period_s,
-                    amp: cur_amp,
-                    phase: cur_phase,
-                    offset: new,
-                }));
-            }
-        }
-        Modulator::Bpm {
-            divisor,
-            amp,
-            offset,
-        } => {
-            let span = range.end() - range.start();
-            let cur_divisor = *divisor;
-            let cur_amp = *amp;
-            let cur_offset = *offset;
-            let id_div = format!("mod_{}_{}_divisor", salt.0, salt.1);
-            let id_amp = format!("mod_{}_{}_amp", salt.0, salt.1);
-            let id_offset = format!("mod_{}_{}_offset", salt.0, salt.1);
-            if let Some(new) = bpm_divisor_combo(ui, &id_div, cur_divisor) {
-                new_modulator = Some(Modulator::Bpm {
-                    divisor: new,
-                    amp: cur_amp,
-                    offset: cur_offset,
-                });
-            }
-            if let Some(new) = command_slider(ui, &id_amp, "amp", cur_amp, 0.0..=span) {
-                new_modulator = new_modulator.or(Some(Modulator::Bpm {
-                    divisor: cur_divisor,
-                    amp: new,
-                    offset: cur_offset,
-                }));
-            }
-            if let Some(new) = command_slider(ui, &id_offset, "offset", cur_offset, range.clone()) {
-                new_modulator = new_modulator.or(Some(Modulator::Bpm {
-                    divisor: cur_divisor,
-                    amp: cur_amp,
-                    offset: new,
-                }));
-            }
-        }
-        Modulator::Triangle { .. } | Modulator::Noise { .. } => {
-            ui.label("(this modulator variant has no UI in v1)");
-        }
-        Modulator::OscBound { addr, .. } => {
-            // P0.2.1 — minimal placeholder UI. The full BindingPicker
-            // surface (text edit for address, scale / offset sliders,
-            // live value pill) lands in P0.2.3a. For now show the bound
-            // address read-only so projects load without crashing.
-            ui.label(format!("OSC: {addr}"));
-        }
-        Modulator::MidiBound { cc, channel, .. } => {
-            // P0.2.2 — minimal placeholder UI. Full picker + learn
-            // workflow lands in P0.2.3a / P0.2.5.
-            ui.label(format!("MIDI CC {cc} / Ch {}", *channel + 1));
-        }
-        Modulator::Audio {
-            band,
-            smoothing,
-            amp,
-            offset,
-        } => {
-            let span = range.end() - range.start();
-            let cur_band = *band;
-            let cur_smoothing = *smoothing;
-            let cur_amp = *amp;
-            let cur_offset = *offset;
-            let id_band = format!("mod_{}_{}_band", salt.0, salt.1);
-            let id_amp = format!("mod_{}_{}_amp", salt.0, salt.1);
-            let id_offset = format!("mod_{}_{}_offset", salt.0, salt.1);
-            if let Some(new) =
-                command_dragvalue_u32(ui, &id_band, cur_band as u32, 0u32..=7u32, "band ")
-            {
-                let band_u8 = new.min(u8::MAX as u32) as u8;
-                new_modulator = Some(Modulator::Audio {
-                    band: band_u8,
-                    smoothing: cur_smoothing,
-                    amp: cur_amp,
-                    offset: cur_offset,
-                });
-            }
-            if let Some(new) = command_slider(ui, &id_amp, "amp", cur_amp, 0.0..=span) {
-                new_modulator = new_modulator.or(Some(Modulator::Audio {
-                    band: cur_band,
-                    smoothing: cur_smoothing,
-                    amp: new,
-                    offset: cur_offset,
-                }));
-            }
-            if let Some(new) = command_slider(ui, &id_offset, "offset", cur_offset, range.clone()) {
-                new_modulator = new_modulator.or(Some(Modulator::Audio {
-                    band: cur_band,
-                    smoothing: cur_smoothing,
-                    amp: cur_amp,
-                    offset: new,
-                }));
-            }
-            ui.label("(audio: requires --features audio at build; reads live FFT bands)");
-        }
-    }
-    ui.add_space(2.0);
-    new_modulator
-}
+// 007-T1.9 — `modulator_slider` / `modulator_slider_params` moved to
+// `ui::primitives::{modulator_row, modulator_row_params}`, which draw the
+// same MIDI-learn context menu + armed pulse + `BindingPicker` switch, but
+// as a `label · track · value+unit` row with a trailing binding chip
+// (spec §8/§4) instead of a bare `ui.label` + inline combo. `look_chain.rs`
+// calls `primitives::modulator_row` directly now.
 
 // ---------------------------------------------------------------------------
 // 003-T5.12 — in-app Glossary window

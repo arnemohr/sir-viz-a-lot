@@ -85,7 +85,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 - [x] **007-T1.8 (S)** Look-chain add picker: 2-column grid, one-line description per
   entry, group headers, search box, max-height with scroll, capability hint inline.
   Accept: picker fits a 700 pt window.
-- [ ] **007-T1.9 (S)** Adopt `primitives::slider_row` / `drag_row` across all inspector
+- [x] **007-T1.9 (S)** Adopt `primitives::slider_row` / `drag_row` across all inspector
   sections (label left, value+unit right, double-click reset, scrub). Accept: no raw
   `egui::Slider::new(..).text(..)` left in `src/ui`.
 - [x] **007-T1.10 (S)** Keyboard unification: one `keymap.rs` table consumed by both windows

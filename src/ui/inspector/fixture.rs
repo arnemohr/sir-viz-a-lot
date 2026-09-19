@@ -191,7 +191,8 @@ fn strip_rows(
         f32::from(count),
         1.0..=2048.0,
         " px",
-        60.0,
+        Some(60.0),
+        None,
     ) {
         let mut new = fixture.clone();
         new.kind = FixtureKind::Strip {
@@ -230,7 +231,8 @@ fn panel_rows(
         f32::from(cols),
         1.0..=64.0,
         "",
-        16.0,
+        Some(16.0),
+        None,
     ) {
         let mut new = fixture.clone();
         new.kind = FixtureKind::Panel {
@@ -249,7 +251,8 @@ fn panel_rows(
         f32::from(rows),
         1.0..=64.0,
         "",
-        16.0,
+        Some(16.0),
+        None,
     ) {
         let mut new = fixture.clone();
         new.kind = FixtureKind::Panel {
@@ -449,7 +452,8 @@ fn patch_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, fixture: &RigFi
         f32::from(fixture.patch.start_channel),
         1.0..=512.0,
         "",
-        1.0,
+        Some(1.0),
+        None,
     ) {
         let new_patch = Patch {
             start_channel: v.round().clamp(1.0, 512.0) as u16,
@@ -563,7 +567,8 @@ fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, fixture: &R
         p.pos[0] * 100.0,
         0.0..=100.0,
         "%",
-        50.0,
+        Some(50.0),
+        None,
     ) {
         new_p.pos[0] = (v / 100.0).clamp(0.0, 1.0);
         changed = true;
@@ -575,7 +580,8 @@ fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, fixture: &R
         p.pos[1] * 100.0,
         0.0..=100.0,
         "%",
-        50.0,
+        Some(50.0),
+        None,
     ) {
         new_p.pos[1] = (v / 100.0).clamp(0.0, 1.0);
         changed = true;
@@ -587,7 +593,8 @@ fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, fixture: &R
         p.size[0] * 100.0,
         0.1..=100.0,
         "%",
-        60.0,
+        Some(60.0),
+        None,
     ) {
         new_p.size[0] = (v / 100.0).clamp(0.001, 1.0);
         changed = true;
@@ -599,7 +606,8 @@ fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, fixture: &R
         p.size[1] * 100.0,
         0.1..=100.0,
         "%",
-        2.0,
+        Some(2.0),
+        None,
     ) {
         new_p.size[1] = (v / 100.0).clamp(0.001, 1.0);
         changed = true;
@@ -611,7 +619,8 @@ fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, fixture: &R
         p.rotation_deg,
         -180.0..=180.0,
         "\u{00B0}",
-        0.0,
+        Some(0.0),
+        None,
     ) {
         new_p.rotation_deg = v;
         changed = true;

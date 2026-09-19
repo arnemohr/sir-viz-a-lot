@@ -7058,6 +7058,14 @@ impl ApplicationHandler for App {
                         // Unconditional — help is available from any app state.
                         crate::windows::control_panel::open_help_url();
                     }
+                    MenuAction::ShowGlossary => {
+                        // 007-T1.9 — the toolbar `?` button is gone (T1.1);
+                        // this menu item is the glossary window's only
+                        // remaining entry point.
+                        if let Some(state) = self.state.editing_mut() {
+                            state.ui_state.glossary_open = true;
+                        }
+                    }
                     MenuAction::ShowAbout => {
                         // Unconditional — About panel is always relevant.
                         if let Some(mtm) = objc2::MainThreadMarker::new() {

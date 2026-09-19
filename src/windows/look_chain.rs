@@ -3,16 +3,45 @@
 
 use egui::{Color32, Frame, RichText, Sense, Ui, Vec2};
 
+use crate::controls::midi_learn::LearnTarget;
 use crate::effects::{Effect, EffectNode, IntentGroup, effect_is_no_op, intent_group};
 use crate::modulators::Modulator;
 use crate::project::command::{ModulatorField, Mutation};
 use crate::project::schema::Project;
 use crate::ui::primitives;
-use crate::windows::control_panel::{
-    ControlPanelState, EffectChange, command_checkbox, command_dragvalue_u32, command_slider,
-    modulator_slider,
-};
+use crate::windows::control_panel::{ControlPanelState, EffectChange};
 use crate::windows::theme;
+
+/// 007-T1.9 — every effect-node parameter row now goes through
+/// `primitives::modulator_row`, which returns the whole new [`Modulator`];
+/// this wraps that into the `EffectChange::ModulatorSwitch` the rest of the
+/// detail panel already expects (binding switch, Static edit and sub-param
+/// edit are indistinguishable to the caller — all three replace the field).
+#[allow(clippy::too_many_arguments)]
+fn modulator_row(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    m: &Modulator,
+    range: std::ops::RangeInclusive<f32>,
+    unit: &str,
+    field: ModulatorField,
+    node_idx: usize,
+    layer_idx: usize,
+) -> Option<EffectChange> {
+    let learn = LearnTarget {
+        layer_idx,
+        effect_idx: node_idx,
+        field,
+    };
+    primitives::modulator_row(ui, id, label, m, range, unit, None, None, learn).map(|new| {
+        EffectChange::ModulatorSwitch {
+            effect_idx: node_idx,
+            field,
+            new,
+        }
+    })
+}
 
 // ---------------------------------------------------------------------------
 // T1.25 helpers — intent group → glyph + color
@@ -123,13 +152,20 @@ fn show_treatment_params_read_only(
     }
     for d in descriptors {
         let cur = params.get(d.key).copied().unwrap_or(d.default);
-        let mut edit = cur;
-        let resp = ui.add(egui::Slider::new(&mut edit, d.min..=d.max).text(d.label));
-        if (resp.drag_stopped() || resp.lost_focus()) && (edit - cur).abs() > 1e-6 {
+        if let Some(new) = primitives::slider_row(
+            ui,
+            &format!("{id}_{node_idx}_{}", d.key),
+            d.label,
+            cur,
+            d.min..=d.max,
+            "",
+            Some(d.default),
+            None,
+        ) {
             changes.push(TreatmentParamChange {
                 node_idx,
                 key: d.key.to_string(),
-                value: edit,
+                value: new,
             });
         }
     }
@@ -161,52 +197,52 @@ fn show_effect_full_params(
             brightness,
             contrast,
         } => {
-            let mut hue_m = hue.clone();
-            let mut sat_m = saturation.clone();
-            let mut bri_m = brightness.clone();
-            let mut con_m = contrast.clone();
-            if let Some(c) = modulator_slider(
+            if let Some(c) = modulator_row(
                 ui,
-                (node_idx, "hue"),
-                "hue (deg)",
-                &mut hue_m,
+                &format!("{node_idx}_hue"),
+                "Hue",
+                hue,
                 -180.0..=180.0,
+                "\u{00B0}",
                 ModulatorField::ColorHue,
                 node_idx,
                 layer_idx,
             ) {
                 staged.push((node_idx, c));
             }
-            if let Some(c) = modulator_slider(
+            if let Some(c) = modulator_row(
                 ui,
-                (node_idx, "sat"),
-                "saturation",
-                &mut sat_m,
+                &format!("{node_idx}_sat"),
+                "Saturation",
+                saturation,
                 0.0..=2.0,
+                "",
                 ModulatorField::ColorSaturation,
                 node_idx,
                 layer_idx,
             ) {
                 staged.push((node_idx, c));
             }
-            if let Some(c) = modulator_slider(
+            if let Some(c) = modulator_row(
                 ui,
-                (node_idx, "bri"),
-                "brightness",
-                &mut bri_m,
+                &format!("{node_idx}_bri"),
+                "Brightness",
+                brightness,
                 -1.0..=1.0,
+                "",
                 ModulatorField::ColorBrightness,
                 node_idx,
                 layer_idx,
             ) {
                 staged.push((node_idx, c));
             }
-            if let Some(c) = modulator_slider(
+            if let Some(c) = modulator_row(
                 ui,
-                (node_idx, "con"),
-                "contrast",
-                &mut con_m,
+                &format!("{node_idx}_con"),
+                "Contrast",
+                contrast,
                 0.0..=2.0,
+                "",
                 ModulatorField::ColorContrast,
                 node_idx,
                 layer_idx,
@@ -215,13 +251,13 @@ fn show_effect_full_params(
             }
         }
         Effect::Tint { amount, .. } => {
-            let mut amount_m = amount.clone();
-            if let Some(c) = modulator_slider(
+            if let Some(c) = modulator_row(
                 ui,
-                (node_idx, "tamt"),
-                "amount",
-                &mut amount_m,
+                &format!("{node_idx}_tamt"),
+                "Amount",
+                amount,
                 0.0..=1.0,
+                "",
                 ModulatorField::TintAmount,
                 node_idx,
                 layer_idx,
@@ -230,13 +266,13 @@ fn show_effect_full_params(
             }
         }
         Effect::Blur { radius_px } => {
-            let mut r = radius_px.clone();
-            if let Some(c) = modulator_slider(
+            if let Some(c) = modulator_row(
                 ui,
-                (node_idx, "blur"),
-                "radius (px)",
-                &mut r,
+                &format!("{node_idx}_blur"),
+                "Radius",
+                radius_px,
                 0.0..=32.0,
+                "px",
                 ModulatorField::BlurRadius,
                 node_idx,
                 layer_idx,
@@ -250,51 +286,65 @@ fn show_effect_full_params(
             scale_x,
             scale_y,
         } => {
-            // translate uses command_slider pattern (plain f32 — no Modulator)
-            let (tx_cur, ty_cur) = (translate[0], translate[1]);
-            let mut tx_edit = tx_cur;
-            let mut ty_edit = ty_cur;
-            let resp_tx = ui.add(egui::Slider::new(&mut tx_edit, -1.0..=1.0).text("tx"));
-            if (resp_tx.drag_stopped() || resp_tx.lost_focus()) && (tx_edit - tx_cur).abs() > 1e-6 {
-                staged.push((node_idx, EffectChange::TransformTranslateX(tx_edit)));
-            }
-            let resp_ty = ui.add(egui::Slider::new(&mut ty_edit, -1.0..=1.0).text("ty"));
-            if (resp_ty.drag_stopped() || resp_ty.lost_focus()) && (ty_edit - ty_cur).abs() > 1e-6 {
-                staged.push((node_idx, EffectChange::TransformTranslateY(ty_edit)));
-            }
-            let mut rot_m = rotate_deg.clone();
-            let mut scx_m = scale_x.clone();
-            let mut scy_m = scale_y.clone();
-            if let Some(c) = modulator_slider(
+            // translate is a plain [f32; 2] — no Modulator, so it's a
+            // straightforward pair of `slider_row`s rather than `modulator_row`.
+            if let Some(v) = primitives::slider_row(
                 ui,
-                (node_idx, "rot"),
-                "rotate (deg)",
-                &mut rot_m,
+                &format!("{node_idx}_tx"),
+                "Translate X",
+                translate[0],
+                -1.0..=1.0,
+                "",
+                Some(0.0),
+                None,
+            ) {
+                staged.push((node_idx, EffectChange::TransformTranslateX(v)));
+            }
+            if let Some(v) = primitives::slider_row(
+                ui,
+                &format!("{node_idx}_ty"),
+                "Translate Y",
+                translate[1],
+                -1.0..=1.0,
+                "",
+                Some(0.0),
+                None,
+            ) {
+                staged.push((node_idx, EffectChange::TransformTranslateY(v)));
+            }
+            if let Some(c) = modulator_row(
+                ui,
+                &format!("{node_idx}_rot"),
+                "Rotate",
+                rotate_deg,
                 -180.0..=180.0,
+                "\u{00B0}",
                 ModulatorField::TransformRotateDeg,
                 node_idx,
                 layer_idx,
             ) {
                 staged.push((node_idx, c));
             }
-            if let Some(c) = modulator_slider(
+            if let Some(c) = modulator_row(
                 ui,
-                (node_idx, "scx"),
-                "scale x",
-                &mut scx_m,
+                &format!("{node_idx}_scx"),
+                "Scale X",
+                scale_x,
                 0.1..=3.0,
+                "",
                 ModulatorField::TransformScaleX,
                 node_idx,
                 layer_idx,
             ) {
                 staged.push((node_idx, c));
             }
-            if let Some(c) = modulator_slider(
+            if let Some(c) = modulator_row(
                 ui,
-                (node_idx, "scy"),
-                "scale y",
-                &mut scy_m,
+                &format!("{node_idx}_scy"),
+                "Scale Y",
+                scale_y,
                 0.1..=3.0,
+                "",
                 ModulatorField::TransformScaleY,
                 node_idx,
                 layer_idx,
@@ -303,13 +353,13 @@ fn show_effect_full_params(
             }
         }
         Effect::Feedback { decay, offset } => {
-            let mut d = decay.clone();
-            if let Some(c) = modulator_slider(
+            if let Some(c) = modulator_row(
                 ui,
-                (node_idx, "decay"),
-                "decay (0=no trail, 1=hold)",
-                &mut d,
+                &format!("{node_idx}_decay"),
+                "Decay",
+                decay,
                 0.0..=1.0,
+                "",
                 ModulatorField::FeedbackDecay,
                 node_idx,
                 layer_idx,
@@ -348,13 +398,13 @@ fn show_effect_full_params(
             sample_resolution,
         } => {
             // --- progress (Modulator-eligible) ---
-            let mut prog_m = progress.clone();
-            if let Some(c) = modulator_slider(
+            if let Some(c) = modulator_row(
                 ui,
-                (node_idx, "lt_prog"),
+                &format!("{node_idx}_lt_prog"),
                 "Progress",
-                &mut prog_m,
+                progress,
                 0.0..=1.0,
+                "",
                 crate::project::command::ModulatorField::LightTrailProgress,
                 node_idx,
                 layer_idx,
@@ -363,12 +413,15 @@ fn show_effect_full_params(
             }
 
             // --- trail_length ---
-            if let Some(v) = command_slider(
+            if let Some(v) = primitives::slider_row(
                 ui,
                 &format!("lt_tl_{node_idx}"),
-                "Trail length (path %)",
+                "Trail length (%)",
                 *trail_length,
                 0.0..=1.0,
+                "",
+                Some(1.0),
+                None,
             ) {
                 light_trail_changes.push(LightTrailParamChange {
                     node_idx,
@@ -377,12 +430,15 @@ fn show_effect_full_params(
             }
 
             // --- head_size ---
-            if let Some(v) = command_slider(
+            if let Some(v) = primitives::slider_row(
                 ui,
                 &format!("lt_hs_{node_idx}"),
-                "Head size (px)",
+                "Head size",
                 *head_size,
                 1.0..=64.0,
+                "px",
+                Some(8.0),
+                None,
             ) {
                 light_trail_changes.push(LightTrailParamChange {
                     node_idx,
@@ -391,12 +447,15 @@ fn show_effect_full_params(
             }
 
             // --- stroke_width ---
-            if let Some(v) = command_slider(
+            if let Some(v) = primitives::slider_row(
                 ui,
                 &format!("lt_sw_{node_idx}"),
-                "Stroke width (px)",
+                "Stroke width",
                 *stroke_width,
                 0.5..=16.0,
+                "px",
+                Some(2.0),
+                None,
             ) {
                 light_trail_changes.push(LightTrailParamChange {
                     node_idx,
@@ -405,12 +464,15 @@ fn show_effect_full_params(
             }
 
             // --- glow_blur ---
-            if let Some(v) = command_slider(
+            if let Some(v) = primitives::slider_row(
                 ui,
                 &format!("lt_gb_{node_idx}"),
-                "Glow blur (px)",
+                "Glow blur",
                 *glow_blur,
                 0.0..=64.0,
+                "px",
+                Some(0.0),
+                None,
             ) {
                 light_trail_changes.push(LightTrailParamChange {
                     node_idx,
@@ -419,12 +481,15 @@ fn show_effect_full_params(
             }
 
             // --- opacity_fade ---
-            if let Some(v) = command_slider(
+            if let Some(v) = primitives::slider_row(
                 ui,
                 &format!("lt_of_{node_idx}"),
                 "Opacity fade",
                 *opacity_fade,
                 0.0..=1.0,
+                "",
+                Some(0.0),
+                None,
             ) {
                 light_trail_changes.push(LightTrailParamChange {
                     node_idx,
@@ -519,12 +584,15 @@ fn show_effect_full_params(
                         }
                     }
                     Palette::HueShift { speed } => {
-                        if let Some(v) = command_slider(
+                        if let Some(v) = primitives::slider_row(
                             ui,
                             &format!("lt_hss_{node_idx}"),
                             "Hue cycle speed",
                             *speed,
                             0.0..=2.0,
+                            "",
+                            Some(0.2),
+                            None,
                         ) {
                             light_trail_changes.push(LightTrailParamChange {
                                 node_idx,
@@ -539,12 +607,15 @@ fn show_effect_full_params(
             }
 
             // --- gradient_spread ---
-            if let Some(v) = command_slider(
+            if let Some(v) = primitives::slider_row(
                 ui,
                 &format!("lt_gs_{node_idx}"),
                 "Gradient spread",
                 *gradient_spread,
                 0.0..=1.0,
+                "",
+                Some(0.0),
+                None,
             ) {
                 light_trail_changes.push(LightTrailParamChange {
                     node_idx,
@@ -555,31 +626,43 @@ fn show_effect_full_params(
             // --- start / end (paired range) ---
             // Enforce start <= end at commit: clamp after drag-release.
             ui.label("Range:");
-            ui.horizontal(|ui| {
-                if let Some(v) =
-                    command_slider(ui, &format!("lt_st_{node_idx}"), "Start", *start, 0.0..=1.0)
-                {
-                    // Clamp: start must not exceed end.
-                    let clamped = v.min(*end);
-                    light_trail_changes.push(LightTrailParamChange {
-                        node_idx,
-                        field: LightTrailFieldChange::Start(clamped),
-                    });
-                }
-                if let Some(v) =
-                    command_slider(ui, &format!("lt_en_{node_idx}"), "End", *end, 0.0..=1.0)
-                {
-                    // Clamp: end must not be less than start.
-                    let clamped = v.max(*start);
-                    light_trail_changes.push(LightTrailParamChange {
-                        node_idx,
-                        field: LightTrailFieldChange::End(clamped),
-                    });
-                }
-            });
+            if let Some(v) = primitives::slider_row(
+                ui,
+                &format!("lt_st_{node_idx}"),
+                "Start",
+                *start,
+                0.0..=1.0,
+                "",
+                Some(0.0),
+                None,
+            ) {
+                // Clamp: start must not exceed end.
+                let clamped = v.min(*end);
+                light_trail_changes.push(LightTrailParamChange {
+                    node_idx,
+                    field: LightTrailFieldChange::Start(clamped),
+                });
+            }
+            if let Some(v) = primitives::slider_row(
+                ui,
+                &format!("lt_en_{node_idx}"),
+                "End",
+                *end,
+                0.0..=1.0,
+                "",
+                Some(1.0),
+                None,
+            ) {
+                // Clamp: end must not be less than start.
+                let clamped = v.max(*start);
+                light_trail_changes.push(LightTrailParamChange {
+                    node_idx,
+                    field: LightTrailFieldChange::End(clamped),
+                });
+            }
 
             // --- align ---
-            if let Some(v) = command_checkbox(ui, "Align head to tangent", *align) {
+            if let Some(v) = primitives::toggle_row(ui, "Align head to tangent", *align, None) {
                 light_trail_changes.push(LightTrailParamChange {
                     node_idx,
                     field: LightTrailFieldChange::Align(v),
@@ -587,39 +670,40 @@ fn show_effect_full_params(
             }
 
             // --- path_index ---
-            ui.horizontal(|ui| {
-                ui.label("Path index:");
-                if let Some(v) = command_dragvalue_u32(
-                    ui,
-                    &format!("lt_pi_{node_idx}"),
-                    *path_index,
-                    0..=255,
-                    "",
-                ) {
-                    light_trail_changes.push(LightTrailParamChange {
-                        node_idx,
-                        field: LightTrailFieldChange::PathIndex(v),
-                    });
-                }
-            });
+            if let Some(v) = primitives::drag_row(
+                ui,
+                &format!("lt_pi_{node_idx}"),
+                "Path index",
+                *path_index as f32,
+                0.0..=255.0,
+                "",
+                Some(0.0),
+                None,
+            ) {
+                light_trail_changes.push(LightTrailParamChange {
+                    node_idx,
+                    field: LightTrailFieldChange::PathIndex(v.round().clamp(0.0, 255.0) as u32),
+                });
+            }
 
             // --- sample_resolution ---
-            ui.horizontal(|ui| {
-                ui.label("Sample resolution:")
-                    .on_hover_text("Higher = smoother on tight curves; rebuilds polyline");
-                if let Some(v) = command_dragvalue_u32(
-                    ui,
-                    &format!("lt_sr_{node_idx}"),
-                    *sample_resolution,
-                    64..=4096,
-                    "",
-                ) {
-                    light_trail_changes.push(LightTrailParamChange {
-                        node_idx,
-                        field: LightTrailFieldChange::SampleResolution(v),
-                    });
-                }
-            });
+            if let Some(v) = primitives::drag_row(
+                ui,
+                &format!("lt_sr_{node_idx}"),
+                "Sample resolution",
+                *sample_resolution as f32,
+                64.0..=4096.0,
+                "",
+                Some(512.0),
+                None,
+            ) {
+                light_trail_changes.push(LightTrailParamChange {
+                    node_idx,
+                    field: LightTrailFieldChange::SampleResolution(
+                        v.round().clamp(64.0, 4096.0) as u32
+                    ),
+                });
+            }
         }
     }
 }

@@ -99,7 +99,8 @@ fn timing_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize, cue: &crate::project
         cue.in_time_s,
         0.0..=60.0,
         " s",
-        0.0,
+        Some(0.0),
+        None,
     ) {
         push_timing(cx, idx, cue, |s| s.in_time_s = v);
     }
@@ -128,7 +129,8 @@ fn timing_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize, cue: &crate::project
             hold,
             0.0..=300.0,
             " s",
-            0.0,
+            Some(0.0),
+            None,
         ) {
             push_timing(cx, idx, cue, |s| s.hold_time_s = Some(v));
         }
@@ -141,7 +143,8 @@ fn timing_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize, cue: &crate::project
         cue.out_time_s,
         0.0..=60.0,
         " s",
-        0.0,
+        Some(0.0),
+        None,
     ) {
         push_timing(cx, idx, cue, |s| s.out_time_s = v);
     }

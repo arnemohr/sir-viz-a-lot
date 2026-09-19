@@ -1710,6 +1710,25 @@ pub fn glossary_label(ui: &mut egui::Ui, term: GlossaryTerm) -> egui::Response {
     total_resp.expect("horizontal closure always runs once")
 }
 
+/// 007-T1.9 — attach the glossary tooltip to an *existing* response, without
+/// [`glossary_label`]'s standalone `?` marker. Row primitives
+/// (`ui::primitives::{slider_row, drag_row, modulator_row, ...}`) are too
+/// narrow for a second glyph, so the row's own label is the hover target;
+/// `term` is `None` for the common case of a row with no glossary entry, in
+/// which case this is a no-op passthrough.
+pub fn glossary_hover(resp: egui::Response, term: Option<GlossaryTerm>) -> egui::Response {
+    let Some(term) = term else {
+        return resp;
+    };
+    let e = entry(term);
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(280.0);
+        ui.strong(e.headline);
+        ui.add_space(4.0);
+        ui.small(e.body);
+    })
+}
+
 // ---------------------------------------------------------------------------
 // T3.22 — content-debt guard
 // ---------------------------------------------------------------------------

@@ -270,13 +270,29 @@ fn fit_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
 
     let mut next = focal;
     let mut changed = false;
-    if let Some(v) = primitives::slider_row(ui, "focal_x", "Focal X", focal[0], 0.0..=1.0, "", 0.5)
-    {
+    if let Some(v) = primitives::slider_row(
+        ui,
+        "focal_x",
+        "Focal X",
+        focal[0],
+        0.0..=1.0,
+        "",
+        Some(0.5),
+        Some(crate::windows::glossary::GlossaryTerm::FocalPoint),
+    ) {
         next[0] = v;
         changed = true;
     }
-    if let Some(v) = primitives::slider_row(ui, "focal_y", "Focal Y", focal[1], 0.0..=1.0, "", 0.5)
-    {
+    if let Some(v) = primitives::slider_row(
+        ui,
+        "focal_y",
+        "Focal Y",
+        focal[1],
+        0.0..=1.0,
+        "",
+        Some(0.5),
+        Some(crate::windows::glossary::GlossaryTerm::FocalPoint),
+    ) {
         next[1] = v;
         changed = true;
     }
@@ -302,40 +318,34 @@ fn blend_label(m: BlendMode) -> &'static str {
 
 fn blend_and_opacity_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
     let current = cx.project.layers[idx].blend_mode;
-    let mut staged: Option<BlendMode> = None;
-    ui.horizontal(|ui| {
-        ui.set_min_height(theme::ROW_H);
-        ui.label(egui::RichText::new("Blend").color(theme::TEXT_SECONDARY));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::ComboBox::from_id_salt(("rmap_blend", idx))
-                .selected_text(blend_label(current))
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        BlendMode::Normal,
-                        BlendMode::Add,
-                        BlendMode::Multiply,
-                        BlendMode::Screen,
-                    ] {
-                        if ui
-                            .selectable_label(current == mode, blend_label(mode))
-                            .clicked()
-                        {
-                            staged = Some(mode);
-                        }
-                    }
-                });
-        });
-    });
-    if let Some(new) = staged {
-        if new != current {
-            let m = cx.project.set_layer_blend_mode_mutation(idx, new);
-            cx.push_mutation(m);
-        }
+    if let Some(new) = primitives::combo_row(
+        ui,
+        "layer_blend",
+        "Blend",
+        current,
+        &[
+            (BlendMode::Normal, blend_label(BlendMode::Normal)),
+            (BlendMode::Add, blend_label(BlendMode::Add)),
+            (BlendMode::Multiply, blend_label(BlendMode::Multiply)),
+            (BlendMode::Screen, blend_label(BlendMode::Screen)),
+        ],
+        Some(crate::windows::glossary::GlossaryTerm::BlendMode),
+    ) {
+        let m = cx.project.set_layer_blend_mode_mutation(idx, new);
+        cx.push_mutation(m);
     }
 
     let opacity = cx.project.layers[idx].opacity;
-    if let Some(new) = primitives::slider_row(ui, "opacity", "Opacity", opacity, 0.0..=1.0, "", 1.0)
-    {
+    if let Some(new) = primitives::slider_row(
+        ui,
+        "opacity",
+        "Opacity",
+        opacity,
+        0.0..=1.0,
+        "",
+        Some(1.0),
+        Some(crate::windows::glossary::GlossaryTerm::Opacity),
+    ) {
         let m = cx.project.set_layer_opacity_mutation(idx, new);
         cx.push_mutation(m);
     }
@@ -388,7 +398,8 @@ fn fx_param_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
             cur,
             d.min..=d.max,
             "",
-            d.default,
+            Some(d.default),
+            None,
         ) else {
             continue;
         };
@@ -435,9 +446,16 @@ fn video_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         _ => return,
     };
 
-    if let Some(new) =
-        primitives::slider_row(ui, "vid_speed", "Speed", speed, 0.25..=4.0, "\u{00D7}", 1.0)
-    {
+    if let Some(new) = primitives::slider_row(
+        ui,
+        "vid_speed",
+        "Speed",
+        speed,
+        0.25..=4.0,
+        "\u{00D7}",
+        Some(1.0),
+        None,
+    ) {
         let m = cx.project.set_video_speed_mutation(idx, new);
         cx.push_mutation(m);
         cx.panel
@@ -486,7 +504,16 @@ fn video_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
     let mut new_in = clip_in;
     let mut new_out = clip_out;
     let mut touched = false;
-    if let Some(v) = primitives::drag_row(ui, "vid_in", "In", clip_in, 0.0..=3600.0, " s", 0.0) {
+    if let Some(v) = primitives::drag_row(
+        ui,
+        "vid_in",
+        "In",
+        clip_in,
+        0.0..=3600.0,
+        " s",
+        Some(0.0),
+        Some(crate::windows::glossary::GlossaryTerm::InOutPoints),
+    ) {
         new_in = v;
         touched = true;
     }

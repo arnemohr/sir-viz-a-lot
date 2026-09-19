@@ -122,9 +122,16 @@ fn summary_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
 
 fn feather_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
     let feather = cx.project.layers[idx].warp.mask_feather;
-    if let Some(new) =
-        primitives::slider_row(ui, "mask_feather", "Feather", feather, 0.0..=0.25, "", 0.02)
-    {
+    if let Some(new) = primitives::slider_row(
+        ui,
+        "mask_feather",
+        "Feather",
+        feather,
+        0.0..=0.25,
+        "",
+        Some(0.02),
+        Some(crate::windows::glossary::GlossaryTerm::MaskFeather),
+    ) {
         let m = cx.project.set_layer_mask_feather_mutation(idx, new);
         cx.push_mutation(m);
     }
@@ -412,7 +419,8 @@ mod graph {
                         feather,
                         0.0..=0.25,
                         "",
-                        0.02,
+                        Some(0.02),
+                        None,
                     ) {
                         let mut new_graph = graph.clone();
                         new_graph.set_feather(poly_id, new);
@@ -458,7 +466,8 @@ mod graph {
             threshold,
             0.0..=1.0,
             "",
-            0.5,
+            Some(0.5),
+            None,
         ) {
             let mut new_graph = graph.clone();
             new_graph.set_luma_key(id, new, softness);
@@ -474,7 +483,8 @@ mod graph {
             softness,
             0.0..=1.0,
             "",
-            0.1,
+            Some(0.1),
+            None,
         ) {
             let mut new_graph = graph.clone();
             new_graph.set_luma_key(id, threshold, new);
@@ -502,7 +512,8 @@ mod graph {
             hue,
             0.0..=360.0,
             "\u{00B0}",
-            120.0,
+            Some(120.0),
+            None,
         ) {
             let mut new_graph = graph.clone();
             new_graph.set_chroma_key(id, new, range, sat, softness);
@@ -518,7 +529,8 @@ mod graph {
             range,
             0.0..=180.0,
             "\u{00B0}",
-            30.0,
+            Some(30.0),
+            None,
         ) {
             let mut new_graph = graph.clone();
             new_graph.set_chroma_key(id, hue, new, sat, softness);
@@ -534,7 +546,8 @@ mod graph {
             sat,
             0.0..=1.0,
             "",
-            0.3,
+            Some(0.3),
+            None,
         ) {
             let mut new_graph = graph.clone();
             new_graph.set_chroma_key(id, hue, range, new, softness);
@@ -550,7 +563,8 @@ mod graph {
             softness,
             0.0..=1.0,
             "",
-            0.1,
+            Some(0.1),
+            None,
         ) {
             let mut new_graph = graph.clone();
             new_graph.set_chroma_key(id, hue, range, sat, new);

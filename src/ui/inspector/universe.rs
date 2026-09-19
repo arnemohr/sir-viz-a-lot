@@ -167,7 +167,8 @@ fn settings_rows(ui: &mut Ui, cx: &mut SectionCx, uid: u16, universe: &UniverseC
         f32::from(universe.rate_hz),
         1.0..=60.0,
         " Hz",
-        44.0,
+        Some(44.0),
+        None,
     ) {
         let new = UniverseConfig {
             rate_hz: v.round().clamp(1.0, 60.0) as u16,

@@ -99,6 +99,11 @@ pub enum MenuAction {
     Undo,
     Redo,
     OpenHelp,
+    /// 007-T1.9 — Help > Glossary…. T1.1 removed the toolbar `?` button (the
+    /// glossary is now surfaced as `?` hovers on rows and section headers),
+    /// but the full-reference window is still useful for a first read
+    /// through the vocabulary — this is its only remaining entry point.
+    ShowGlossary,
     ShowAbout,
     /// P7.7.4 — File > Load Calibration…
     LoadCalibration,
@@ -186,6 +191,11 @@ define_class!(
         #[unsafe(method(helpAction:))]
         fn help_action(&self, _sender: *mut AnyObject) {
             push(MenuAction::OpenHelp);
+        }
+
+        #[unsafe(method(glossaryAction:))]
+        fn glossary_action(&self, _sender: *mut AnyObject) {
+            push(MenuAction::ShowGlossary);
         }
 
         #[unsafe(method(aboutAction:))]
@@ -558,6 +568,18 @@ pub fn install_main_menu(mtm: MainThreadMarker) {
             help_submenu.addItem(&item);
         }
 
+        // Glossary… — 007-T1.9. No keyboard shortcut; this is a reference
+        // window, not a live-show action.
+        {
+            let item = NSMenuItem::new(mtm);
+            item.setTitle(&NSString::from_str("Glossary\u{2026}"));
+            unsafe {
+                item.setTarget(Some(target));
+                item.setAction(Some(sel!(glossaryAction:)));
+            }
+            help_submenu.addItem(&item);
+        }
+
         help_item.setSubmenu(Some(&help_submenu));
         menu_bar.addItem(&help_item);
     }
@@ -810,12 +832,14 @@ mod tests {
         );
     }
 
-    /// V31.4.4 acceptance: the Help submenu must contain exactly one item
-    /// ("rmap Help") with key equivalent "?".
+    /// V31.4.4 acceptance, extended by 007-T1.9: the Help submenu must
+    /// contain "rmap Help" (key equivalent "?") followed by "Glossary…" —
+    /// T1.1 removed the toolbar `?` button, so this menu item is the
+    /// glossary window's only remaining entry point.
     ///
     /// Skips gracefully when not on the main thread.
     #[test]
-    fn help_menu_has_one_item() {
+    fn help_menu_has_help_and_glossary_items() {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
@@ -845,8 +869,8 @@ mod tests {
 
         let item_count = help_submenu.numberOfItems();
         assert_eq!(
-            item_count, 1,
-            "Help submenu must have exactly 1 item, found {}",
+            item_count, 2,
+            "Help submenu must have exactly 2 items, found {}",
             item_count
         );
 
@@ -862,6 +886,15 @@ mod tests {
             item.keyEquivalent().to_string(),
             "?",
             "rmap Help must have key equivalent '?'"
+        );
+
+        let glossary_item = help_submenu
+            .itemAtIndex(1)
+            .expect("item 1 must exist in Help submenu");
+        assert_eq!(
+            glossary_item.title().to_string(),
+            "Glossary\u{2026}",
+            "Help submenu item 1 must be 'Glossary…'"
         );
     }
 

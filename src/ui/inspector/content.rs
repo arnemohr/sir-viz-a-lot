@@ -133,21 +133,14 @@ fn source_combo(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, current: &Fix
 }
 
 fn solid_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, rgb: [u8; 3]) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(theme::ROW_H);
-        ui.label(egui::RichText::new("Colour").color(theme::TEXT_SECONDARY));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut c = rgb;
-            if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() && c != rgb {
-                if let Some(m) = cx
-                    .project
-                    .set_fixture_content_mutation(id, FixtureContent::Solid { rgb: c })
-                {
-                    cx.push_mutation(m);
-                }
-            }
-        });
-    });
+    if let Some(c) = primitives::color_row(ui, "Colour", rgb, None) {
+        if let Some(m) = cx
+            .project
+            .set_fixture_content_mutation(id, FixtureContent::Solid { rgb: c })
+        {
+            cx.push_mutation(m);
+        }
+    }
 }
 
 fn effect_rows(
@@ -204,7 +197,8 @@ fn effect_rows(
                 cur,
                 d.min..=d.max,
                 d.unit,
-                d.default,
+                Some(d.default),
+                None,
             ) else {
                 continue;
             };

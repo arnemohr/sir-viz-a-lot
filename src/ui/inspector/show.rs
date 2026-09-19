@@ -69,7 +69,8 @@ fn master_rows(ui: &mut Ui, cx: &mut SectionCx) {
         cx.project.gamma,
         0.2..=4.0,
         "",
-        1.0,
+        Some(1.0),
+        Some(crate::windows::glossary::GlossaryTerm::Gamma),
     ) {
         let m = cx.project.set_gamma_mutation(v);
         cx.push_mutation(m);
@@ -81,7 +82,8 @@ fn master_rows(ui: &mut Ui, cx: &mut SectionCx) {
         cx.project.brightness,
         -1.0..=1.0,
         "",
-        0.0,
+        Some(0.0),
+        Some(crate::windows::glossary::GlossaryTerm::Brightness),
     ) {
         let m = cx.project.set_brightness_mutation(v);
         cx.push_mutation(m);
@@ -93,7 +95,8 @@ fn master_rows(ui: &mut Ui, cx: &mut SectionCx) {
         cx.project.contrast,
         0.0..=4.0,
         "",
-        1.0,
+        Some(1.0),
+        Some(crate::windows::glossary::GlossaryTerm::Contrast),
     ) {
         let m = cx.project.set_contrast_mutation(v);
         cx.push_mutation(m);
@@ -471,7 +474,8 @@ fn project_rows(ui: &mut Ui, cx: &mut SectionCx) {
         cx.project.crossfade_duration_s,
         0.0..=5.0,
         " s",
-        0.0,
+        Some(0.0),
+        Some(crate::windows::glossary::GlossaryTerm::Crossfade),
     ) {
         let m = cx.project.set_crossfade_duration_s_mutation(v);
         cx.push_mutation(m);
