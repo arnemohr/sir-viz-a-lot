@@ -34,6 +34,27 @@ pub fn pick_image_to_add() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// 007-T1.2 — pick an SVG file specifically, for the browser Layers
+/// section's `+ Add layer ▾ → SVG…` entry. `pick_image_to_add` also
+/// accepts SVG (kept for the `Image…` entry / drag-drop parity); this
+/// one exists so the SVG menu entry doesn't show PNGs/JPGs in the picker.
+pub fn pick_svg_to_add() -> Option<PathBuf> {
+    FileDialog::new()
+        .set_title("Add SVG")
+        .add_filter("SVG", &["svg"])
+        .pick_file()
+}
+
+/// 007-T1.2 — pick a video file for the browser Layers section's
+/// `+ Add layer ▾ → Video…` entry. Same extensions `layer_from_dropped_path`
+/// (`app.rs`) accepts for a dropped video file.
+pub fn pick_video_to_add() -> Option<PathBuf> {
+    FileDialog::new()
+        .set_title("Add video")
+        .add_filter("Video (MP4, MOV, M4V)", &["mp4", "mov", "m4v"])
+        .pick_file()
+}
+
 /// P1.3.4 — pick an image file to use as the `texture_overlay`
 /// treatment's overlay asset. Same supported extensions as
 /// `pick_image_to_add`; ships through the same rfd backend so the

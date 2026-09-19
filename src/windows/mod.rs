@@ -18,7 +18,6 @@ pub mod file_dialogs;
 pub mod glossary;
 pub mod inspector;
 pub mod launcher;
-pub mod layer_strip;
 // 004-T1.24 — Look chain section: unified per-layer effect chain UI.
 pub mod look_chain;
 // 004-T1.33 — once-per-machine onboarding toasts + UiFlags persistence.

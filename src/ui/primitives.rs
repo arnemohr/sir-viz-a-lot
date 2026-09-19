@@ -235,17 +235,25 @@ pub fn kbd(ui: &mut Ui, key: &str) -> egui::Response {
 // System-font glyphs only — spec §8 rules out an icon font. Each one is
 // chosen to be legible at 13 pt in the browser rows and the inspector header.
 
-/// Glyph for a layer, by kind. The operator's first question about a browser
-/// row is "what *is* this?" (006 §B2).
-#[allow(dead_code)] // the browser rows that draw it land in 007-T1.2
-pub fn layer_glyph(layer: &LayerConfig) -> &'static str {
-    match layer.kind {
+/// Glyph for a layer kind. The operator's first question about a browser row
+/// is "what *is* this?" (006 §B2). Shared by every section that lists layers
+/// (`ui/browser/layers.rs`, 007-T1.2) so the mapping lives in exactly one
+/// place.
+pub fn kind_glyph(kind: &LayerKind) -> &'static str {
+    match kind {
         LayerKind::Image { .. } => "\u{25A3}",   // ▣ framed square
         LayerKind::Video { .. } => "\u{25B6}",   // ▶
         LayerKind::Svg { .. } => "\u{2726}",     // ✦
         LayerKind::FxLayer { .. } => "\u{25C8}", // ◈
         LayerKind::Ndi { .. } => "\u{25CE}",     // ◎
     }
+}
+
+/// Convenience wrapper over [`kind_glyph`] for callers that already have a
+/// [`LayerConfig`] in hand.
+#[allow(dead_code)] // no caller needs the LayerConfig-based form yet; kept for parity with kind_glyph
+pub fn layer_glyph(layer: &LayerConfig) -> &'static str {
+    kind_glyph(&layer.kind)
 }
 
 /// Glyph for whatever the inspector header is describing.

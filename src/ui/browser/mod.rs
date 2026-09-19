@@ -14,6 +14,7 @@
 //! the tree always shows everything. A section that has nothing to list shows
 //! an empty state whose copy names the next action (spec §8).
 
+pub mod layers;
 pub mod legacy;
 pub mod registry;
 

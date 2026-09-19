@@ -12,6 +12,7 @@
 ///
 /// Short so hover feedback is snappy; long enough to not feel like a
 /// hard cut when the pointer drifts into a control.
+#[allow(dead_code)] // its only user, windows/layer_strip.rs, was deleted in 007-T1.2
 pub const HOVER_FADE_MS: f32 = 120.0;
 
 /// Duration (ms) for drag-ease animations (e.g. thumbnail scale during drag).

@@ -55,7 +55,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   V/W/M/R ┃ BPM · Tap · Quantize · Cue n/N ┃ output chips ┃ Perform ▶`; no panel toggles;
   never wraps (transport group collapses to a menu below 1100 pt). Mode pills write
   `EditMode`. Accept: driven capture at 1280 and 1800 pt shows one row.
-- [ ] **007-T1.2 (S)** Browser replaces `layer_strip.rs`: `ui/browser/layers.rs` — kind glyph,
+- [x] **007-T1.2 (S)** Browser replaces `layer_strip.rs`: `ui/browser/layers.rs` — kind glyph,
   `display_name()`, double-click inline rename (→ `Mutation::SetLayerName`, new), drag
   reorder (→ existing reorder mutation), hover-revealed eye/S/M, selected row accent bar,
   `+ Add layer ▾`. Accept: rename/undo round-trip test; strip file deleted.
