@@ -12,8 +12,6 @@
 //! against empty-body arms (content debt).  It must be kept in sync with the
 //! variant list — that's intentional: updating it is the "pay the tax" moment
 //! that ensures copy lands alongside code.
-//!
-//! This module is `#[cfg(feature = "v3")]`-only; see `src/windows/mod.rs`.
 
 use crate::windows::theme;
 

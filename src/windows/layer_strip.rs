@@ -28,7 +28,6 @@ use std::hash::{Hash, Hasher};
 
 use egui::{Color32, Stroke, Ui};
 
-#[cfg(feature = "v3")]
 use crate::windows::anim;
 use crate::windows::theme;
 

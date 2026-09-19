@@ -1377,8 +1377,8 @@ fn make_circular_sdf(device: &wgpu::Device, queue: &wgpu::Queue, size: u32) -> w
 /// Render `mask_constrained_drift` (N=64, given `seed`, `clock_secs=5.0`) into
 /// a `W×H` offscreen target and return the packed RGBA8 pixel buffer.
 ///
-/// Rebuilds the full compute + render pipeline in-test (no `lib.rs` access
-/// without the `v3` feature) following the same pattern as `warp_pass_golden`.
+/// Rebuilds the full compute + render pipeline in-test, following the same
+/// pattern as `warp_pass_golden`.
 /// The shader sources are loaded via `include_str!`; `sdf_helper.wgsl` is
 /// prepended to both the compute and vertex shaders exactly as the production
 /// `FxComputePipeline` does.

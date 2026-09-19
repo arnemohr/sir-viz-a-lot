@@ -556,7 +556,6 @@ fn show_lighting_section(ui: &mut Ui, project: &mut Project, st: &mut ControlPan
         }
 
         // Emit accumulated mutations after the loop.
-        #[cfg(feature = "v3")]
         st.pending_mutations.extend(pending);
     }
 
@@ -565,7 +564,6 @@ fn show_lighting_section(ui: &mut Ui, project: &mut Project, st: &mut ControlPan
     // --- "+ Add fixture group" button ---
     if ui.button("+ Add fixture group").clicked() {
         let group = FixtureGroup::new_default();
-        #[cfg(feature = "v3")]
         st.pending_mutations
             .push(Mutation::AddFixtureGroup { group });
     }

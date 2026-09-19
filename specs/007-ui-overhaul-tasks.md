@@ -8,7 +8,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 
 ## Wave 0 — Foundations (sequential; everything depends on these)
 
-- [ ] **007-T0.1 (O)** Remove the v2 UI and the `v3` cargo feature. Delete every
+- [x] **007-T0.1 (O)** Remove the v2 UI and the `v3` cargo feature. Delete every
   `#[cfg(not(feature = "v3"))]` branch (53 sites) and drop every `#[cfg(feature = "v3")]`
   / `cfg_attr(feature = "v3", …)` guard (410 sites) so the v3 path is unconditional.
   Remove `v3` from `Cargo.toml` `[features]` + `default`; update CLAUDE.md, README

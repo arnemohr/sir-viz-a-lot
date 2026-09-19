@@ -21,9 +21,7 @@ use egui::Pos2;
 
 use crate::effects::Effect;
 use crate::modulators::Modulator;
-#[cfg_attr(not(feature = "v3"), allow(unused_imports))]
 use crate::project::schema::{LayerConfig, Project, WarpMesh};
-#[cfg_attr(not(feature = "v3"), allow(unused_imports))]
 use crate::windows::theme::{
     ACCENT, ACCENT_DIM, HANDLE_ACTIVE, HANDLE_DEFAULT, HANDLE_OUTLINE, LAYER_PALETTE, MASK_EDGE,
     MESH_LINE, TEXT_SECONDARY,
@@ -45,12 +43,10 @@ const MASK_HANDLE_DRAW_PX: f32 = 5.5;
 /// `MASK_HANDLE_HIT_PX` — Fitts's law on a HiDPI display. Stays well
 /// under `WARP_SNAP_RADIUS_PX` so the magnetic-corner snap behaviour
 /// at drag-end is unaffected.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 const WARP_HANDLE_HIT_PX: f32 = 16.0;
 /// Painted radius for warp grid handles. Slightly larger than the
 /// mask-handle radius so the grippable target reads as a handle, not
 /// a decoration.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 const WARP_HANDLE_DRAW_PX: f32 = 7.0;
 /// Distance to a mask edge that counts as "double-click on this edge"
 /// for the insert-vertex gesture (M11).
@@ -58,17 +54,14 @@ const MASK_EDGE_HIT_PX: f32 = 7.0;
 /// 003-T3.10 — pixel radius (in canvas-screen space) for the warp-
 /// corner snap to one of the four framebuffer corners. Holding Shift
 /// at drag-end bypasses the snap.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 const WARP_SNAP_RADIUS_PX: f32 = 10.0;
 /// The four framebuffer corners a warp grid vertex can snap to.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 const FRAMEBUFFER_CORNERS: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
 
 /// 003-T3.10 — return the closest framebuffer corner if `pos` is
 /// within `WARP_SNAP_RADIUS_PX` (measured in screen pixels). `None`
 /// otherwise. Used by the drag-end branch to decide whether to snap
 /// the corner to integer coordinates.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 pub fn snap_corner_target(pos: [f32; 2], preview_rect: egui::Rect) -> Option<[f32; 2]> {
     let r2 = WARP_SNAP_RADIUS_PX * WARP_SNAP_RADIUS_PX;
     let mut best: Option<(f32, [f32; 2])> = None;
@@ -134,17 +127,16 @@ pub enum DragKind {
         start_rotate_deg: f32,
         mode: DragMode,
         /// 003-T3.29 — pre-drag warp snapshot, captured at drag_started
-        /// for v3's `ResetLayerWarpMesh` Reverse storage (rule 3 — full
+        /// for the `ResetLayerWarpMesh` Reverse storage (rule 3 — full
         /// `WarpMesh` snapshot). Under v5 the warp IS the layer's
         /// placement, so Layer-mode Translate / Scale / Rotate drags
         /// transform the warp grid (and emit a warp mutation at
         /// drag-stop) instead of writing to `Effect::Transform`.
         ///
-        /// Replaces the v3-original `effects_snapshot` field — Layer-
+        /// Replaces the original `effects_snapshot` field — Layer-
         /// mode drag no longer touches `Effect::Transform`. Modulator
         /// pickers and the Effects panel continue to mutate the
         /// effects chain through their own paths.
-        #[cfg(feature = "v3")]
         start_warp: WarpMesh,
     },
     /// Mask polygon vertex move (M11). Captures the original normalized
@@ -200,10 +192,10 @@ pub struct SceneEditorState {
     pub drag: Option<DragSession>,
     pub mode: EditMode,
     /// Last mode rendered — used by [`mode_banner`] to drive the cross-fade
-    /// animation when the mode changes. Read by the v3 banner-render path
+    /// animation when the mode changes. Read by the banner-render path
     /// (T4.15 follow-up); the field stays in the struct because
-    /// `SceneEditorState` is constructed from the v3 launcher and the
-    /// v3 banner reads it transitively. Allow dead_code under
+    /// `SceneEditorState` is constructed by the launcher and the
+    /// banner reads it transitively. Allow dead_code under
     /// `--all-features` until the read site is wired.
     #[allow(dead_code)]
     pub previous_mode: Option<EditMode>,
@@ -287,7 +279,6 @@ where
 /// 003-T3.29 — centroid (mean position) of all warp grid points.
 /// Used as the pivot for Scale / Rotate drags so the quad scales and
 /// rotates "in place" rather than relative to the canvas origin.
-#[cfg(feature = "v3")]
 fn warp_grid_centroid(grid: &[Vec<[f32; 2]>]) -> [f32; 2] {
     let mut n = 0u32;
     let mut sx = 0.0f32;
@@ -309,7 +300,6 @@ fn warp_grid_centroid(grid: &[Vec<[f32; 2]>]) -> [f32; 2] {
 /// 003-T3.29 — bit-exact grid comparison used by the drag-stop path
 /// to skip the mutation entirely on a zero-delta drag (operator
 /// clicked without moving — no work to undo).
-#[cfg(feature = "v3")]
 fn grids_byte_equal(a: &[Vec<[f32; 2]>], b: &[Vec<[f32; 2]>]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -329,7 +319,6 @@ fn grids_byte_equal(a: &[Vec<[f32; 2]>], b: &[Vec<[f32; 2]>]) -> bool {
 
 /// 003-T3.29 — return a translated copy of `grid`. Each point shifts
 /// by `(dx, dy)` in projector [0, 1]² space.
-#[cfg(feature = "v3")]
 fn translated_grid(grid: &[Vec<[f32; 2]>], dx: f32, dy: f32) -> Vec<Vec<[f32; 2]>> {
     grid.iter()
         .map(|row| row.iter().map(|p| [p[0] + dx, p[1] + dy]).collect())
@@ -339,7 +328,6 @@ fn translated_grid(grid: &[Vec<[f32; 2]>], dx: f32, dy: f32) -> Vec<Vec<[f32; 2]
 /// 003-T3.29 — return a copy of `grid` scaled about its centroid by
 /// `factor`. `factor < 1` shrinks; `factor > 1` enlarges. The centroid
 /// is unchanged.
-#[cfg(feature = "v3")]
 fn scaled_grid(grid: &[Vec<[f32; 2]>], factor: f32) -> Vec<Vec<[f32; 2]>> {
     let [cx, cy] = warp_grid_centroid(grid);
     grid.iter()
@@ -354,7 +342,6 @@ fn scaled_grid(grid: &[Vec<[f32; 2]>], factor: f32) -> Vec<Vec<[f32; 2]>> {
 /// 003-T3.29 — return a copy of `grid` rotated about its centroid by
 /// `theta_rad`. Positive theta rotates clockwise in the canvas
 /// y-down coordinate system (matches egui's mouse delta convention).
-#[cfg(feature = "v3")]
 fn rotated_grid(grid: &[Vec<[f32; 2]>], theta_rad: f32) -> Vec<Vec<[f32; 2]>> {
     let [cx, cy] = warp_grid_centroid(grid);
     let (s, c) = theta_rad.sin_cos();
@@ -516,7 +503,6 @@ pub fn hit_mask_edge(
 /// vertex within `WARP_HANDLE_HIT_PX`. Caller should only invoke when
 /// `EditMode::Warp` is active and a layer is selected — this is the
 /// per-layer-clarity contract from T3.5's spec.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 pub fn hit_warp_corner(
     project: &Project,
     layer_idx: usize,
@@ -575,15 +561,14 @@ pub fn screen_to_normalized(pos: Pos2, preview_rect: egui::Rect) -> Option<[f32;
 ///   start a `DragSession` snapshot.
 /// - Drag while a layer is selected: set `transform.translate` =
 ///   `start_translate + (cursor_delta_normalized)`.
-/// - Mouse-up: clear `drag` (selection persists). Under v3, emits a
+/// - Mouse-up: clear `drag` (selection persists). Emits a
 ///   `Mutation::SetLayerEffects` for Translate drags covering the full
 ///   cumulative delta (T-003-T1.24).
 /// - Click outside any layer: clear selection.
 ///
-/// Returns `Some(Mutation)` under v3 when a translate drag ends and a
+/// Returns `Some(Mutation)` when a translate drag ends and a
 /// mutation should be pushed to the undo stack. Returns `None` in all
 /// other cases; in v2 builds (no undo machinery) always returns `None`.
-#[cfg(feature = "v3")]
 pub fn handle_scene_input(
     response: &egui::Response,
     project: &mut Project,
@@ -717,7 +702,6 @@ pub fn handle_scene_input(
                     } else {
                         DragMode::Translate
                     };
-                    #[cfg(feature = "v3")]
                     let start_warp = project.layers[idx].warp.clone();
                     scene.selected = Some(Selection::Layer(idx));
                     scene.drag = Some(DragSession {
@@ -727,7 +711,6 @@ pub fn handle_scene_input(
                             start_scale: scale,
                             start_rotate_deg: rotate,
                             mode,
-                            #[cfg(feature = "v3")]
                             start_warp,
                         },
                     });
@@ -748,13 +731,12 @@ pub fn handle_scene_input(
                     start_scale,
                     start_rotate_deg,
                     mode,
-                    #[cfg(feature = "v3")]
                     start_warp,
                     ..
                 } => {
                     if let Some(Selection::Layer(idx)) = scene.selected {
                         if let Some(layer) = project.layers.get_mut(idx) {
-                            // 003-T3.29 — under v3 the warp IS the layer's
+                            // 003-T3.29 — the warp IS the layer's
                             // placement; Layer-mode drags transform the warp
                             // grid (about the quad's centroid for Scale /
                             // Rotate) rather than mutating Effect::Transform.
@@ -762,7 +744,6 @@ pub fn handle_scene_input(
                             // at drag-start) so the cumulative transform is
                             // re-applied each frame from a stable origin —
                             // not delta-on-current, which would compound.
-                            #[cfg(feature = "v3")]
                             {
                                 let _ = (start_translate, start_scale, start_rotate_deg);
                                 let new_grid = match mode {
@@ -784,32 +765,6 @@ pub fn handle_scene_input(
                                     }
                                 };
                                 layer.warp.grid = new_grid;
-                            }
-                            // v2 path preserved: writes Effect::Transform
-                            // through the legacy helper. v2 has no undo.
-                            #[cfg(not(feature = "v3"))]
-                            match mode {
-                                DragMode::Translate => {
-                                    let new_t = [start_translate[0] + dx, start_translate[1] + dy];
-                                    mutate_transform_effect(layer, |t, _r, _sx, _sy| {
-                                        *t = new_t;
-                                    });
-                                }
-                                DragMode::Scale => {
-                                    let factor = (1.0 + (dx + dy)).max(0.05);
-                                    let new_sx = start_scale[0] * factor;
-                                    let new_sy = start_scale[1] * factor;
-                                    mutate_transform_effect(layer, |_t, _r, sx, sy| {
-                                        *sx = Modulator::Static(new_sx);
-                                        *sy = Modulator::Static(new_sy);
-                                    });
-                                }
-                                DragMode::Rotate => {
-                                    let new_rot = start_rotate_deg + dx * 360.0;
-                                    mutate_transform_effect(layer, |_t, r, _sx, _sy| {
-                                        *r = Modulator::Static(new_rot);
-                                    });
-                                }
                             }
                         }
                     }
@@ -865,7 +820,6 @@ pub fn handle_scene_input(
         // paths, so the canonical effects-Vec Reverse test in
         // command.rs (`effects_vec_reverse_no_stray_transform`) stays
         // load-bearing — just exercises a different code path.
-        #[cfg(feature = "v3")]
         if let Some(drag) = scene.drag.as_ref() {
             match &drag.kind {
                 DragKind::LayerTransform {
@@ -984,124 +938,6 @@ pub fn handle_scene_input(
     emitted
 }
 
-/// v2 version of `handle_scene_input` — same drag mechanics, no Mutation
-/// emission (no undo machinery in v2). Returns `()`.
-#[cfg(not(feature = "v3"))]
-pub fn handle_scene_input(
-    response: &egui::Response,
-    project: &mut Project,
-    scene: &mut SceneEditorState,
-    preview_rect: egui::Rect,
-    pointer: Option<Pos2>,
-    modifiers: egui::Modifiers,
-) {
-    if response.drag_started() {
-        if let Some(pos) = pointer {
-            scene.drag = None;
-            if let Some((w_idx, v_idx)) = hit_mask_vertex(project, pos, preview_rect) {
-                let start_pos = project.layers[w_idx].warp.mask_polygon[v_idx];
-                scene.mode = EditMode::Mask;
-                scene.selected = Some(Selection::MaskVertex {
-                    warp: w_idx,
-                    idx: v_idx,
-                });
-                scene.drag = Some(DragSession {
-                    start_screen: pos,
-                    kind: DragKind::MaskVertex {
-                        warp: w_idx,
-                        idx: v_idx,
-                        start_pos,
-                    },
-                });
-            } else if let Some(idx) = hit_layer(project, pos, preview_rect) {
-                let (translate, scale, rotate) = effective_static_transform(&project.layers[idx]);
-                let mode = if modifiers.shift {
-                    DragMode::Scale
-                } else if modifiers.alt {
-                    DragMode::Rotate
-                } else {
-                    DragMode::Translate
-                };
-                scene.selected = Some(Selection::Layer(idx));
-                scene.drag = Some(DragSession {
-                    start_screen: pos,
-                    kind: DragKind::LayerTransform {
-                        start_translate: translate,
-                        start_scale: scale,
-                        start_rotate_deg: rotate,
-                        mode,
-                    },
-                });
-            } else {
-                scene.selected = None;
-            }
-        }
-    }
-
-    if response.dragged() {
-        if let (Some(pos), Some(drag)) = (pointer, scene.drag.as_ref()) {
-            let dx = (pos.x - drag.start_screen.x) / preview_rect.width().max(1.0);
-            let dy = (pos.y - drag.start_screen.y) / preview_rect.height().max(1.0);
-            match &drag.kind {
-                DragKind::LayerTransform {
-                    start_translate,
-                    start_scale,
-                    start_rotate_deg,
-                    mode,
-                } => {
-                    if let Some(Selection::Layer(idx)) = scene.selected {
-                        if let Some(layer) = project.layers.get_mut(idx) {
-                            match mode {
-                                DragMode::Translate => {
-                                    let new_t = [start_translate[0] + dx, start_translate[1] + dy];
-                                    mutate_transform_effect(layer, |t, _r, _sx, _sy| {
-                                        *t = new_t;
-                                    });
-                                }
-                                DragMode::Scale => {
-                                    let factor = (1.0 + (dx + dy)).max(0.05);
-                                    let new_sx = start_scale[0] * factor;
-                                    let new_sy = start_scale[1] * factor;
-                                    mutate_transform_effect(layer, |_t, _r, sx, sy| {
-                                        *sx = Modulator::Static(new_sx);
-                                        *sy = Modulator::Static(new_sy);
-                                    });
-                                }
-                                DragMode::Rotate => {
-                                    let new_rot = start_rotate_deg + dx * 360.0;
-                                    mutate_transform_effect(layer, |_t, r, _sx, _sy| {
-                                        *r = Modulator::Static(new_rot);
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-                DragKind::MaskVertex {
-                    warp,
-                    idx,
-                    start_pos,
-                } => {
-                    if let Some(layer) = project.layers.get_mut(*warp) {
-                        if let Some(p) = layer.warp.mask_polygon.get_mut(*idx) {
-                            p[0] = (start_pos[0] + dx).clamp(0.0, 1.0);
-                            p[1] = (start_pos[1] + dy).clamp(0.0, 1.0);
-                        }
-                    }
-                }
-                // 003-T3.5 — corner drag is v3-only (gated by EditMode);
-                // v2 has no entry path so the variant is unreachable
-                // here, but the match must stay exhaustive.
-                DragKind::WarpCorner { .. } => {}
-            }
-        }
-    }
-
-    if response.drag_stopped() {
-        scene.drag = None;
-    }
-}
-
 // ── T3.8 / T3.9 ─────────────────────────────────────────────────────────────
 
 /// 003-T3.8 — pure text helper for the mode banner. Extracted so it is
@@ -1110,10 +946,6 @@ pub fn handle_scene_input(
 /// `has_layer_selected` is `true` when any `Selection` variant is set
 /// (every variant carries a layer index, so `is_some()` is the correct
 /// test — see `paint_warp_grid_overlay`'s gate logic).
-///
-/// v3-only: v2 builds have no `EditMode`, so this helper is gated below
-/// the `mode_banner` fn itself.
-#[cfg(feature = "v3")]
 pub fn mode_banner_copy(mode: EditMode, has_layer_selected: bool) -> &'static str {
     match mode {
         EditMode::Layer => "Drag to move. Shift-drag to scale. Alt-drag to rotate.",
@@ -1147,7 +979,6 @@ pub fn mode_banner_copy(mode: EditMode, has_layer_selected: bool) -> &'static st
 /// to show in the mode banner.
 ///
 /// P4.7.1: hints are static copy, not runtime feature detection.
-#[cfg(feature = "v3")]
 pub struct HintContext {
     /// Current edit mode.
     pub mode: EditMode,
@@ -1169,7 +1000,6 @@ pub struct HintContext {
 /// - Mask mode + no mask → "Fluid sim — Phase 2 preset in the FX layer menu"
 /// - Scene Wizard (TemplateSelect step) → "AI scene generation — not planned
 ///   (pick a template instead)"
-#[cfg(feature = "v3")]
 pub fn capability_hint(ctx: &HintContext) -> Option<&'static str> {
     if ctx.in_wizard {
         return Some("AI scene generation — not planned (pick a template instead)");
@@ -1186,25 +1016,21 @@ pub fn capability_hint(ctx: &HintContext) -> Option<&'static str> {
 /// Renders a single low-contrast label with guidance text that varies by
 /// `scene.mode`. T4.15: fades the text in over `TRANSITION_MS` when the mode
 /// changes. No border; small font; grey text so it doesn't compete with the
-/// canvas content. v3-only — v2 has its own static instruction label in
-/// `show_scene_tab`.
+/// canvas content.
 ///
 /// P4.7.1: also renders a capability-availability hint below the primary copy
 /// when the current context matches one of the hint conditions.
-#[cfg(feature = "v3")]
 pub fn mode_banner(ui: &mut egui::Ui, scene: &mut SceneEditorState) {
     mode_banner_with_hint(ui, scene, false);
 }
 
 /// Extended variant called from the `SceneWizard` context where `in_wizard`
 /// is `true`. Wired from `handle_wizard_window_event` in P4.3.1.
-#[cfg(feature = "v3")]
 #[allow(dead_code)] // wired by wizard rendering in app.rs
 pub fn mode_banner_wizard(ui: &mut egui::Ui, scene: &mut SceneEditorState) {
     mode_banner_with_hint(ui, scene, true);
 }
 
-#[cfg(feature = "v3")]
 fn mode_banner_with_hint(ui: &mut egui::Ui, scene: &mut SceneEditorState, in_wizard: bool) {
     use crate::windows::anim::{TRANSITION_MS, animate_bool_to};
 
@@ -1237,7 +1063,6 @@ fn mode_banner_with_hint(ui: &mut egui::Ui, scene: &mut SceneEditorState, in_wiz
 
 /// 003-T3.9 — map the current `EditMode` to the cursor icon that reflects
 /// the user's pending action. Pure helper — easy to test without a GPU.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 pub fn cursor_for_mode(mode: EditMode) -> egui::CursorIcon {
     match mode {
         EditMode::Layer => egui::CursorIcon::Default,
@@ -1329,7 +1154,6 @@ pub fn paint_layer_outlines(
 /// Caller wires this **only** when `scene.mode == EditMode::Warp`
 /// and `scene.selected` is `Selection::Layer(idx)` or
 /// `Selection::WarpCorner { warp: idx, .. }`.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 pub fn paint_warp_grid_overlay(
     project: &Project,
     layer_idx: usize,
@@ -1391,7 +1215,6 @@ pub fn paint_warp_grid_overlay(
 /// framebuffer corner while a warp-corner drag is live and the
 /// dragged corner is within `WARP_SNAP_RADIUS_PX` of one of them. A
 /// no-op when the drag isn't a `WarpCorner` or no corner is in range.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 pub fn paint_warp_snap_indicator(
     project: &Project,
     scene: &SceneEditorState,
@@ -1612,7 +1435,6 @@ mod tests {
     // --- 003-T3.8: mode_banner_copy tests ---
 
     /// Warp mode with no layer selected must return "Select a layer first."
-    #[cfg(feature = "v3")]
     #[test]
     fn mode_banner_copy_warp_no_layer_returns_select_first() {
         assert_eq!(
@@ -1623,7 +1445,6 @@ mod tests {
 
     /// Warp mode with a layer selected must return the drag instruction.
     /// 003-T3.29 — copy updated for the warp-as-placement model.
-    #[cfg(feature = "v3")]
     #[test]
     fn mode_banner_copy_warp_with_layer_returns_drag_instruction() {
         assert_eq!(
@@ -1633,7 +1454,6 @@ mod tests {
     }
 
     /// Mask mode with no layer selected must also return "Select a layer first."
-    #[cfg(feature = "v3")]
     #[test]
     fn mode_banner_copy_mask_no_layer_returns_select_first() {
         assert_eq!(
@@ -1645,7 +1465,6 @@ mod tests {
     // --- P4.7.1: capability_hint tests ---
 
     /// In wizard: hint mentions "AI scene generation".
-    #[cfg(feature = "v3")]
     #[test]
     fn capability_hint_in_wizard_returns_ai_hint() {
         let ctx = super::HintContext {
@@ -1662,7 +1481,6 @@ mod tests {
     }
 
     /// Mask mode + mask selected → "Bezier handles" hint.
-    #[cfg(feature = "v3")]
     #[test]
     fn capability_hint_mask_with_selection_returns_bezier() {
         let ctx = super::HintContext {
@@ -1679,7 +1497,6 @@ mod tests {
     }
 
     /// Mask mode + no mask → "Fluid sim" hint.
-    #[cfg(feature = "v3")]
     #[test]
     fn capability_hint_mask_no_selection_returns_fluid_sim() {
         let ctx = super::HintContext {
@@ -1699,7 +1516,6 @@ mod tests {
     }
 
     /// Default Editing mode with no selection → no hint.
-    #[cfg(feature = "v3")]
     #[test]
     fn capability_hint_layer_mode_no_hint() {
         let ctx = super::HintContext {
@@ -1856,7 +1672,6 @@ mod tests {
     // 003-T3.29 — Layer-mode drag math now operates on the warp grid.
     // Centroid + translate + scale + rotate helpers each get a tight
     // unit test so the math is pinned independent of the egui layer.
-    #[cfg(feature = "v3")]
     fn placement_grid() -> Vec<Vec<[f32; 2]>> {
         vec![
             vec![[0.25, 0.25], [0.75, 0.25]],
@@ -1864,12 +1679,10 @@ mod tests {
         ]
     }
 
-    #[cfg(feature = "v3")]
     fn approx2(a: [f32; 2], b: [f32; 2]) -> bool {
         (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5
     }
 
-    #[cfg(feature = "v3")]
     #[test]
     fn warp_grid_centroid_of_default_placement_is_screen_center() {
         let g = placement_grid();
@@ -1877,7 +1690,6 @@ mod tests {
         assert!(approx2(c, [0.5, 0.5]));
     }
 
-    #[cfg(feature = "v3")]
     #[test]
     fn translated_grid_shifts_every_point() {
         let g = placement_grid();
@@ -1888,7 +1700,6 @@ mod tests {
 
     /// Scale × 2 about (0.5, 0.5) sends (0.25, 0.25) → (0.0, 0.0)
     /// and (0.75, 0.75) → (1.0, 1.0). Centroid unchanged.
-    #[cfg(feature = "v3")]
     #[test]
     fn scaled_grid_doubles_about_centroid() {
         let g = placement_grid();
@@ -1902,7 +1713,6 @@ mod tests {
     /// 90° rotation about the centroid swaps the corners cyclically.
     /// In y-down screen space, +90° sends top-left (0.25, 0.25) →
     /// top-right (0.75, 0.25) → bottom-right (0.75, 0.75) → ...
-    #[cfg(feature = "v3")]
     #[test]
     fn rotated_grid_quarter_turn_cycles_corners() {
         let g = placement_grid();
@@ -1918,7 +1728,6 @@ mod tests {
 
     /// 003-T3.29 — zero-delta drag is a byte-equal grid; the drag-stop
     /// path uses `grids_byte_equal` to skip emitting a no-op mutation.
-    #[cfg(feature = "v3")]
     #[test]
     fn grids_byte_equal_skips_zero_delta_drags() {
         let a = placement_grid();

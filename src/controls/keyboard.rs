@@ -56,11 +56,8 @@ impl KeyboardSource {
             // when a cue is armed (dual role). Dedicated CueGo variant emitted
             // here is an alternative; the apply_command arm for TapTempo already
             // checks transport.armed_cue and converts to CueGo when armed.
-            #[cfg(feature = "v3")]
             PhysicalKey::Code(KeyCode::ArrowRight) => Some(Command::CueArmNext),
-            #[cfg(feature = "v3")]
             PhysicalKey::Code(KeyCode::ArrowLeft) => Some(Command::CueArmPrev),
-            #[cfg(feature = "v3")]
             PhysicalKey::Code(KeyCode::Backspace) => Some(Command::CueBackStep),
             _ => None,
         };

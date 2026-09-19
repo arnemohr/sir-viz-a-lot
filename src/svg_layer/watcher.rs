@@ -180,9 +180,8 @@ mod tests {
     /// It's a tripwire: any future code that pushes a `Mutation` from
     /// the hot-reload path would have to also touch this test.
     ///
-    /// Per spec verification: `cargo test --features v3
+    /// Per spec verification: `cargo test
     /// hot_reload_excluded_from_undo`.
-    #[cfg(feature = "v3")]
     #[test]
     fn hot_reload_excluded_from_undo() {
         use crate::project::undo::UndoStack;

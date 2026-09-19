@@ -1,4 +1,4 @@
-//! 003-T3.4: top-of-canvas toolbar rendered under `--features v3`.
+//! 003-T3.4: top-of-canvas toolbar.
 //!
 //! Left side: project-name placeholder + Undo / Redo buttons (disabled when
 //! stacks are empty). Right side: Warp toggle (flips `EditMode` between Layer
@@ -99,7 +99,6 @@ pub fn show(
         //     a tap registers, so a single Space-press is visibly
         //     received even before the second tap (which is what
         //     actually changes the inferred BPM).
-        #[cfg(feature = "v3")]
         {
             use std::time::Duration;
             ui.add_space(12.0);
@@ -198,7 +197,6 @@ pub fn show(
         }
 
         // --- P6.6.1: Transport HUD — current cue name + index ---
-        #[cfg(feature = "v3")]
         if let Some(transport) = inputs.transport.as_ref() {
             ui.add_space(12.0);
             ui.separator();
@@ -279,7 +277,6 @@ pub fn show(
             // the far right. Clicking focuses the preview window (if open)
             // or opens it (if closed). Placeholder rect keeps layout stable
             // while the texture is unregistered (init gap / post-resize).
-            #[cfg(feature = "v3")]
             {
                 const THUMB_H: f32 = 56.0;
                 let (tw, th) = thumbnail_size(inputs.output_size, THUMB_H);
@@ -311,7 +308,6 @@ pub fn show(
             // Only available while in Editing (not GoLive) — wizarding from GoLive
             // is undefined. The button is absent in GoLive mode so the operator
             // isn't confused by a disabled button that doesn't explain itself.
-            #[cfg(feature = "v3")]
             if !inputs.is_go_live {
                 if ui.button("New scene…").clicked() {
                     action = Some(ControlPanelAction::RequestEnterSceneWizard);
@@ -329,7 +325,6 @@ pub fn show(
             // and an adjacent caret opens a menu with the "Lead only"
             // alternative for operators who want Follow to stay windowed as
             // a cueing surface.
-            #[cfg(feature = "v3")]
             {
                 use crate::controls::GoLiveTarget;
                 if inputs.is_go_live {
@@ -361,7 +356,6 @@ pub fn show(
                 }
             }
             // 003-T4.16a: Preview button. Opens / closes the child preview window.
-            #[cfg(feature = "v3")]
             {
                 let preview_label = if inputs.has_preview {
                     "Close preview"
@@ -375,11 +369,6 @@ pub fn show(
                         action = Some(ControlPanelAction::RequestOpenPreview);
                     }
                 }
-            }
-            // Non-v3 stub preserved so v2 builds continue to compile.
-            #[cfg(not(feature = "v3"))]
-            {
-                let _ = ui.button("Go live");
             }
             ui.add_space(8.0);
 
@@ -396,7 +385,6 @@ pub fn show(
             // this is open (mutual exclusion avoids duplicate egui IDs and
             // matches the spec's mode-pill semantic). Always shown — the
             // schema invariant guarantees `output_targets.len() >= 1`.
-            #[cfg(feature = "v3")]
             {
                 ui.toggle_value(&mut st.output_panel_open, "Output");
                 ui.add_space(8.0);
@@ -411,7 +399,6 @@ pub fn show(
             // 003-T5.12 — Glossary + Help buttons.
             // Glossary toggles the in-app term window; "?" opens the README
             // in the default browser via `std::process::Command`.
-            #[cfg(feature = "v3")]
             {
                 ui.add_space(4.0);
                 ui.toggle_value(&mut st.glossary_open, "Glossary");

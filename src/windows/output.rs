@@ -22,7 +22,6 @@ use crate::render::RenderError;
 /// preview displays the actual scene contents at the configured size.
 ///
 /// Sleep assertion: NOT held during preview mode. Only `GoLive` holds it.
-#[cfg(feature = "v3")]
 pub struct PreviewWindow {
     pub window: Arc<Window>,
     pub surface: wgpu::Surface<'static>,
@@ -36,7 +35,6 @@ pub struct PreviewWindow {
     blit_sampler: wgpu::Sampler,
 }
 
-#[cfg(feature = "v3")]
 impl PreviewWindow {
     /// Open the preview window on the primary display, sized to `width × height`
     /// (caller picks a target-aspect size such as 640 × 360 for 16:9).
@@ -465,7 +463,6 @@ impl OutputWindow {
     /// macOS Sequoia betas) converts to `RenderError::Surface` rather than
     /// unwinding the event loop. The failure path logs + toasts the message and
     /// the App routes to `AppState::Failed`.
-    #[cfg(feature = "v3")]
     pub fn set_fullscreen(
         &self,
         fullscreen: bool,

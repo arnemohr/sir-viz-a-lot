@@ -5,11 +5,9 @@
 //! when a CC arrives). Uses a Mutex behind a OnceLock so all paths
 //! reach the same instance.
 //!
-//! The module is gated `#[cfg(feature = "v3")]` because `LearnTarget`
-//! embeds `ModulatorField`, which lives in `project::command` —
-//! itself v3-only. The right-click context menu that arms learn-mode
-//! only appears in the v3 `modulator_slider`, so non-v3 builds have
-//! no path to call these functions.
+//! `LearnTarget` embeds `ModulatorField`, which lives in
+//! `project::command`. The right-click context menu that arms
+//! learn-mode lives in `modulator_slider`.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;

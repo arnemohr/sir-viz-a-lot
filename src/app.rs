@@ -17,18 +17,14 @@
 // 003-T2.18 — operator preferences submodule. Lives under `src/app/prefs.rs`
 // (Rust 2018+ flat-file + same-name directory layout); load on launcher
 // mount, save on operator-initiated mutations like the projector pick.
-#[cfg(feature = "v3")]
 pub mod prefs;
 // 003-T2.19 — `~/Documents/rmap/` first-launch bootstrap, plus the
 // directory-resolution helpers the recents listing reads from.
-#[cfg(feature = "v3")]
 pub mod projects_dir;
 // 003-T2.10 — recent-projects scanner for the launcher's "Open recent"
 // sub-list; reads `~/Documents/rmap/`.
-#[cfg(feature = "v3")]
 pub mod recents;
 // 003-T4.6 — debounced autosave to `~/Documents/rmap/_autosave/`.
-#[cfg(feature = "v3")]
 pub mod autosave;
 
 use std::path::PathBuf;
@@ -39,7 +35,6 @@ use crossbeam_channel::{Receiver, Sender};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-#[cfg(feature = "v3")]
 use winit::keyboard::ModifiersState;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::monitor::MonitorHandle;
@@ -58,8 +53,6 @@ use crate::effects::registry::ExternalRegistry;
 use crate::effects::tint::TintPipeline;
 use crate::effects::transform::TransformPipeline;
 use crate::error::{Result, RmapError};
-#[cfg(not(feature = "v3"))]
-use crate::project::restore_scene;
 use crate::project::schema::{self, Project};
 use crate::project::{ProjectError, interpolate, snapshot, snapshots_share_layer_topology};
 use crate::render::compositor::Compositor;
@@ -79,10 +72,8 @@ use crate::windows::control::ControlWindow;
 use crate::windows::control_panel::{
     ControlPanelAction, ControlPanelInputs, ControlPanelState, show as control_panel_show,
 };
-#[cfg(feature = "v3")]
 use crate::windows::output::PreviewWindow;
 use crate::windows::output::{OutputState, OutputWindow};
-#[cfg(feature = "v3")]
 use crate::windows::theme;
 
 /// Application root. Holds the persistent state across event-loop iterations.
@@ -150,7 +141,6 @@ enum AppState {
     /// on commit or cancel (mirrors the `GoLive` transition pattern).
     /// `ControlFlow` is `Poll` so the canvas keeps animating behind the overlay.
     #[allow(dead_code)] // Constructed by P4.3.1 enter_scene_wizard().
-    #[cfg(feature = "v3")]
     SceneWizard(SceneWizardState),
     /// Project load, audit-critical, or render-init failure. T-003-T1.44
     /// wires the routing.
@@ -162,16 +152,10 @@ impl AppState {
     /// True when the app already holds a live session of any kind.
     /// Used to guard the macOS `resumed` re-fire path.
     fn is_running(&self) -> bool {
-        matches!(self, Self::Launcher(_) | Self::Editing(_) | Self::GoLive(_)) || {
-            #[cfg(feature = "v3")]
-            {
-                matches!(self, Self::SceneWizard(_))
-            }
-            #[cfg(not(feature = "v3"))]
-            {
-                false
-            }
-        }
+        matches!(
+            self,
+            Self::Launcher(_) | Self::Editing(_) | Self::GoLive(_) | Self::SceneWizard(_)
+        )
     }
 
     /// `&mut EditingState` for the variants that carry one
@@ -195,14 +179,12 @@ impl AppState {
     /// laptop CPU + battery quiet until the user does something. `Booting` is
     /// transient (one frame before transition); `Wait` is the safest default.
     fn control_flow(&self) -> ControlFlow {
-        #[cfg(feature = "v3")]
         if matches!(self, Self::SceneWizard(_)) {
             return ControlFlow::Poll;
         }
         match self {
             Self::Editing(_) | Self::GoLive(_) => ControlFlow::Poll,
             Self::Booting | Self::Launcher(_) | Self::Failed(_) => ControlFlow::Wait,
-            #[cfg(feature = "v3")]
             Self::SceneWizard(_) => ControlFlow::Poll, // handled above; unreachable
         }
     }
@@ -217,7 +199,6 @@ impl AppState {
             Self::Editing(_) => "Editing",
             Self::GoLive(_) => "GoLive",
             Self::Failed(_) => "Failed",
-            #[cfg(feature = "v3")]
             Self::SceneWizard(_) => "SceneWizard",
         }
     }
@@ -243,7 +224,6 @@ fn failed_state_for_render_init() -> AppState {
 /// Extracted so the transition is unit-testable without bringing up
 /// wgpu / winit (same pattern as `failed_state_for_project_load` and
 /// `failed_state_for_render_init`).
-#[cfg(feature = "v3")]
 fn failed_state_for_audit_critical(findings: Vec<crate::project::audit::AuditFinding>) -> AppState {
     AppState::Failed(FailureKind::ProjectAuditCritical { findings })
 }
@@ -264,7 +244,6 @@ fn failed_state_for_audit_critical(findings: Vec<crate::project::audit::AuditFin
 /// (loaded from `~/Library/Preferences/rmap.toml`). The fields are
 /// not present yet so this struct compiles with only the foundational
 /// dependencies in place.
-#[cfg(feature = "v3")]
 struct LauncherState {
     launcher: crate::windows::launcher::LauncherWindow,
     gpu: GpuContext,
@@ -337,7 +316,6 @@ struct LauncherState {
 /// launcher window (peer winit::Window on the launcher's GPU device).
 /// Drop releases the surface, the sleep assertion, and the test
 /// pattern resources in one go.
-#[cfg(feature = "v3")]
 struct TestSession {
     output: OutputWindow,
     test_renderer: TestPatternRenderer,
@@ -354,29 +332,19 @@ struct TestSession {
 
 /// 003-T2.6 — duration of one Test-button session. 5 seconds matches
 /// the spec ("renders for 5 seconds, closes the output window").
-#[cfg(feature = "v3")]
 const TEST_SESSION_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 003-T2.6 — TTL for `last_error`. Five seconds matches the test
 /// session duration so a "couldn't open projector" failure stays
 /// visible long enough for the operator to read it without lingering
 /// past the next interaction.
-#[cfg(feature = "v3")]
 const LAUNCHER_ERROR_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Non-v3 build keeps the legacy zero-sized stub so the `AppState`
-/// enum still compiles unchanged on the v2 default. The `Launcher`
-/// arm is unreachable on the v2 path (no constructor wires it).
-#[cfg(not(feature = "v3"))]
-#[allow(dead_code)]
-struct LauncherState;
 
 /// P4.3.1 — payload for `AppState::SceneWizard`.
 ///
 /// The `EditingState` is MOVED OUT of `AppState::Editing` on wizard entry
 /// and MOVED BACK on commit or cancel. The pre-wizard project JSON is captured
 /// as a snapshot for cancel rollback (see P4.3.2).
-#[cfg(feature = "v3")]
 struct SceneWizardState {
     /// The full editing session (GPU, windows, etc.) kept live so the canvas
     /// continues to animate behind the wizard overlay.
@@ -412,7 +380,6 @@ enum FailureKind {
     /// `tracing::error!` and the process exits (same as the other
     /// two failure paths above); the typed variant is preserved so
     /// the state machine is correct from day one.
-    #[cfg(feature = "v3")]
     ProjectAuditCritical {
         findings: Vec<crate::project::audit::AuditFinding>,
     },
@@ -421,7 +388,6 @@ enum FailureKind {
     /// continue without fullscreen; the failure is surfaced as a toast. This
     /// variant is logged by the Failed screen and the operator sees a "Couldn't
     /// switch to fullscreen. Try again." message.
-    #[cfg(feature = "v3")]
     FullscreenSwitchFailed {
         reason: String,
     },
@@ -506,13 +472,13 @@ struct EditingState {
     /// P6.12.1 — shared MTC position slot from the MIDI decoder. `None`
     /// when MIDI is not active or no MTC signal has been received.
     /// Read each frame to update `transport.last_timecode_position`.
-    #[cfg(all(feature = "midi", feature = "v3"))]
+    #[cfg(feature = "midi")]
     mtc_position:
         Option<std::sync::Arc<std::sync::Mutex<Option<crate::project::schema::TimecodePosition>>>>,
     /// P6.12.2 — shared MIDI-clock BPM slot from the MIDI tracker. `None`
     /// when MIDI is not active or no 0xF8 pulses have been received.
     /// Read each frame to update `state.clock` when MIDI Clock is active.
-    #[cfg(all(feature = "midi", feature = "v3"))]
+    #[cfg(feature = "midi")]
     midi_clock_bpm: Option<std::sync::Arc<std::sync::RwLock<Option<f32>>>>,
     /// Optional OSC UDP listener (T-M7-06). Polled per frame; drop joins
     /// the receive thread.
@@ -578,14 +544,12 @@ struct EditingState {
     /// route their mutations through `undo_stack.push(...)`;
     /// Cmd-Z / Cmd-Shift-Z keyboard handlers call
     /// `undo_stack.undo(...)` / `redo(...)`.
-    #[cfg(feature = "v3")]
     undo_stack: crate::project::undo::UndoStack,
     /// 003-T1.18: most-recent keyboard modifier state, snapshotted on
     /// `WindowEvent::ModifiersChanged`. winit fires the modifier
     /// change separately from the key press, so we cache the state
     /// and consult it inside the `KeyboardInput` arm to detect chords
     /// like Cmd-Z (super+Z on macOS, ctrl+Z on Linux/Windows).
-    #[cfg(feature = "v3")]
     modifiers: ModifiersState,
     /// 003-T1.43: transient notifications surfaced to the operator.
     /// Audit findings (Warn / Info severity) are pushed here
@@ -593,47 +557,39 @@ struct EditingState {
     /// (`toast_strip` in `windows/toast.rs`) iterates `iter_visible`
     /// each frame. Critical findings never reach this queue — they
     /// route to `AppState::Failed` before `EditingState` is created.
-    #[cfg(feature = "v3")]
     toast_queue: crate::windows::toast::ToastQueue,
     /// 003-T1.45: per-session "first" telemetry guards. Plan §11.7
     /// metrics fire exactly once per `Editing` lifetime — we toggle
     /// the flag the first time a matching mutation flows through
     /// the undo stack, then skip subsequent occurrences.
-    #[cfg(feature = "v3")]
     telemetry: SessionTelemetry,
     /// 003-T2.17: timestamp of editor construction. Drives the
     /// "Connecting to projector…" dot animation in `show_scene_tab`
     /// while the scene texture is still being registered, and the
     /// once-per-session warn toast that escalates after 5 s if the
     /// preview never lands.
-    #[cfg(feature = "v3")]
     session_started_at: std::time::Instant,
     /// 003-T2.17: latch for the "Couldn't reach the projector" toast
     /// so the escalation fires at most once per session even if the
     /// preview never registers (e.g. `--monitor 99`).
-    #[cfg(feature = "v3")]
     connecting_toast_emitted: bool,
     /// 004-T1.33: session-only latch so the "Effects merged into the
     /// Layers tab as Look chain" onboarding toast fires at most once
     /// per session even if the disk write of `ui_flags.json` fails.
-    #[cfg(feature = "v3")]
     look_chain_toast_seen: bool,
     /// 003-T4.6: `true` when the project has mutations since the last save
     /// or autosave write. Flipped `true` on every undoable `undo_stack.push`;
     /// cleared on save / autosave write. Also set on successful undo / redo
     /// so save-then-undo marks the project dirty again.
-    #[cfg(feature = "v3")]
     dirty: bool,
     /// 003-T4.6: per-session autosave token (`<pid>_<nanos_since_epoch>`).
     /// Used as the autosave filename stem. Stable for the session lifetime so
     /// prior-session autosave files accumulate in `_autosave/` as recovery
     /// candidates without overwriting each other.
-    #[cfg(feature = "v3")]
     session_token: String,
     /// 003-T4.6: wall-clock instant of the most-recent autosave write
     /// attempt. `None` until the first write. Used by `autosave::should_autosave`
     /// to enforce the 5-second debounce window.
-    #[cfg(feature = "v3")]
     last_autosave_request: Option<std::time::Instant>,
     /// 003-T4.16a: transient "Preview as projector" child window. `None` when
     /// the operator has not opened the preview or has closed it. Opening it does
@@ -642,7 +598,6 @@ struct EditingState {
     /// **Stub (T4.16a):** the child window opens but rendering the projector
     /// content into it (blit `warp_rt_view` → preview swap chain) is deferred.
     /// The window currently shows a solid background.
-    #[cfg(feature = "v3")]
     preview_window: Option<PreviewWindow>,
     /// V31.7.3 — when `Some(idx)`, a cue-fire is armed and waiting for the
     /// next quantize-bar boundary before firing. `None` when no cue is pending
@@ -651,14 +606,12 @@ struct EditingState {
     ///
     /// Session-scoped — lives here, not on `Project`. Input events in flight
     /// are not project mutations; see `src/project/CLAUDE.md` §Command vs Mutation.
-    #[cfg(feature = "v3")]
     pending_cue: Option<usize>,
     /// V31.7.3 — most-recent bar index seen during `process_pending_cue`.
     /// Enables rising-edge detection: we fire when `bar_idx > prior_bar_idx`
     /// AND the new bar crosses an N-aligned boundary. This prevents a slow
     /// frame from missing a boundary (prior=3, bar jumps to 5, n=4 → fires).
     /// Initialised to 0 at session start.
-    #[cfg(feature = "v3")]
     prior_bar_idx: u64,
     /// P6.5.1 — Transport state machine: current cue, armed-next cue,
     /// fade progress, and follow chain. Session-only; not serialised.
@@ -791,7 +744,6 @@ impl EditingState {
 /// 003-T1.45 — once-per-session "first X" guards for the Plan §11.7
 /// telemetry metrics. Reset on session boundary (each `EditingState`
 /// gets a fresh `Default::default()`); never serialised to project.
-#[cfg(feature = "v3")]
 #[derive(Default)]
 struct SessionTelemetry {
     /// Whether `first_layer_added` has fired this session.
@@ -829,11 +781,6 @@ enum RecallOutcome {
     /// Instant snap landed (either zero duration or topology mismatch).
     /// Caller should rebuild GPU layer state.
     Snapped,
-    /// Snap path failed inside `restore`. Project unchanged.
-    /// Only reachable on the non-v3 path; v3 routes through
-    /// `Mutation::ApplyProjectSnapshot` which silences restore errors.
-    #[cfg(not(feature = "v3"))]
-    Failed,
 }
 
 /// Decide whether a recall snaps instantly or schedules a crossfade. Owns
@@ -849,7 +796,6 @@ fn schedule_scene_recall(state: &mut EditingState, slot: usize) -> RecallOutcome
     let dur = state.project.crossfade_duration_s.max(0.0);
     let same_topology = snapshots_share_layer_topology(&cur, &target);
     if dur < 1e-3 || !same_topology {
-        #[cfg(feature = "v3")]
         {
             // Route through Mutation::ApplyProjectSnapshot so the recall is
             // undoable via Cmd-Z. Topology was already checked above; the
@@ -863,23 +809,9 @@ fn schedule_scene_recall(state: &mut EditingState, slot: usize) -> RecallOutcome
                 },
             );
             state.undo_stack.push(mutation, &mut state.project);
-            #[cfg(feature = "v3")]
-            {
-                state.dirty = true;
-            }
+            state.dirty = true;
             state.crossfade = None;
             RecallOutcome::Snapped
-        }
-        #[cfg(not(feature = "v3"))]
-        match restore_scene(&mut state.project, &target) {
-            Ok(()) => {
-                state.crossfade = None;
-                RecallOutcome::Snapped
-            }
-            Err(err) => {
-                tracing::warn!(?err, slot, "scene restore failed");
-                RecallOutcome::Failed
-            }
         }
     } else {
         state.crossfade = Some(ActiveCrossfade {
@@ -951,7 +883,6 @@ fn next_unique_layer_id(project: &Project) -> String {
 /// without constructing `EditingState`. Hardcoded to 4 beats per bar for
 /// v3.1; future variable-time-signature work would add a `beats_per_bar`
 /// argument.
-#[cfg(feature = "v3")]
 fn bar_index(elapsed_secs: f64, bpm: f64) -> u64 {
     (elapsed_secs * bpm / 60.0 / 4.0).floor() as u64
 }
@@ -961,7 +892,6 @@ fn bar_index(elapsed_secs: f64, bpm: f64) -> u64 {
 ///
 /// Uses integer-division advancement so a slow frame that skips from bar 3
 /// to bar 5 (n=4) still fires at bar 4: `prior_block=0, curr_block=1`.
-#[cfg(feature = "v3")]
 fn crossed_n_bar_boundary(prior_bar_idx: u64, bar_idx: u64, n: u8) -> bool {
     let n64 = n as u64;
     (bar_idx / n64) > (prior_bar_idx / n64)
@@ -987,7 +917,6 @@ fn crossed_n_bar_boundary(prior_bar_idx: u64, bar_idx: u64, n: u8) -> bool {
 /// phase can drift after a tap. TODO: re-anchor bar phase on tap-tempo?
 /// This is a known clock-design choice, not a V31.7.3 bug; see the
 /// roadmap for a future tap-anchor task.
-#[cfg(feature = "v3")]
 fn process_pending_cue(state: &mut EditingState) -> bool {
     let Some(n) = state.project.quantize_bars else {
         // Quantize turned off — clear any leftover pending so it doesn't
@@ -1048,7 +977,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             // If a cue is armed in the transport, Space also fires CueGo.
             // TapTempo fires regardless (the operator may tap tempo and go
             // simultaneously; these are independent operations).
-            #[cfg(feature = "v3")]
             {
                 if let Some(armed) = state.transport.armed_cue {
                     // Fire the armed cue via the transport go() path.
@@ -1064,7 +992,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
         }
         // P6.4.2 — explicit CueGo (e.g. from MIDI when logic in midi.rs
         // emits it directly). Fires the armed cue with BPM quantize.
-        #[cfg(feature = "v3")]
         Command::CueGo => {
             if let Some(armed) = state.transport.armed_cue {
                 let bpm = state.clock.bpm();
@@ -1075,17 +1002,14 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             SideEffect::None
         }
         // P6.4.2 — arm navigation (no scene fire; just pointer movement).
-        #[cfg(feature = "v3")]
         Command::CueArmNext => {
             state.transport.arm_next(state.project.cues.len());
             SideEffect::None
         }
-        #[cfg(feature = "v3")]
         Command::CueArmPrev => {
             state.transport.arm_prev();
             SideEffect::None
         }
-        #[cfg(feature = "v3")]
         Command::CueBackStep => {
             let cue_count = state.project.cues.len();
             state.transport.back_step(cue_count);
@@ -1100,7 +1024,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             // All cue sources (keyboard, MIDI, OSC, cue strip click via
             // EmitCommand) reach this arm, so gating here is one-line
             // for all sources.
-            #[cfg(feature = "v3")]
             if state.project.quantize_bars.is_some() {
                 // Last-press-wins: any in-flight pending cue is replaced.
                 state.pending_cue = Some(idx);
@@ -1167,7 +1090,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
         // produced a Launch event after the editor session started; that
         // is a logic error (no source emits it) but we drop it rather
         // than panic — the show keeps running.
-        #[cfg(feature = "v3")]
         Command::Launch { .. } => {
             tracing::warn!(
                 "Command::Launch received in EditingState; dropped (launcher dispatch path)",
@@ -1185,7 +1107,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
         // rfd Save dialog; on a successful pick writes via `save_portable`
         // (which relativises asset paths), updates `project_file_path`, and
         // clears the dirty flag.
-        #[cfg(feature = "v3")]
         Command::OpenSaveAsPicker => {
             let default_name = state
                 .project_file_path
@@ -1218,7 +1139,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             }
             SideEffect::None
         }
-        #[cfg(feature = "v3")]
         Command::OpenRelinkPicker {
             layer_idx,
             missing_path,
@@ -1288,7 +1208,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
         // on via mem::replace). If these commands somehow reach apply_command
         // after the transition has already occurred, drop them with a warning
         // (same pattern as Command::Launch at line ~707).
-        #[cfg(feature = "v3")]
         Command::EnterGoLive => {
             tracing::warn!(
                 "Command::EnterGoLive received in apply_command; dropped \
@@ -1296,7 +1215,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             );
             SideEffect::None
         }
-        #[cfg(feature = "v3")]
         Command::ExitGoLive => {
             tracing::warn!(
                 "Command::ExitGoLive received in apply_command; dropped \
@@ -1309,7 +1227,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
         // dispatch path of handle_editing_window_event (ControlPanelAction::
         // RequestOpenPreview / ClosePreview). If these commands leak here, drop
         // them with a warning.
-        #[cfg(feature = "v3")]
         Command::OpenPreview => {
             tracing::warn!(
                 "Command::OpenPreview received in apply_command; dropped \
@@ -1317,7 +1234,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             );
             SideEffect::None
         }
-        #[cfg(feature = "v3")]
         Command::ClosePreview => {
             tracing::warn!(
                 "Command::ClosePreview received in apply_command; dropped \
@@ -1329,7 +1245,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
         // project state as a new scene slot with a placeholder thumbnail.
         // Routes through `set_project_scenes_mutation` so Cmd-Z removes
         // the new slot cleanly.
-        #[cfg(feature = "v3")]
         Command::SceneSave => {
             let snapshot = crate::project::snapshot(&state.project);
             let name = format!("Cue {}", state.project.cues.len() + 1);
@@ -1378,7 +1293,7 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
         // inputs, so we validate layer / effect bounds explicitly first.
         // A stale target (layer deleted between arm and capture) is dropped
         // with a toast rather than a panic.
-        #[cfg(all(feature = "v3", feature = "midi"))]
+        #[cfg(feature = "midi")]
         Command::MidiLearnCapture {
             target,
             channel,
@@ -1439,7 +1354,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             SideEffect::None
         }
         // P7.7.3 — operator accepted the same-directory calibration offer.
-        #[cfg(feature = "v3")]
         Command::AcceptCalibrationOffer { path } => {
             match crate::calibration::CalibrationFile::load(&path) {
                 Ok(cal) => {
@@ -1503,15 +1417,12 @@ enum EditingTransition {
     /// 003-T4.17: Operator clicked "Go live". Swap `Editing → GoLive`; call
     /// `set_fullscreen(true, monitor)` on the outputs named by the target
     /// (`Both` = every output, `LeadOnly` = output[0]).
-    #[cfg(feature = "v3")]
     EnterGoLive(crate::controls::GoLiveTarget),
     /// 003-T4.17: Operator clicked "Stop". Swap `GoLive → Editing`; call
     /// `set_fullscreen(false, None)`.
-    #[cfg(feature = "v3")]
     ExitGoLive,
     /// P4.4.1: Operator clicked "New scene from template". Swap `Editing →
     /// SceneWizard` via `enter_scene_wizard(editing)`.
-    #[cfg(feature = "v3")]
     EnterSceneWizard,
 }
 
@@ -1557,7 +1468,6 @@ fn rebuild_layers_for_state(state: &mut EditingState) {
 /// not be overwritten with `None` across platforms.
 ///
 /// No-op when the monitor list is empty or the index is out of range.
-#[cfg(feature = "v3")]
 fn capture_uuid_into_project(state: &mut EditingState, event_loop: &ActiveEventLoop) {
     let monitors = crate::monitors::list(event_loop);
     if let Some(live) = monitors.get(state.project.primary_output_target().fallback_index) {
@@ -2332,7 +2242,6 @@ fn assemble_editing_state(
         control_panel.project_save_path = p.display().to_string();
     }
 
-    #[allow(unused_mut)] // `mut` is used under v3 (toast push); inert under non-v3.
     let mut state = EditingState {
         // Invariant: outputs is always non-empty. Length equals the number
         // of monitors passed to `init_output_window` (1 for single-projector
@@ -2366,10 +2275,10 @@ fn assemble_editing_state(
         #[cfg(feature = "audio")]
         _audio_capture: inputs.audio_capture,
         // P6.12.1 — extract the MTC position slot before moving midi into EditingState.
-        #[cfg(all(feature = "midi", feature = "v3"))]
+        #[cfg(feature = "midi")]
         mtc_position: inputs.midi.as_ref().map(|m| m.mtc_position.clone()),
         // P6.12.2 — extract the MIDI-clock BPM slot before moving midi.
-        #[cfg(all(feature = "midi", feature = "v3"))]
+        #[cfg(feature = "midi")]
         midi_clock_bpm: inputs.midi.as_ref().map(|m| m.midi_clock_bpm.clone()),
         #[cfg(feature = "midi")]
         midi: inputs.midi,
@@ -2387,23 +2296,14 @@ fn assemble_editing_state(
         scene_texture_id: None,
         control_redraw_skip: false,
         scene_editor: crate::windows::scene_editor::SceneEditorState::default(),
-        #[cfg(feature = "v3")]
         undo_stack: crate::project::undo::UndoStack::new(),
-        #[cfg(feature = "v3")]
         modifiers: ModifiersState::empty(),
-        #[cfg(feature = "v3")]
         toast_queue: crate::windows::toast::ToastQueue::new(),
-        #[cfg(feature = "v3")]
         telemetry: SessionTelemetry::default(),
-        #[cfg(feature = "v3")]
         session_started_at: std::time::Instant::now(),
-        #[cfg(feature = "v3")]
         connecting_toast_emitted: false,
-        #[cfg(feature = "v3")]
         look_chain_toast_seen: false,
-        #[cfg(feature = "v3")]
         dirty: false,
-        #[cfg(feature = "v3")]
         session_token: {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2411,13 +2311,9 @@ fn assemble_editing_state(
                 .unwrap_or(0);
             format!("{}_{}", std::process::id(), nanos)
         },
-        #[cfg(feature = "v3")]
         last_autosave_request: None,
-        #[cfg(feature = "v3")]
         preview_window: None,
-        #[cfg(feature = "v3")]
         pending_cue: None,
-        #[cfg(feature = "v3")]
         prior_bar_idx: 0,
         transport: crate::transport::TransportState::default(),
         // P0.4.2 — move the upload queue from the render graph into
@@ -2441,9 +2337,8 @@ fn assemble_editing_state(
     // this once at editing-state assembly so the operator notices upfront,
     // not by debugging why an audio-mapped slider isn't moving.
     //
-    // Toast queue is v3-only; under non-v3 the hint is best-effort (the
-    // log line at INFO carries the same diagnostic to the operator's
-    // log file at ~/Library/Logs/rmap/rmap.log).
+    // The INFO log line carries the same diagnostic to the operator's
+    // log file at ~/Library/Logs/rmap/rmap.log.
     let audio_modulator_count = crate::modulators::project_audio_modulator_count(&state.project);
     if audio_modulator_count > 0 && !cfg!(feature = "audio") {
         tracing::info!(
@@ -2452,19 +2347,16 @@ fn assemble_editing_state(
              without --features audio; bound parameters will read 0.0 until \
              you rebuild with audio support"
         );
-        #[cfg(feature = "v3")]
-        {
-            state.toast_queue.push(crate::windows::toast::Toast::new(
-                crate::windows::toast::ToastKind::Warn,
-                format!(
-                    "Project has {audio_modulator_count} audio-bound \
-                     modulator(s) but this build was compiled without \
-                     `--features audio` — bound parameters will read 0.0. \
-                     Rebuild rmap with `cargo build --features audio` to \
-                     enable."
-                ),
-            ));
-        }
+        state.toast_queue.push(crate::windows::toast::Toast::new(
+            crate::windows::toast::ToastKind::Warn,
+            format!(
+                "Project has {audio_modulator_count} audio-bound \
+                 modulator(s) but this build was compiled without \
+                 `--features audio` — bound parameters will read 0.0. \
+                 Rebuild rmap with `cargo build --features audio` to \
+                 enable."
+            ),
+        ));
     }
 
     state
@@ -2484,7 +2376,6 @@ fn assemble_editing_state(
 /// Pulled out of `apply_launch_command` so the load step is testable
 /// without bringing up wgpu / winit (T2.3 acceptance criterion 4 verifies
 /// the per-source resolution paths).
-#[cfg(feature = "v3")]
 fn resolve_project_source(
     source: &crate::controls::ProjectSource,
 ) -> std::result::Result<(Project, Option<PathBuf>), ProjectError> {
@@ -2517,7 +2408,6 @@ fn resolve_project_source(
 /// on each of the three launcher start buttons. The infrastructure
 /// here is reachable from a unit test today (see `apply_launch_command`
 /// and `resolve_project_source`).
-#[cfg(feature = "v3")]
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // Constructed by T-003-T2.4 button click handlers.
 enum LauncherAction {
@@ -2567,7 +2457,6 @@ enum LauncherAction {
 /// is infrastructure, not a content change. If they save, the new target is
 /// persisted; Cmd-Z cannot walk back to "this session had only one target"
 /// because `EditingState` doesn't exist yet when reconciliation runs.
-#[cfg(feature = "v3")]
 fn reconcile_output_targets(project: &mut Project, requested_monitor_indices: &[usize]) -> bool {
     let mut extended = false;
     for (k, &i) in requested_monitor_indices.iter().enumerate() {
@@ -2588,7 +2477,6 @@ fn reconcile_output_targets(project: &mut Project, requested_monitor_indices: &[
     extended
 }
 
-#[cfg(feature = "v3")]
 fn apply_launch_command(
     event_loop: &ActiveEventLoop,
     launcher: LauncherState,
@@ -2812,7 +2700,6 @@ fn apply_launch_command(
 /// `Err(RenderError)` for the operator-visible failure modes
 /// (surface init failure, no monitor) so the caller can convert into
 /// a `last_error` toast.
-#[cfg(feature = "v3")]
 fn start_test_session(
     event_loop: &ActiveEventLoop,
     gpu: &GpuContext,
@@ -2845,7 +2732,6 @@ fn start_test_session(
 /// Mirrors the editor's render path but stripped to a single
 /// `TestPatternRenderer::render` pass on a clear-to-black background.
 /// Surface-loss outcomes follow the same recipe as `ControlWindow::render`.
-#[cfg(feature = "v3")]
 fn render_test_session(session: &mut TestSession, gpu: &GpuContext) {
     let frame = match session.output.surface.get_current_texture() {
         wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -2892,7 +2778,6 @@ fn render_test_session(session: &mut TestSession, gpu: &GpuContext) {
 ///
 /// Returns the index into `monitors` (which mirrors
 /// `event_loop.available_monitors()` order). Always in-range.
-#[cfg(feature = "v3")]
 fn default_monitor_for_launcher(
     monitors: &[crate::monitors::MonitorInfo],
     prefs: &prefs::UserPrefs,
@@ -2920,7 +2805,6 @@ fn default_monitor_for_launcher(
     0
 }
 
-#[cfg(feature = "v3")]
 fn init_launcher(event_loop: &ActiveEventLoop) -> Result<LauncherState> {
     let gpu = init_gpu()?;
     let inputs = init_inputs();
@@ -2987,7 +2871,6 @@ fn init_launcher(event_loop: &ActiveEventLoop) -> Result<LauncherState> {
 /// dispatch; the closure passed to `LauncherWindow::render` captures
 /// `&mut action` so the click handlers can write into it without
 /// threading the value through the egui callback's return type.
-#[cfg(feature = "v3")]
 fn launcher_render(
     state: &mut LauncherState,
     event_loop: &ActiveEventLoop,
@@ -3345,7 +3228,6 @@ fn launcher_render(
 /// `about_to_wait` so the temporary output window keeps painting
 /// even though the launcher's `ControlFlow::Wait` would otherwise
 /// suppress redraws.
-#[cfg(feature = "v3")]
 fn pump_test_session(state: &mut LauncherState) {
     let Some(session) = state.test_session.as_ref() else {
         return;
@@ -3361,7 +3243,6 @@ fn pump_test_session(state: &mut LauncherState) {
 /// 003-T2.6 — try to open a test session in response to a button
 /// click. Failures (surface init, no monitor reported) flow through
 /// `last_error` so the launcher renders a small red banner.
-#[cfg(feature = "v3")]
 fn launch_test_session(state: &mut LauncherState, event_loop: &ActiveEventLoop) {
     if state.test_session.is_some() {
         return;
@@ -3397,7 +3278,6 @@ fn launch_test_session(state: &mut LauncherState, event_loop: &ActiveEventLoop) 
 /// closure to do that); `None` otherwise. The caller — `App::window_event` —
 /// owns the move-out of `LauncherState` and the `AppState` swap, so
 /// the action is bubbled up rather than acted on here.
-#[cfg(feature = "v3")]
 fn handle_launcher_window_event(
     state: &mut LauncherState,
     event_loop: &ActiveEventLoop,
@@ -3462,7 +3342,6 @@ fn handle_launcher_window_event(
 /// All events use `target = "rmap::ux"` so T-003-T1.47's daily JSON
 /// sink can filter on the target. No user payload (no paths,
 /// filenames, layer ids) — see Plan §11.12 / privacy review.
-#[cfg(feature = "v3")]
 fn emit_mutation_telemetry(t: &mut SessionTelemetry, m: &crate::project::command::Mutation) {
     use crate::project::command::Mutation;
     match m {
@@ -4686,7 +4565,6 @@ fn render_m5_pipeline(
 /// Moves the editing state into the wizard and captures the current project
 /// JSON as a rollback snapshot. Called from the "New scene from template"
 /// action (wired in P4.3.2 / P4.4.1).
-#[cfg(feature = "v3")]
 #[allow(dead_code)] // wired by P4.3.2 "New scene from template" action
 fn enter_scene_wizard(editing: EditingState) -> AppState {
     use crate::project::scene_instantiation::WizardChoices;
@@ -4707,7 +4585,6 @@ fn enter_scene_wizard(editing: EditingState) -> AppState {
 /// `None` = stay in `SceneWizard` (no `AppState` transition).
 /// `Some` = take ownership of the `SceneWizardState` and produce a new `AppState`
 /// (cancel or commit).
-#[cfg(feature = "v3")]
 enum WizardTransition {
     Cancel,
     Commit,
@@ -4724,7 +4601,6 @@ enum WizardTransition {
 /// Returns `Some(WizardTransition)` when the operator cancels or confirms;
 /// the caller does `mem::replace` to take ownership of the `SceneWizardState`
 /// before calling `wizard_cancel` / `wizard_commit` with the owned value.
-#[cfg(feature = "v3")]
 fn handle_wizard_window_event(
     state: &mut SceneWizardState,
     event_loop: &ActiveEventLoop,
@@ -4825,7 +4701,6 @@ fn handle_wizard_window_event(
 ///
 /// Takes ownership of `SceneWizardState` — called by `App::window_event` after
 /// `mem::replace` extracts the state from `self.state`.
-#[cfg(feature = "v3")]
 fn wizard_cancel(state: SceneWizardState) -> AppState {
     use crate::project::command::{ApplyProjectSnapshot, Mutation};
     use crate::project::snapshot;
@@ -4851,7 +4726,6 @@ fn wizard_cancel(state: SceneWizardState) -> AppState {
 ///
 /// Takes ownership of `SceneWizardState` — called by `App::window_event` after
 /// `mem::replace` extracts the state from `self.state`.
-#[cfg(feature = "v3")]
 fn wizard_commit(state: SceneWizardState) -> AppState {
     use crate::project::command::{ApplyProjectSnapshot, Mutation};
     use crate::project::scene_instantiation::instantiate_template;
@@ -4897,7 +4771,7 @@ fn wizard_commit(state: SceneWizardState) -> AppState {
 /// `mem::replace`. Returns `None` in all other cases.
 // `is_go_live`: `true` when called from `AppState::GoLive`; `false` from
 // `Editing`. Populates `ControlPanelInputs::is_go_live` so the toolbar
-// shows "Stop" vs "Go live". Unused on non-v3 builds (suppressed below).
+// shows "Stop" vs "Go live".
 fn handle_editing_window_event(
     state: &mut EditingState,
     event_loop: &ActiveEventLoop,
@@ -4935,13 +4809,11 @@ fn handle_editing_window_event(
                 // live show).
                 if let Some(layer) = layer_from_dropped_path(&path, &state.project) {
                     let display_path = path.display().to_string();
-                    #[cfg_attr(not(feature = "v3"), allow(unused_variables))]
                     let basename = path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("layer")
                         .to_string();
-                    #[cfg(feature = "v3")]
                     {
                         let position = state.project.layers.len();
                         let mutation =
@@ -4969,11 +4841,6 @@ fn handle_editing_window_event(
                             path = %display_path,
                         );
                     }
-                    #[cfg(not(feature = "v3"))]
-                    {
-                        state.project.layers.push(layer);
-                        rebuild_layers_for_state(state);
-                    }
                     tracing::info!(
                         path = %display_path,
                         count = state.project.layers.len(),
@@ -4984,7 +4851,6 @@ fn handle_editing_window_event(
                         path = %path.display(),
                         "dropped file has unsupported extension; skipping",
                     );
-                    #[cfg(feature = "v3")]
                     state.toast_queue.push(crate::windows::toast::Toast::new(
                         crate::windows::toast::ToastKind::Warn,
                         "That file type isn't supported yet. Try a JPG, PNG, WEBP, GIF, \
@@ -5002,16 +4868,12 @@ fn handle_editing_window_event(
                         state.primary_output().config.width,
                         state.primary_output().config.height,
                     ),
-                    #[cfg(feature = "v3")]
                     session_age: state.session_started_at.elapsed(),
-                    #[cfg(feature = "v3")]
                     can_undo: state.undo_stack.can_undo(),
-                    #[cfg(feature = "v3")]
                     can_redo: state.undo_stack.can_redo(),
                     // 003-T3.23: snapshot of the four output-state flags.
                     // Reading directly from output_state so the UI gets the
                     // most recent frame's values without an extra indirection.
-                    #[cfg(feature = "v3")]
                     output_state_snapshot: {
                         use crate::test_patterns::TestPattern;
                         use crate::windows::show_day_strip::OutputStateSnapshot;
@@ -5025,7 +4887,6 @@ fn handle_editing_window_event(
                     },
                     // 003-T4.9: derive project name from file path at call
                     // site; fall back to "Untitled show" when no path is set.
-                    #[cfg(feature = "v3")]
                     project_name: state
                         .project_file_path
                         .as_deref()
@@ -5033,45 +4894,36 @@ fn handle_editing_window_event(
                         .and_then(|s| s.to_str())
                         .unwrap_or("Untitled show")
                         .to_string(),
-                    #[cfg(feature = "v3")]
                     dirty: state.dirty,
                     // 003-T4.4: crossfade progress for the cue strip indicator.
                     // Compute progress from the in-flight fade; `None` when idle.
-                    #[cfg(feature = "v3")]
                     crossfade_progress: state.crossfade.as_ref().map(|cf| {
                         let elapsed = cf.started_at.elapsed().as_secs_f32();
                         let t = (elapsed / cf.duration_s.max(1e-3)).clamp(0.0, 1.0);
                         (cf.target_scene_idx, t)
                     }),
                     // 003-T4.17: GoLive state drives the "Stop" / "Go live" toolbar label.
-                    #[cfg(feature = "v3")]
                     is_go_live,
-                    #[cfg(feature = "v3")]
                     output_count: state.outputs.len(),
                     // 003-T4.16a: Preview window presence drives the "Close preview" / "Preview"
                     // toolbar label.
-                    #[cfg(feature = "v3")]
                     has_preview: state.preview_window.is_some(),
                     // 003-T4.11: human-readable monitor names for Advanced > Project.
                     // crate::monitors::list() resolves NSScreen::localizedName on macOS
                     // so we get "BenQ TH685" instead of winit's "Monitor #41052" placeholders.
-                    #[cfg(feature = "v3")]
                     monitor_names: crate::monitors::list(event_loop)
                         .into_iter()
                         .map(|m| m.name)
                         .collect(),
                     // V31.7.2: live BPM telemetry for the toolbar BPM HUD badge.
-                    #[cfg(feature = "v3")]
                     bpm_telemetry: state.clock.telemetry(),
                     // V31.7.3: pending-quantize cue index for the cue strip
                     // armed-tile visual. `None` when quantize is off or no cue
                     // is pending.
-                    #[cfg(feature = "v3")]
                     pending_cue: state.pending_cue,
                     // P1.6.1: snapshot the texture-upload queue's drop count
                     // for the diagnostics aggregate. Closes P0.3.2's deferred
                     // wiring (video producer landed in P0.4.2b).
-                    #[cfg(feature = "v3")]
                     texture_upload_dropped: state.texture_upload_queue.dropped_count(),
                     // P5.9.1 / P5.9.2 — lighting diagnostics.
                     #[cfg(feature = "lighting")]
@@ -5090,13 +4942,11 @@ fn handle_editing_window_event(
                         })
                         .unwrap_or(0),
                     // P6.4.1 — transport state snapshot for 3-state cue tile rendering.
-                    #[cfg(feature = "v3")]
                     transport: Some(state.transport.clone()),
                 };
                 // 003-T1.42 follow-up: drain expired toasts once per frame
                 // before render. Sticky Error toasts survive; auto-expiring
                 // Info / Warn drop off after their TTL.
-                #[cfg(feature = "v3")]
                 {
                     state.toast_queue.drain_expired();
                     // P0.2.5: poll for MIDI-learn timeout (30 s). If the
@@ -5119,7 +4969,6 @@ fn handle_editing_window_event(
                 // Latched via `connecting_toast_emitted` so the toast
                 // fires at most once per session even if the preview
                 // never lands.
-                #[cfg(feature = "v3")]
                 {
                     const CONNECTING_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
                     if state.scene_texture_id.is_none()
@@ -5139,9 +4988,7 @@ fn handle_editing_window_event(
                         ));
                     }
                 }
-                #[cfg(feature = "v3")]
                 let mut undo_rebuild_after_render = false;
-                #[cfg(feature = "v3")]
                 let mut toast_command: Option<Command> = None;
                 if let Some(ctrl) = state.control.as_mut() {
                     let result = ctrl.render(device, queue, |ui| {
@@ -5159,7 +5006,6 @@ fn handle_editing_window_event(
                         // (more common) case where the operator is inside
                         // the control panel. egui's `command` modifier is
                         // Cmd on macOS and Ctrl on Linux/Windows.
-                        #[cfg(feature = "v3")]
                         {
                             let undo_intent = ui.input(|i| {
                                 if (i.modifiers.command || i.modifiers.ctrl)
@@ -5191,7 +5037,6 @@ fn handle_editing_window_event(
                         // currently selected layer (from control_panel.selected_layer).
                         // Cmd-Z undoes it via the undo stack (RemoveLayer's
                         // Reverse is AddLayer — the asymmetric exception).
-                        #[cfg(feature = "v3")]
                         {
                             let delete_layer_intent = ui.input(|i| {
                                 (i.modifiers.command || i.modifiers.ctrl)
@@ -5227,7 +5072,6 @@ fn handle_editing_window_event(
                         // so it can be dispatched once the control window
                         // borrow is released. We can't call apply_command
                         // here because it also takes &mut state.
-                        #[cfg(feature = "v3")]
                         {
                             toast_command =
                                 crate::windows::toast::toast_strip(ui, &mut state.toast_queue);
@@ -5237,7 +5081,6 @@ fn handle_editing_window_event(
                         tracing::warn!(?e, "control window render error");
                     }
                 }
-                #[cfg(feature = "v3")]
                 if undo_rebuild_after_render {
                     rebuild_layers_for_state(state);
                 }
@@ -5247,7 +5090,6 @@ fn handle_editing_window_event(
                 // OpenRelinkPicker; the picker blocks the main thread
                 // for the dialog's duration, which is why we run it
                 // here rather than during the egui closure.
-                #[cfg(feature = "v3")]
                 if let Some(cmd) = toast_command {
                     let side = apply_command(state, cmd);
                     if matches!(side, SideEffect::RebuildLayers) {
@@ -5266,9 +5108,7 @@ fn handle_editing_window_event(
                 // existing panel_action signal — and the if-else
                 // structure below avoids a double rebuild when both
                 // sources demand one.
-                #[cfg(feature = "v3")]
                 let mut needs_rebuild_after_drain = false;
-                #[cfg(feature = "v3")]
                 {
                     let pending = std::mem::take(&mut state.control_panel.pending_mutations);
                     for m in pending {
@@ -5287,7 +5127,6 @@ fn handle_editing_window_event(
                 // `controls.rs` into `control_panel.pending_toasts`; drained
                 // here alongside `pending_mutations` so the toast queue is
                 // owned exclusively by `EditingState`.
-                #[cfg(feature = "v3")]
                 {
                     let pending_toasts = std::mem::take(&mut state.control_panel.pending_toasts);
                     for t in pending_toasts {
@@ -5299,7 +5138,6 @@ fn handle_editing_window_event(
                 // SetVideoSpeed / SetVideoLoopSeamless mutation that went
                 // through the undo stack above; we forward it directly to
                 // the matching worker via `try_send` (unbounded channel).
-                #[cfg(feature = "v3")]
                 {
                     let pending_vc =
                         std::mem::take(&mut state.control_panel.pending_video_controls);
@@ -5352,9 +5190,7 @@ fn handle_editing_window_event(
                     }
                 }
                 match panel_action {
-                    ControlPanelAction::None =>
-                    {
-                        #[cfg(feature = "v3")]
+                    ControlPanelAction::None => {
                         if needs_rebuild_after_drain {
                             rebuild_layers_for_state(state);
                         }
@@ -5371,7 +5207,6 @@ fn handle_editing_window_event(
                         }
                     }
                     // 003-T3.4: toolbar Undo / Redo buttons.
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::RequestUndo => {
                         let outcome = state.undo_stack.undo(&mut state.project);
                         if outcome.is_some() {
@@ -5382,7 +5217,6 @@ fn handle_editing_window_event(
                             rebuild_layers_for_state(state);
                         }
                     }
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::RequestRedo => {
                         let outcome = state.undo_stack.redo(&mut state.project);
                         if outcome.is_some() {
@@ -5397,7 +5231,6 @@ fn handle_editing_window_event(
                     // apply_command so telemetry is unified with the keyboard
                     // hotkey path. B/F/T/O all return SideEffect::None, but
                     // match the result in case a future command needs rebuild.
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::EmitCommand(cmd) => {
                         let side = apply_command(state, cmd);
                         if matches!(side, SideEffect::RebuildLayers) {
@@ -5406,7 +5239,6 @@ fn handle_editing_window_event(
                     }
                     // 003-T4.8: toolbar Save button — write to the current
                     // project_file_path if known, otherwise open Save as…
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::RequestSave => {
                         // V31.2.3 — capture the live monitor UUID into
                         // output_target.uuid before the Save dialog writes to
@@ -5419,7 +5251,6 @@ fn handle_editing_window_event(
                         }
                     }
                     // 003-T4.8: toolbar Save as… button.
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::RequestSaveAs => {
                         // V31.2.3 — same UUID capture as RequestSave above.
                         capture_uuid_into_project(state, event_loop);
@@ -5432,7 +5263,6 @@ fn handle_editing_window_event(
                     // Signal the AppState transition to the caller via
                     // `editing_transition`; the actual `mem::replace` happens
                     // in `App::window_event` once this function returns.
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::RequestEnterGoLive(target) => {
                         tracing::info!(
                             target: "rmap::ux",
@@ -5441,7 +5271,6 @@ fn handle_editing_window_event(
                         );
                         editing_transition = Some(EditingTransition::EnterGoLive(target));
                     }
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::RequestExitGoLive => {
                         tracing::info!(target: "rmap::ux", event = "go_live_stop_clicked");
                         editing_transition = Some(EditingTransition::ExitGoLive);
@@ -5449,7 +5278,6 @@ fn handle_editing_window_event(
                     // 003-T4.16a: Preview / Close-preview toolbar buttons.
                     // Open or close the child preview window directly on
                     // `EditingState`; no AppState swap needed.
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::RequestOpenPreview => {
                         if state.preview_window.is_none() {
                             // Aspect: 640 × 360 (16:9 default, matches projector aspect).
@@ -5467,7 +5295,6 @@ fn handle_editing_window_event(
                                 }
                                 Err(e) => {
                                     tracing::error!(?e, "failed to open preview window");
-                                    #[cfg(feature = "v3")]
                                     state.toast_queue.push(crate::windows::toast::Toast::new(
                                         crate::windows::toast::ToastKind::Error,
                                         "Couldn't open Preview window.",
@@ -5476,7 +5303,6 @@ fn handle_editing_window_event(
                             }
                         }
                     }
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::RequestClosePreview => {
                         if state.preview_window.take().is_some() {
                             tracing::info!("preview window closed");
@@ -5484,7 +5310,6 @@ fn handle_editing_window_event(
                     }
                     // 004-V31.8.2: thumbnail clicked while preview is already open —
                     // bring the preview window to front.
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::FocusPreview => {
                         if let Some(pw) = &state.preview_window {
                             pw.window.focus_window();
@@ -5497,13 +5322,11 @@ fn handle_editing_window_event(
                     // P4.4.1 — "New scene from template" toolbar button enters the wizard.
                     // The EditingState is MOVED OUT of self.state; the transition is handled
                     // after the current match exits (mirrors the GoLive pattern at line ~5670).
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::RequestEnterSceneWizard => {
                         tracing::info!(target: "rmap::ux", event = "new_scene_from_template_clicked");
                         editing_transition = Some(EditingTransition::EnterSceneWizard);
                     }
                     // P6.6.2 — session-only global quantize override in transport HUD.
-                    #[cfg(feature = "v3")]
                     ControlPanelAction::SetGlobalQuantize(q) => {
                         state.transport.global_quantize_override = q;
                     }
@@ -5516,7 +5339,6 @@ fn handle_editing_window_event(
 
     // 003-T4.16a: handle close event for the preview window (user clicked X).
     // Dropping the `PreviewWindow` releases its surface + window handle.
-    #[cfg(feature = "v3")]
     if state
         .preview_window
         .as_ref()
@@ -5563,7 +5385,6 @@ fn handle_editing_window_event(
             // Return early: the output is gone, no further event handling.
             return editing_transition;
         }
-        #[cfg(feature = "v3")]
         WindowEvent::ModifiersChanged(mods) => {
             state.modifiers = mods.state();
         }
@@ -5581,14 +5402,11 @@ fn handle_editing_window_event(
                     // P0.2.5: ESC cancels MIDI-learn when armed; takes priority
                     // over the normal "exit app" path so the operator can safely
                     // hit ESC without closing the show.
-                    #[cfg(feature = "v3")]
                     if crate::controls::midi_learn::is_active() {
                         crate::controls::midi_learn::cancel();
                     } else {
                         event_loop.exit();
                     }
-                    #[cfg(not(feature = "v3"))]
-                    event_loop.exit();
                 }
                 PhysicalKey::Code(KeyCode::KeyB) => {
                     // 003-T1.32: route through apply_command so telemetry
@@ -5620,7 +5438,6 @@ fn handle_editing_window_event(
                 // Shift+Enter; the current keyboard surface in
                 // `controls/keyboard.rs` is modifier-agnostic, so a
                 // plain unmodified key avoids a wider keymap refactor.
-                #[cfg(feature = "v3")]
                 PhysicalKey::Code(KeyCode::KeyL) => {
                     editing_transition = Some(if is_go_live {
                         tracing::info!(
@@ -5638,7 +5455,6 @@ fn handle_editing_window_event(
                         EditingTransition::EnterGoLive(crate::controls::GoLiveTarget::Both)
                     });
                 }
-                #[cfg(feature = "v3")]
                 PhysicalKey::Code(KeyCode::KeyZ) => {
                     // 003-T1.18: Cmd-Z / Ctrl-Z = undo, +Shift = redo.
                     // macOS uses super (Cmd); Linux / Windows use ctrl.
@@ -5715,7 +5531,6 @@ fn handle_editing_window_event(
             // if the bar boundary was crossed. A fresh press this same frame
             // will go through apply_command afterwards and arm for the NEXT
             // boundary — no conflict.
-            #[cfg(feature = "v3")]
             if process_pending_cue(state) {
                 rebuild_layers_for_state(state);
             }
@@ -5725,7 +5540,7 @@ fn handle_editing_window_event(
             // advances fade_progress and may fire a follow-chain auto-cue.
             {
                 // P6.12.1 — update timecode position from MTC decoder (if active).
-                #[cfg(all(feature = "midi", feature = "v3"))]
+                #[cfg(feature = "midi")]
                 if let Some(slot) = state.mtc_position.as_ref() {
                     if let Ok(guard) = slot.lock() {
                         state.transport.last_timecode_position = *guard;
@@ -5735,7 +5550,7 @@ fn handle_editing_window_event(
                 // When MIDI Clock 0xF8 pulses are received, they drive the BPM
                 // directly rather than through individual tap events. Only apply
                 // when the deviation exceeds 0.1 BPM to avoid thrashing.
-                #[cfg(all(feature = "midi", feature = "v3"))]
+                #[cfg(feature = "midi")]
                 if let Some(slot) = state.midi_clock_bpm.as_ref() {
                     if let Ok(guard) = slot.read() {
                         if let Some(midi_bpm) = *guard {
@@ -5896,7 +5711,6 @@ fn handle_editing_window_event(
                 (interpolate(&cf.from, &cf.to, t), t)
             }) {
                 // Borrow of state.crossfade dropped here; safe to mutate project.
-                #[cfg(feature = "v3")]
                 {
                     // Route through Mutation::ApplyProjectSnapshot with
                     // non_undoable: true so the tick never enters the undo stack
@@ -5913,11 +5727,6 @@ fn handle_editing_window_event(
                         },
                     );
                     state.undo_stack.push(mutation, &mut state.project);
-                }
-                #[cfg(not(feature = "v3"))]
-                if let Err(err) = restore_scene(&mut state.project, &interp) {
-                    tracing::warn!(?err, "crossfade tick restore failed; aborting fade");
-                    state.crossfade = None;
                 }
                 if t >= 1.0 {
                     state.crossfade = None;
@@ -6139,10 +5948,6 @@ fn handle_editing_window_event(
             // dry-run aid, not the show output); errors log + the next
             // frame retries.
             //
-            // Gated on `v3` because `preview_window` itself is v3-only
-            // (defined at line 637 under `#[cfg(feature = "v3")]`); the
-            // non-v3 control-window code path has no preview surface.
-            #[cfg(feature = "v3")]
             if let Some(preview) = state.preview_window.as_ref() {
                 if let Err(err) = preview.render_blit(
                     &state.renderer.gpu.device,
@@ -6188,7 +5993,7 @@ impl ApplicationHandler for App {
         }
 
         // 003-T2.2 — first-launch path. With no project arg, no
-        // autostart, and the v3 feature on, we open the launcher
+        // autostart, we open the launcher
         // window instead of going straight into Editing. The launcher
         // owns the GPU + input sources so the eventual transition to
         // Editing (T-003-T2.3) does not re-initialise wgpu.
@@ -6198,7 +6003,6 @@ impl ApplicationHandler for App {
         // The CLI's SVG / unknown-extension paths also flow through
         // `load_project_for_startup` below so the operator's existing
         // shorthand (`rmap foo.svg`) keeps working.
-        #[cfg(feature = "v3")]
         if self.project.is_none() {
             tracing::info!("no project arg; routing to launcher (003-T2.2)");
             match init_launcher(event_loop) {
@@ -6246,7 +6050,6 @@ impl ApplicationHandler for App {
         // Enumerate live monitors once; shared by audit + output-target resolution.
         let live_monitors = crate::monitors::list(event_loop);
 
-        #[cfg(feature = "v3")]
         let audit_findings = {
             let env = crate::project::audit::AuditEnv {
                 monitor_count: live_monitors.len() as u32,
@@ -6258,7 +6061,6 @@ impl ApplicationHandler for App {
                 project_file_path.as_deref(),
             )
         };
-        #[cfg(feature = "v3")]
         {
             let critical: Vec<_> = audit_findings
                 .iter()
@@ -6371,7 +6173,6 @@ impl ApplicationHandler for App {
                 // Mixing the two requires a richer dispatch type that is
                 // out of scope for T1.43. The toast message alone is enough
                 // to alert the operator; they can fix via the existing UI.
-                #[cfg(feature = "v3")]
                 for finding in audit_findings {
                     let kind = match finding.severity {
                         crate::project::audit::Severity::Info => {
@@ -6405,7 +6206,6 @@ impl ApplicationHandler for App {
                 // session latch on `running.look_chain_toast_seen`
                 // ensures the toast fires at most once even when the
                 // disk write fails.
-                #[cfg(feature = "v3")]
                 if !running.look_chain_toast_seen {
                     let mut flags = crate::windows::onboarding::read_flags();
                     if !flags.look_chain_toast_seen {
@@ -6419,7 +6219,6 @@ impl ApplicationHandler for App {
                 }
                 // 003-T1.45 — session_start fires once per Editing
                 // lifetime, after init succeeds and toasts are queued.
-                #[cfg(feature = "v3")]
                 tracing::info!(
                     target: "rmap::ux",
                     event = "session_start",
@@ -6448,7 +6247,6 @@ impl ApplicationHandler for App {
         // inside the match arm below is a borrow-checker fight (the arm
         // already holds a mutable borrow of `self.state`); short-circuiting
         // here keeps the launcher transition self-contained.
-        #[cfg(feature = "v3")]
         if let AppState::Launcher(launcher_state) = &mut self.state {
             let action = handle_launcher_window_event(launcher_state, event_loop, window_id, event);
             if let Some(action) = action {
@@ -6465,7 +6263,6 @@ impl ApplicationHandler for App {
         // The wizard panel renders in the control window while the canvas
         // animates behind it; on cancel/commit we mem::replace to take
         // ownership and call wizard_cancel / wizard_commit.
-        #[cfg(feature = "v3")]
         if let AppState::SceneWizard(wizard_state) = &mut self.state {
             let transition = handle_wizard_window_event(wizard_state, event_loop, window_id, event);
             if let Some(t) = transition {
@@ -6491,18 +6288,8 @@ impl ApplicationHandler for App {
                     event_loop.exit();
                 }
             }
-            AppState::Launcher(_) => {
-                // v3 short-circuited above; this arm only runs on the
-                // non-v3 build, where `LauncherState` is the legacy unit
-                // struct and the constructor path is unreachable. Honor
-                // CloseRequested so the window can still be shut down.
-                #[cfg(not(feature = "v3"))]
-                if matches!(event, WindowEvent::CloseRequested) {
-                    event_loop.exit();
-                }
-            }
+            AppState::Launcher(_) => {}
             AppState::Editing(_) | AppState::GoLive(_) => {}
-            #[cfg(feature = "v3")]
             AppState::SceneWizard(_) => {
                 // Short-circuited above; unreachable.
             }
@@ -6525,7 +6312,6 @@ impl ApplicationHandler for App {
             } else {
                 None
             };
-            #[cfg(feature = "v3")]
             if let Some(t) = transition {
                 let prev = std::mem::replace(&mut self.state, AppState::Booting);
                 match t {
@@ -6644,7 +6430,6 @@ impl ApplicationHandler for App {
                         }
                     }
                     // P4.4.1: "New scene from template" → SceneWizard.
-                    #[cfg(feature = "v3")]
                     EditingTransition::EnterSceneWizard => {
                         let AppState::Editing(editing) = prev else {
                             tracing::warn!(
@@ -6656,8 +6441,6 @@ impl ApplicationHandler for App {
                         self.state = enter_scene_wizard(editing);
                     }
                     EditingTransition::ExitGoLive => {
-                        // `mut` is only needed in v3 builds where the lighting
-                        // path mutates the state; suppress the non-v3 warning.
                         #[allow(unused_mut)]
                         let AppState::GoLive(mut editing) = prev else {
                             // Already in Editing (double-click race); restore.
@@ -6716,13 +6499,13 @@ impl ApplicationHandler for App {
         //
         //   • Save / SaveAs: only meaningful in Editing / GoLive. No-op
         //     silently when state is Booting / Launcher / Failed. Requires
-        //     the `v3` feature (same gate as RequestSave / RequestSaveAs in
+        //     the save pickers (same path as RequestSave / RequestSaveAs in
         //     the control-panel dispatch arm).
         //
         //   • Open: only meaningful in Editing / GoLive. Opens a blocking
         //     `rfd` picker; on success, loads the chosen `.rmap.json`,
         //     replaces project state, and rebuilds layers. No-op silently
-        //     when not in Editing. Requires `v3` (same gate as save pickers).
+        //     when not in Editing.
         //
         //   • Quit: always honoured regardless of AppState. Equivalent to
         //     `CloseRequested` on the output window.
@@ -6736,7 +6519,7 @@ impl ApplicationHandler for App {
         //
         // Error handling: on Project::load failure, log and discard — no
         // toast yet (V31.4.2 does not add new error-reporting infra).
-        #[cfg(all(target_os = "macos", feature = "v3"))]
+        #[cfg(target_os = "macos")]
         {
             let actions = crate::macos::menu::drain_pending();
             for action in actions {
@@ -6866,7 +6649,6 @@ impl ApplicationHandler for App {
                                 match crate::calibration::CalibrationFile::load(&path) {
                                     Ok(cal) => {
                                         let unmatched = state.apply_calibration(cal);
-                                        #[cfg(feature = "v3")]
                                         for (slot_id, display_name) in unmatched {
                                             tracing::warn!(
                                                 slot_id = %slot_id,
@@ -6967,7 +6749,6 @@ impl ApplicationHandler for App {
         // override ControlFlow to Poll so the deadline check runs every
         // loop tick — Wait would suppress wakeups until a user event,
         // and the session's lifetime is wall-clock-driven.
-        #[cfg(feature = "v3")]
         if let AppState::Launcher(state) = &mut self.state {
             pump_test_session(state);
             if state.test_session.is_some() {
@@ -6981,7 +6762,6 @@ impl ApplicationHandler for App {
         // behind the wizard overlay and the wizard panel itself only paints
         // in response to RedrawRequested. Without this branch the wizard
         // renders its first frame and then freezes.
-        #[cfg(feature = "v3")]
         if let AppState::SceneWizard(wizard) = &mut self.state {
             for output in &wizard.editing.outputs {
                 output.window.request_redraw();
@@ -7016,7 +6796,6 @@ impl ApplicationHandler for App {
             // V31.2.3 — capture the live monitor UUID into output_target
             // before each autosave so crash recovery loads with the
             // correct projector pre-selected.
-            #[cfg(feature = "v3")]
             {
                 capture_uuid_into_project(state, event_loop);
                 crate::app::autosave::maybe_autosave(
@@ -7047,18 +6826,14 @@ mod tests {
     /// Editing, GoLive) from the inactive ones (Booting, Failed)
     /// per the macOS resume-guard contract.
     ///
-    /// Under v3 the `LauncherState` payload owns wgpu + winit
-    /// resources (003-T2.2) and so cannot be unit-constructed;
-    /// non-v3 keeps the legacy unit struct so the Launcher arm
-    /// stays directly assertable. The structural property — the
-    /// `matches!` arms inside `is_running` — is identical for both
-    /// builds.
+    /// The `LauncherState` payload owns wgpu + winit resources
+    /// (003-T2.2) and so cannot be unit-constructed; the structural
+    /// property — the `matches!` arms inside `is_running` — is
+    /// asserted for the variants that can be built here.
     #[test]
     fn app_state_is_running_only_for_active_variants() {
         assert!(!AppState::Booting.is_running());
         assert!(!AppState::Failed(FailureKind::RenderInitFailed).is_running());
-        #[cfg(not(feature = "v3"))]
-        assert!(AppState::Launcher(LauncherState).is_running());
         // Editing / GoLive payloads cannot be constructed in a unit
         // test without bringing up wgpu, so the matches! check below
         // covers the remaining arms via the helper itself.
@@ -7083,17 +6858,6 @@ mod tests {
     /// so tracing logs always carry a discriminator.
     #[test]
     fn resume_guard_excludes_booting_and_failed() {
-        // Live sessions: re-resume must be suppressed.
-        //
-        // Under v3, LauncherState owns wgpu + winit resources (003-T2.2)
-        // so we can't construct the variant in a unit test. The same
-        // applies to Editing / GoLive — the `matches!` arms in
-        // `is_running` cover them structurally. Non-v3 keeps the
-        // legacy unit struct, so we assert the Launcher arm directly
-        // there.
-        #[cfg(not(feature = "v3"))]
-        assert!(AppState::Launcher(LauncherState).is_running());
-
         // Inactive states: re-resume must be allowed (so Failed can
         // retry).
         assert!(!AppState::Booting.is_running());
@@ -7104,8 +6868,6 @@ mod tests {
         let labels: &[&str] = &[
             AppState::Booting.kind_label(),
             AppState::Failed(FailureKind::RenderInitFailed).kind_label(),
-            #[cfg(not(feature = "v3"))]
-            AppState::Launcher(LauncherState).kind_label(),
         ];
         for label in labels {
             assert!(!label.is_empty());
@@ -7164,20 +6926,13 @@ mod tests {
     /// Editing/GoLive must be Poll; Booting/Launcher/Failed must
     /// be Wait so idle states don't burn battery.
     ///
-    /// Under v3 the `LauncherState` payload owns wgpu + winit
-    /// resources (003-T2.2) so we cannot unit-construct it here;
-    /// the structural property is preserved by the `match` in
-    /// `control_flow` itself. Non-v3 keeps the legacy unit struct
-    /// so the Launcher arm stays directly assertable.
+    /// The `LauncherState` payload owns wgpu + winit resources
+    /// (003-T2.2) so we cannot unit-construct it here; the structural
+    /// property is preserved by the `match` in `control_flow` itself.
     #[test]
     fn app_state_control_flow_per_variant() {
         assert!(matches!(
             AppState::Booting.control_flow(),
-            ControlFlow::Wait
-        ));
-        #[cfg(not(feature = "v3"))]
-        assert!(matches!(
-            AppState::Launcher(LauncherState).control_flow(),
             ControlFlow::Wait
         ));
         assert!(matches!(
@@ -7220,7 +6975,6 @@ mod tests {
     /// 003-T2.3 — `ProjectSource::Empty` resolves to a fresh blank
     /// project with no associated file path (Save As… picks the
     /// destination later).
-    #[cfg(feature = "v3")]
     #[test]
     fn resolve_project_source_empty_yields_blank_project() {
         use crate::controls::ProjectSource;
@@ -7237,7 +6991,6 @@ mod tests {
     /// `Project::load`. We round-trip a freshly-saved blank project
     /// through a tempfile so the test does not depend on any fixture
     /// shipped with the repo.
-    #[cfg(feature = "v3")]
     #[test]
     fn resolve_project_source_recent_path_round_trips() {
         use crate::controls::ProjectSource;
@@ -7271,7 +7024,6 @@ mod tests {
     /// surfaces a `ProjectError` rather than panicking; this test
     /// asserts the graceful-failure shape so future bundle wiring does
     /// not silently regress to a panic.
-    #[cfg(feature = "v3")]
     #[test]
     fn resolve_project_source_demo_fails_gracefully_when_bundle_missing() {
         use crate::controls::ProjectSource;
@@ -7295,7 +7047,6 @@ mod tests {
     /// developer doing `cargo install rmap` without the repo) — we
     /// don't fail CI for a missing optional bundle, but on a clean
     /// repo checkout the file IS present and the test runs.
-    #[cfg(feature = "v3")]
     #[test]
     fn demo_loads_clean() {
         use crate::controls::ProjectSource;
@@ -7364,7 +7115,6 @@ mod tests {
     /// `demo_loads_clean` for the `film-strip` demo: verifies the file
     /// resolves via `ProjectSource::Demo`, audits clean, and has the
     /// expected 4-layer horizontal-strip shape.
-    #[cfg(feature = "v3")]
     #[test]
     fn demo_loads_film_strip() {
         use crate::controls::ProjectSource;
@@ -7430,7 +7180,6 @@ mod tests {
     /// `demo_loads_film_strip` for the `test-grid` demo: verifies the file
     /// resolves via `ProjectSource::Demo`, audits clean, has 2 layers
     /// (SVG test grid + masked image verifier), and opens windowed.
-    #[cfg(feature = "v3")]
     #[test]
     fn demo_loads_test_grid() {
         use crate::controls::ProjectSource;
@@ -7509,7 +7258,6 @@ mod tests {
     /// file resolves via `ProjectSource::Demo`, audits clean, has exactly
     /// one `FxLayer` with the ripple-wash preset and a polygon mask, and
     /// opens windowed so it doesn't fullscreen on CI.
-    #[cfg(feature = "v3")]
     #[test]
     fn demo_loads_fx_ripple_wash() {
         use crate::controls::ProjectSource;
@@ -7591,7 +7339,6 @@ mod tests {
     /// route to `AppState::Failed(ProjectAuditCritical)`, not to
     /// `AppState::Editing`. The helper is extracted and unit-testable
     /// without bringing up wgpu / winit.
-    #[cfg(feature = "v3")]
     #[test]
     fn audit_critical_routes_to_failed() {
         use crate::project::audit::{AuditFinding, AuditKind, Severity};
@@ -7625,7 +7372,7 @@ mod tests {
     // FullscreenSwitchFailed` is constructible and routes to `AppState::Failed`.
     //
     // The actual transition (EnterGoLive → mem::replace → GoLive) is tested
-    // through `cargo nextest run --features v3` integration builds; the
+    // through `cargo nextest run` integration builds; the
     // state-machine shape is tested below without wgpu resources.
     // -----------------------------------------------------------------------
 
@@ -7635,7 +7382,6 @@ mod tests {
     /// `matches!(self, Editing(_) | GoLive(_))` so the property follows from
     /// the match arm, not from runtime state. Verified here to catch any
     /// future refactor that accidentally splits the arms.
-    #[cfg(feature = "v3")]
     #[test]
     fn go_live_state_machine_properties() {
         // `GoLive` cannot be constructed in a unit test (EditingState owns wgpu
@@ -7665,7 +7411,6 @@ mod tests {
     /// routes to `AppState::Failed`. The helper `failed_state_for_*` pattern
     /// from T1.2 is extended for the fullscreen-switch failure path so tests
     /// can verify the routing without bringing up wgpu/winit.
-    #[cfg(feature = "v3")]
     #[test]
     fn fullscreen_switch_failure_routes_to_failed() {
         let s = AppState::Failed(FailureKind::FullscreenSwitchFailed {
@@ -7688,7 +7433,6 @@ mod tests {
     /// 003-T4.17: `EditingTransition` variants are constructible and have the
     /// correct discriminants. Verifies that the enum doesn't accidentally
     /// collapse or merge variants under cfg transforms.
-    #[cfg(feature = "v3")]
     #[test]
     fn editing_transition_variants_constructible() {
         let enter_both = EditingTransition::EnterGoLive(crate::controls::GoLiveTarget::Both);
@@ -7715,7 +7459,6 @@ mod tests {
     /// `ClosePreview` exist as variants of the `Command` enum and match
     /// correctly — regression guard so a future refactor doesn't accidentally
     /// remove or rename them.
-    #[cfg(feature = "v3")]
     #[test]
     fn go_live_commands_constructible() {
         assert!(matches!(Command::EnterGoLive, Command::EnterGoLive));
@@ -7736,7 +7479,6 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// `bar_index` at t=0 returns 0 regardless of BPM.
-    #[cfg(feature = "v3")]
     #[test]
     fn bar_index_zero_at_start() {
         assert_eq!(bar_index(0.0, 120.0), 0);
@@ -7744,7 +7486,6 @@ mod tests {
     }
 
     /// At 120 BPM, 4 beats = 2 seconds. Bar 1 starts at 2 s, bar 4 at 8 s.
-    #[cfg(feature = "v3")]
     #[test]
     fn bar_index_at_120bpm() {
         // 120 BPM → 0.5 s/beat → 2 s/bar
@@ -7755,7 +7496,6 @@ mod tests {
     }
 
     /// `crossed_n_bar_boundary` is false when no N-boundary is crossed.
-    #[cfg(feature = "v3")]
     #[test]
     fn no_boundary_crossed_within_block() {
         // prior=0, curr=3, n=4 → both in block 0 → no crossing
@@ -7767,7 +7507,6 @@ mod tests {
     }
 
     /// `crossed_n_bar_boundary` fires exactly when moving into a new block.
-    #[cfg(feature = "v3")]
     #[test]
     fn boundary_crossed_at_multiples() {
         // prior=3, curr=4, n=4 → block 0→1 → crossed
@@ -7784,7 +7523,6 @@ mod tests {
 
     /// Slow-frame safety: prior=3, bar jumps to 5, n=4. Bar 4 was crossed
     /// between frames even though current bar_idx is not 4. Must fire.
-    #[cfg(feature = "v3")]
     #[test]
     fn slow_frame_no_missed_boundary() {
         // prior=3 (block 0), curr=5 (block 1), n=4 → crossed
@@ -7795,7 +7533,6 @@ mod tests {
     }
 
     /// No spurious fire at session start (prior=0, bar=0).
-    #[cfg(feature = "v3")]
     #[test]
     fn no_fire_at_session_start() {
         // Both 0 → same block → no crossing
@@ -7804,7 +7541,6 @@ mod tests {
 
     /// After arming, bar must advance past a boundary before it fires.
     /// Simulates: arm at bar 7 (n=4), clock still at bar 7 → no fire.
-    #[cfg(feature = "v3")]
     #[test]
     fn no_fire_before_boundary() {
         // prior=7, curr=7 (same tick, or tiny advance within bar 7) → no cross
@@ -7818,7 +7554,6 @@ mod tests {
     /// last-press-wins: re-arming a cue replaces the previous pending.
     /// At the pure-type level, `pending_cue = Some(3)` after pressing
     /// cue 5 then cue 3.
-    #[cfg(feature = "v3")]
     #[test]
     fn last_press_wins_type_level() {
         // Simulate the state side of apply_command with quantize Some(4).
@@ -7833,7 +7568,6 @@ mod tests {
     }
 
     /// `crossed_n_bar_boundary` with n=8: boundary only at bar 8.
-    #[cfg(feature = "v3")]
     #[test]
     fn quantize_8_boundary_arithmetic() {
         assert!(!crossed_n_bar_boundary(0, 7, 8));
@@ -7845,7 +7579,6 @@ mod tests {
     /// V31.7.3 — `Clock::set_elapsed` test helper returns the set value
     /// within ±1 ms. (Mirrors the clock.rs unit test; placed here too
     /// since the bar-boundary tests rely on it.)
-    #[cfg(feature = "v3")]
     #[test]
     fn set_elapsed_for_test_helper_accuracy() {
         use std::time::Duration;
@@ -7862,7 +7595,6 @@ mod tests {
 
     /// V31.7.3 — verify that at 8 s elapsed at 120 BPM, `bar_index` returns
     /// exactly 4, confirming the bar-4 boundary fires correctly.
-    #[cfg(feature = "v3")]
     #[test]
     fn bar_index_at_boundary_after_set_elapsed() {
         use std::time::Duration;
@@ -7882,7 +7614,6 @@ mod tests {
     /// state and NOT fire. Tested at the pure-type level (the full function
     /// requires EditingState, but the invariant is: off-branch writes
     /// `pending_cue = None`).
-    #[cfg(feature = "v3")]
     #[test]
     fn quantize_off_path_clears_pending_at_type_level() {
         // Simulate what process_pending_cue does in the quantize=None branch:
@@ -7976,7 +7707,6 @@ mod tests {
 
     // P0.7.2: reconcile_output_targets tests.
     // These test the pure data-reconciliation logic without bringing up wgpu.
-    #[cfg(feature = "v3")]
     mod reconcile_tests {
         use super::super::reconcile_output_targets;
         use crate::project::schema::{OutputTarget, Project};

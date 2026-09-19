@@ -30,8 +30,6 @@
 //! via [`section_header`] so they pop against the body text. Mirrors
 //! the glossary's "headline" colour treatment so the two surfaces
 //! feel like one design system.
-//!
-//! This module is `#[cfg(feature = "v3")]`-only; see `src/windows/mod.rs`.
 
 use egui::Ui;
 
@@ -172,10 +170,7 @@ pub fn show(
             // Advanced panel skips its duplicate. Avoids egui Grid-ID
             // collisions (`rmap_rgb_matrix_grid_0` would appear in both
             // surfaces simultaneously otherwise).
-            #[cfg(feature = "v3")]
             let suppress_per_output = st.output_panel_open;
-            #[cfg(not(feature = "v3"))]
-            let suppress_per_output = false;
 
             if !suppress_per_output {
                 match project.output_targets.len() {
@@ -244,7 +239,6 @@ pub fn show(
                     // FxLayer and fall through to the standard order for all
                     // other layer kinds.
                     // --------------------------------------------------------
-                    #[cfg(feature = "v3")]
                     if matches!(project.layers[layer_idx].kind, LayerKind::FxLayer { .. }) {
                         // P2.8.1 / P2.8.4 — preset browser trigger buttons.
                         ui.horizontal(|ui| {
@@ -364,7 +358,6 @@ pub fn show(
                     // P0.4.3 — Video-specific controls. Only rendered when the
                     // selected layer is a LayerKind::Video.
                     // --------------------------------------------------------
-                    #[cfg(feature = "v3")]
                     if matches!(project.layers[layer_idx].kind, LayerKind::Video { .. }) {
                         egui::CollapsingHeader::new("Video")
                             .id_salt(HDR_VIDEO)
@@ -857,7 +850,6 @@ fn show_placement_section(ui: &mut Ui, project: &Project, layer_idx: usize) {
 ///
 /// This function is only called when the layer is an FxLayer; callers must
 /// ensure that invariant.
-#[cfg(feature = "v3")]
 fn show_fx_params_section(
     ui: &mut Ui,
     project: &mut Project,
@@ -1450,7 +1442,7 @@ fn show_project_section(
     ui.add_space(4.0);
 
     // V31.10.4: crossfade duration slider — surfaces the field that previously
-    // only had a v2-Scenes-tab UI. The v3 cue strip is the canonical recall
+    // only had a tabbed UI. The cue strip is the canonical recall
     // surface, so the project-level crossfade knob lives here in the Project
     // section. Crossfade only fires when both scenes share layer topology
     // (same layer paths in the same order); structural changes snap instantly

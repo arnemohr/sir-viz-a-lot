@@ -388,7 +388,7 @@ impl ProjectAudit {
         // the live monitors carries a matching UUID. Only emitted when
         // `live_monitor_uuids` is non-empty (i.e. the caller passed live
         // monitor data) so that callers that only populate `monitor_count`
-        // (older call sites, non-v3 paths) don't produce spurious findings.
+        // (older call sites) don't produce spurious findings.
         // P0.7.2: walk all targets (same multi-output prefix convention as above).
         for (target_idx, target) in project.output_targets.iter().enumerate() {
             if let Some(ref uuid) = target.uuid {

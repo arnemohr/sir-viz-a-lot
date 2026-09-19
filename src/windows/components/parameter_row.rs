@@ -3,7 +3,7 @@
 //!
 //! Per roadmap Appendix B: `label · unit · spinner · binding-picker
 //! · learn-state pill`. The widget is a builder that lets callers
-//! assemble the row without committing to the v3 parameter-edit
+//! assemble the row without committing to the parameter-edit
 //! plumbing yet — P0.2.3b/c migrate the existing modulator rows to
 //! this shape; P0.2.4 (OSC patch panel) and P0.2.5 (MIDI-learn) add
 //! the remaining UX.
@@ -35,7 +35,7 @@ use super::binding_picker::{BindingSource, binding_picker};
 
 /// Outcome of one render pass of the row. The caller inspects this
 /// to dispatch a `Mutation` (the row itself stays Mutation-free so
-/// it can render in non-v3 builds too).
+/// it can render without an undo stack too).
 #[derive(Debug, Clone, Default)]
 pub struct RowOutcome {
     /// Operator picked a different binding source. The caller

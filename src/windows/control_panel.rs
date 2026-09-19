@@ -7,26 +7,14 @@
 //! egui control panel: effects per layer, layer order, warp corners, scenes, gamma.
 
 use std::path::Path;
-#[cfg(not(feature = "v3"))]
-use std::path::PathBuf;
 
 use egui::Ui;
 use serde::Deserialize;
 
 use crate::effects::{Effect, EffectNode};
 use crate::modulators::Modulator;
-#[cfg(feature = "v3")]
 use crate::project::command::{ModulatorField, Mutation};
 use crate::project::schema::Project;
-// BlendMode + Scene + schema module only needed in v2 tab functions.
-#[cfg(not(feature = "v3"))]
-use crate::project::schema;
-#[cfg(not(feature = "v3"))]
-use crate::project::schema::BlendMode;
-// snapshot only needed in v2 Scenes tab.
-#[cfg(not(feature = "v3"))]
-use crate::project::snapshot;
-#[cfg(feature = "v3")]
 use crate::windows::anim;
 use crate::windows::scene_editor::{self, SceneEditorState};
 use crate::windows::theme;
@@ -46,7 +34,6 @@ use crate::windows::theme;
 /// `id` must be unique per slider on screen; pass a literal like
 /// `"gamma"`. Egui derives the actual widget id from the parent
 /// `Ui` plus this string.
-#[cfg(feature = "v3")]
 pub(super) fn command_slider(
     ui: &mut Ui,
     id: &str,
@@ -77,7 +64,6 @@ pub(super) fn command_slider(
 
 /// 003-T1.18 — checkbox companion to [`command_slider`]. Boolean
 /// toggles have no drag, so the helper just emits on `changed()`.
-#[cfg(feature = "v3")]
 pub(super) fn command_checkbox(ui: &mut Ui, label: &str, project_value: bool) -> Option<bool> {
     let mut shown = project_value;
     let resp = ui.checkbox(&mut shown, label);
@@ -92,7 +78,6 @@ pub(super) fn command_checkbox(ui: &mut Ui, label: &str, project_value: bool) ->
 /// [`command_slider`]: the project value stays put while the user
 /// drags, and we emit on commit. Returns `Some(new)` once the
 /// edit finalises, `None` while interacting.
-#[cfg(feature = "v3")]
 pub(super) fn command_dragvalue_u32(
     ui: &mut Ui,
     id: &str,
@@ -124,7 +109,6 @@ pub(super) fn command_dragvalue_u32(
 /// [`command_dragvalue_u32`] but for floating-point values. Returns
 /// `Some(new)` once the edit finalises (tolerance 1e-6), `None` while
 /// interacting or when the value did not change.
-#[cfg(feature = "v3")]
 pub(super) fn command_dragvalue_f32(
     ui: &mut egui::Ui,
     id: &str,
@@ -190,7 +174,6 @@ fn bpm_divisor_preset_label(divisor: f32) -> &'static str {
 
 /// 003-T1.18 / PCleanup.bpm — command-style combo for `Modulator::Bpm.divisor`.
 /// Returns `Some(new_divisor)` when the operator picks a different preset.
-#[cfg(feature = "v3")]
 pub(super) fn bpm_divisor_combo(ui: &mut Ui, id: &str, project_value: f32) -> Option<f32> {
     let mut picked: Option<f32> = None;
     egui::ComboBox::from_id_salt(ui.id().with("rmap_bpm_divisor").with(id))
@@ -205,26 +188,6 @@ pub(super) fn bpm_divisor_combo(ui: &mut Ui, id: &str, project_value: f32) -> Op
         });
     ui.label("rate");
     picked
-}
-
-/// Non-v3 sibling of [`bpm_divisor_combo`]. Mutates `divisor` in place
-/// because the non-v3 path doesn't route through the undo stack.
-#[cfg(not(feature = "v3"))]
-pub(super) fn bpm_divisor_combo_direct(ui: &mut Ui, id: &str, divisor: &mut f32) {
-    let initial = *divisor;
-    egui::ComboBox::from_id_salt(ui.id().with("rmap_bpm_divisor_direct").with(id))
-        .selected_text(bpm_divisor_preset_label(*divisor))
-        .show_ui(ui, |ui| {
-            for &(div, label) in BPM_DIVISOR_PRESETS {
-                if ui
-                    .selectable_label((div - initial).abs() < 1e-6, label)
-                    .clicked()
-                {
-                    *divisor = div;
-                }
-            }
-        });
-    ui.label("rate");
 }
 
 /// One named effect-chain bundle authored as JSON in `assets/presets/`.
@@ -283,58 +246,24 @@ pub fn load_presets_from_disk() -> Vec<Preset> {
     out
 }
 
-// 003-T3.27: ControlTab and the tab field are v2-only. Under v3 these
-// items do not exist at all; the cfg gate replaces the old dual-mode
-// dead_code allow so the v3 build never accidentally references them.
-#[cfg(not(feature = "v3"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ControlTab {
-    Scene,
-    Layers,
-    Scenes,
-}
-
-#[cfg(not(feature = "v3"))]
-impl Default for ControlTab {
-    fn default() -> Self {
-        // T-M9-02: Scene is the v2 default — operators see the live preview
-        // first, the slider tabs are secondary.
-        Self::Scene
-    }
-}
-
 #[derive(Default)]
 pub struct ControlPanelState {
-    #[cfg(not(feature = "v3"))]
-    pub tab: ControlTab,
     pub selected_layer: usize,
     /// 003-T1.18 — `Mutation`s emitted by `command_*` helpers during
     /// the current `show()` call. The app drains this after the
     /// frame and routes each entry through `EditingState.undo_stack`
     /// so every always-visible binding becomes Cmd-Z reversible.
     /// v2 builds carry no undo machinery; the field is gated.
-    #[cfg(feature = "v3")]
     pub pending_mutations: Vec<Mutation>,
     /// P2.5.6 — `Toast`s to push into `EditingState.toast_queue` after
     /// the control panel frame. Drained by `app.rs` alongside
-    /// `pending_mutations`. Gated on `v3` (toast infrastructure requires
-    /// the undo/command wiring that v3 introduces).
-    #[cfg(feature = "v3")]
+    /// `pending_mutations`.
     pub pending_toasts: Vec<crate::windows::toast::Toast>,
     /// P0.4.3 — `VideoControl` messages to dispatch to worker threads
     /// during this frame. Each entry is `(layer_idx, message)`. The app
     /// drains this alongside `pending_mutations` and routes each message
-    /// to `state.layers[layer_idx].video_control` via `try_send`. Gated
-    /// with `pending_mutations` since both require v3 undo infrastructure.
-    #[cfg(feature = "v3")]
+    /// to `state.layers[layer_idx].video_control` via `try_send`.
     pub pending_video_controls: Vec<(usize, crate::video_layer::VideoControl)>,
-    /// Buffer for the Layers tab "add layer" path field. Under v3 the layer
-    /// list lives in layer_strip; these fields exist on the shared struct for
-    /// API compatibility but are only read from v2 code paths.
-    #[cfg_attr(feature = "v3", allow(dead_code))]
-    pub new_layer_path_input: String,
-    #[cfg_attr(feature = "v3", allow(dead_code))]
-    pub add_layer_error: String,
     /// Target path for **Save** in the Project file panel (`*.rmap.json`).
     pub project_save_path: String,
     pub project_save_message: String,
@@ -346,23 +275,20 @@ pub struct ControlPanelState {
     pub presets_loaded: bool,
     /// Selected preset index in the Effects-tab dropdown; reset on layer change.
     pub preset_picker_index: usize,
-    /// 003-T3.1 + P1.UX: when true under `--features v3`, the
-    /// **Controls** window (renamed from "Advanced") opens as a
-    /// floating egui window alongside the canvas. Toggled by the
-    /// toolbar button; v2 builds ignore this flag (tabbed UI stays).
+    /// 003-T3.1 + P1.UX: when true, the **Controls** window (renamed
+    /// from "Advanced") opens as a floating egui window alongside the
+    /// canvas. Toggled by the toolbar button.
     pub controls_open: bool,
     /// 003-T4.2 — per-session cache of egui `TextureHandle`s for scene
     /// thumbnails, keyed by a hash of the thumbnail pixel bytes. Rebuilt
     /// automatically when a scene is saved with a new thumbnail; stale
     /// entries (from deleted scenes) are evicted lazily across frames since
     /// the set is small (≤ 9 tiles in practice).
-    #[cfg(feature = "v3")]
     pub thumbnail_cache: crate::windows::cue_strip::ThumbnailCache,
     /// 003-T5.12 — whether the in-app Glossary window is visible. Toggled
     /// by the "Glossary" button in the toolbar right section. The window
     /// renders all [`GlossaryTerm`] entries in a scrollable popup so the
     /// operator can scan the full vocabulary without hovering over each label.
-    #[cfg(feature = "v3")]
     pub glossary_open: bool,
     /// P0.7.5 — whether the Output panel is rendered as a peer right-side
     /// `SidePanel` (alongside Advanced, not inside it). Toggled by the
@@ -373,20 +299,16 @@ pub struct ControlPanelState {
     /// for v0.4 we ship a plain toolbar toggle that reaches the same
     /// `OutputPanel` content. Advanced's embedded OutputPanel header
     /// (P0.8.1) co-exists with this — the two paths reach identical UI.
-    #[cfg(feature = "v3")]
     pub output_panel_open: bool,
     /// P2.8.1 — floating preset library browser modal.
-    #[cfg(feature = "v3")]
     pub preset_browser: crate::windows::preset_browser::PresetBrowserWindow,
     /// P6.3.1 — which cue tile is selected for detail editing.
     /// `None` when no cue has been clicked this session. Clicking a tile
     /// (via `SceneRecall`) also sets this index so the detail panel
     /// becomes visible immediately.
-    #[cfg(feature = "v3")]
     pub selected_cue: Option<usize>,
     /// P6.10.2 — whether the audio bands strip is expanded (80 px) or
     /// collapsed (36 px icon bar). Toggled by the chevron button. Session-only.
-    #[cfg(feature = "v3")]
     pub audio_bands_expanded: bool,
     /// T1.9 — when true, the per-layer effect chain is skipped entirely
     /// (all nodes bypass). Session-only; not in project snapshot, not undoable.
@@ -402,69 +324,58 @@ pub struct ControlPanelState {
 pub enum ControlPanelAction {
     None,
     /// Reload GPU layer runtime from `project.layers` paths.
-    // Under v3, layer adds route through advanced.rs / layer_strip; under v2
-    // show_layers_tab returns this variant. app.rs matches it in all builds.
-    #[cfg_attr(feature = "v3", allow(dead_code))]
+    // No UI surface emits this today (layer adds route through
+    // `advanced.rs` / `layer_strip`), but `app.rs` still dispatches it;
+    // 007-T1.2's browser re-emits it on add/remove.
+    #[allow(dead_code)]
     RebuildLayers,
     /// Operator clicked "recall" on a scene slot. App routes through the same
     /// scheduling logic as the keyboard hotkey so crossfade
     /// (`Project::crossfade_duration_s`) is honored from the UI too.
-    // Under v3, scene recall is keyboard-driven; the v2 Scenes tab returns this
-    // variant. app.rs matches it in all builds.
-    #[cfg_attr(feature = "v3", allow(dead_code))]
+    // Superseded by `EmitCommand(Command::SceneRecall)`, which the cue
+    // strip uses; kept because `app.rs` still dispatches the variant.
+    #[allow(dead_code)]
     SceneRecall(usize),
     /// 003-T3.4: toolbar Undo button clicked. App drains through `undo_stack.undo`.
-    #[cfg(feature = "v3")]
     RequestUndo,
     /// 003-T3.4: toolbar Redo button clicked. App drains through `undo_stack.redo`.
-    #[cfg(feature = "v3")]
     RequestRedo,
     /// 003-T3.23: show-day strip button clicked. App routes through
     /// `apply_command` so telemetry sees one canonical event regardless
     /// of whether the action came from the keyboard or this button.
-    #[cfg(feature = "v3")]
     EmitCommand(crate::controls::Command),
     /// 003-T4.8: toolbar "Save" button clicked. App writes the project to
     /// the current `project_file_path`, or falls back to a Save-as picker
     /// if no path is known yet.
-    #[cfg(feature = "v3")]
     RequestSave,
     /// 003-T4.8: toolbar "Save as…" button clicked. App opens the rfd Save
     /// dialog via `Command::OpenSaveAsPicker`.
-    #[cfg(feature = "v3")]
     RequestSaveAs,
     /// 003-T4.17: toolbar "Go live" button clicked while in `Editing`.
     /// App transitions `Editing → GoLive` and calls `set_fullscreen(true)` on
     /// the outputs named by the target. With a single output the toolbar
     /// always sends `Both` (its only output goes fullscreen); with two
     /// outputs the toolbar's split button picks either `Both` or `LeadOnly`.
-    #[cfg(feature = "v3")]
     RequestEnterGoLive(crate::controls::GoLiveTarget),
     /// 003-T4.17: toolbar "Stop" button clicked while in `GoLive`.
     /// App transitions `GoLive → Editing` and calls `set_fullscreen(false)`.
-    #[cfg(feature = "v3")]
     RequestExitGoLive,
     /// 003-T4.16a: toolbar "Preview" button clicked while preview is closed.
     /// App opens a `PreviewWindow` on the primary display.
-    #[cfg(feature = "v3")]
     RequestOpenPreview,
     /// 003-T4.16a: toolbar "Close preview" button clicked while preview is open.
     /// App drops `EditingState::preview_window`.
-    #[cfg(feature = "v3")]
     RequestClosePreview,
     /// 004-V31.8.2: thumbnail in the control-window header was clicked while
     /// the preview window is already open. App brings the preview window to
     /// front via `Window::focus_window()`.
-    #[cfg(feature = "v3")]
     FocusPreview,
     /// P4.4.1 — operator clicked "New scene from template" in the toolbar.
     /// App transitions `Editing → SceneWizard` via `enter_scene_wizard`.
-    #[cfg(feature = "v3")]
     RequestEnterSceneWizard,
     /// P6.6.2 — operator changed the global BPM-quantize override in the
     /// transport HUD. App writes directly to `EditingState.transport`.
     /// `None` = fall back to per-cue settings; `Some(q)` = override all cues.
-    #[cfg(feature = "v3")]
     SetGlobalQuantize(Option<crate::project::schema::BpmQuantize>),
 }
 
@@ -480,52 +391,40 @@ pub struct ControlPanelInputs {
     pub output_size: (u32, u32),
     /// 003-T2.17: time elapsed since the editor began constructing, used
     /// by `show_scene_tab` to animate the "Connecting to projector…"
-    /// dot pattern while `scene_texture` is `None`. `None` for v2 builds
-    /// (the connecting copy is v3-only); the v2 default still shows the
-    /// dev-log line so existing log-scraping habits don't silently break.
-    #[cfg(feature = "v3")]
+    /// dot pattern while `scene_texture` is `None`.
     pub session_age: std::time::Duration,
     /// 003-T3.4: `true` when `undo_stack` has entries — disables the Undo
     /// toolbar button when the stack is empty so the operator gets immediate
-    /// visual feedback. v3-only; v2 has no undo stack.
-    #[cfg(feature = "v3")]
+    /// visual feedback.
     pub can_undo: bool,
     /// 003-T3.4: `true` when `undo_stack` has redo entries — disables the
     /// Redo toolbar button when nothing has been undone yet.
-    #[cfg(feature = "v3")]
     pub can_redo: bool,
     /// 003-T3.23: snapshot of the four output-state booleans the show-day
     /// strip reads. Populated from `state.output.state` at the call site in
     /// `app.rs` so the UI never borrows `EditingState` directly.
-    #[cfg(feature = "v3")]
     pub output_state_snapshot: crate::windows::show_day_strip::OutputStateSnapshot,
     /// 003-T4.9: display name derived from `project_file_path` file stem, or
     /// `"Untitled show"` when no file path is set. Derived at the call site
     /// in `app.rs` so it doesn't need to be stored on `EditingState`.
-    #[cfg(feature = "v3")]
     pub project_name: String,
     /// 003-T4.9: `true` when the project has unsaved mutations. The toolbar
     /// shows a "• " prefix on the project name when this is set (T4.10).
-    #[cfg(feature = "v3")]
     pub dirty: bool,
     /// 003-T4.4 — active crossfade indicator for the cue strip.
     /// `Some((target_scene_idx, progress_0_to_1))` while a crossfade is
     /// in flight; `None` when no fade is active.
-    #[cfg(feature = "v3")]
     pub crossfade_progress: Option<(usize, f32)>,
     /// 003-T4.17 — `true` when the app is in `AppState::GoLive`. The toolbar
     /// uses this to show "Stop" instead of "Go live" on the same button slot.
-    #[cfg(feature = "v3")]
     pub is_go_live: bool,
     /// Number of output windows (1 = single projector; 2 = Lead + Follow).
     /// The toolbar uses this to decide whether to render the Go-live split
     /// button: a single output always goes live, two outputs offer
     /// `Both` / `Lead only`.
-    #[cfg(feature = "v3")]
     pub output_count: usize,
     /// 003-T4.16a — `true` when `EditingState::preview_window` is `Some`.
     /// The toolbar uses this to toggle the Preview button label.
-    #[cfg(feature = "v3")]
     pub has_preview: bool,
     /// 003-T4.11 — human-readable monitor names from
     /// `crate::monitors::list()` (macOS: `NSScreen::localizedName`; other
@@ -533,25 +432,21 @@ pub struct ControlPanelInputs {
     /// Index `i` corresponds to `event_loop.available_monitors().nth(i)`.
     /// Used by the Advanced > Project section to show e.g.
     /// `"Output: BenQ TH685"` instead of the bare index.
-    #[cfg(feature = "v3")]
     pub monitor_names: Vec<String>,
     /// V31.7.2 — live BPM telemetry from the clock: current BPM, last tap
     /// source, and last tap timestamp. Used by the toolbar BPM HUD badge.
-    #[cfg(feature = "v3")]
     pub bpm_telemetry: crate::clock::BpmTelemetry,
     /// V31.7.3 — index of the cue currently armed-and-waiting for a
     /// quantize boundary, if any. `None` when no cue is pending or when
     /// quantize is off. The cue strip renders the pending tile with the
     /// same "armed" (accent-border) visual used for a crossfade target so
     /// the operator can see the pending-fire at a glance.
-    #[cfg(feature = "v3")]
     pub pending_cue: Option<usize>,
     /// P1.6.1 — texture-upload queue's running drop count. Snapshotted
     /// at the call site from `state.texture_upload_queue.dropped_count()`
     /// so the diagnostics widget can aggregate it with the audio
     /// counter without holding a reference into `EditingState`. Closes
     /// P0.3.2's deferred wiring (the video worker is now a real producer).
-    #[cfg(feature = "v3")]
     pub texture_upload_dropped: u64,
     /// P5.9.1 — `true` when the DMX lighting thread sent packets within the
     /// last ~2 s. Drives the DMX activity LED in the diagnostics strip.
@@ -563,7 +458,6 @@ pub struct ControlPanelInputs {
     pub dmx_packet_rate: u64,
     /// P6.4.1 — snapshot of the transport state for three-state tile rendering.
     /// `None` when transport is not yet initialised or in a non-Editing state.
-    #[cfg(feature = "v3")]
     pub transport: Option<crate::transport::TransportState>,
 }
 
@@ -577,32 +471,13 @@ pub fn show(
 ) -> ControlPanelAction {
     let mut action = ControlPanelAction::None;
 
-    // 003-T3.1: under `--features v3`, the canvas IS the control window.
-    // Hide the v2 tab strip; the scene preview becomes the central
-    // surface. The previous Effects/Layers/Mapping/Scenes tab contents
-    // move to the Advanced disclosure panel (T3.11+ refines layout;
-    // T3.4 wires a toolbar button to toggle `advanced_open`).
-    //
-    // v2 builds keep the tabbed UI unchanged.
-    // 003-T3.6: Mapping tab removed; v2 strip is now Scene/Effects/Layers/Scenes.
-    #[cfg(not(feature = "v3"))]
-    egui::Panel::top("rmap_tabs")
-        .resizable(false)
-        .show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut st.tab, ControlTab::Scene, "Scene");
-                ui.selectable_value(&mut st.tab, ControlTab::Layers, "Layers");
-                ui.selectable_value(&mut st.tab, ControlTab::Scenes, "Scenes");
-            });
-        });
-
     // 003-T3.1: Advanced side panel — collapsible right-edge container
     // for the legacy tab content during the canvas-merge transition.
     // Closed by default; T3.4's Advanced button + T3.11+ content
     // reorganisation populate the proper UI. For now, stack the
-    // Effects/Layers/Mapping/Scenes editors so an operator running v3
-    // can still reach those controls while the proper inspector
-    // (T3.3) and Advanced disclosure (T3.11) are in flight.
+    // Effects/Layers/Mapping/Scenes editors so an operator can still
+    // reach those controls while the proper inspector (T3.3) and
+    // Advanced disclosure (T3.11) are in flight.
 
     // 003-T3.3 + P1.UX: selection-driven inspector. The Layer-selection
     // controls moved into the Controls window's "Selected layer"
@@ -617,7 +492,6 @@ pub fn show(
     // visually the image *jumped* during selection. A floating window
     // sits over the canvas without consuming layout width, so the
     // canvas stays still.
-    #[cfg(feature = "v3")]
     {
         let inspector_visible = matches!(
             scene.selected,
@@ -657,7 +531,6 @@ pub fn show(
     //  • Window's built-in close button + drag-to-move match what
     //    the glossary already does, so the two floating surfaces
     //    feel consistent.
-    #[cfg(feature = "v3")]
     if st.controls_open {
         let ctx = ui.ctx().clone();
         let mut still_open = true;
@@ -703,7 +576,6 @@ pub fn show(
     // P2.8.1 — Preset library browser modal. Rendered every frame (the
     // modal itself gates on `st.preset_browser.open`). The browser
     // pushes mutations / toasts into `st` via the shared state.
-    #[cfg(feature = "v3")]
     {
         let ctx = ui.ctx().clone();
         // Split the borrow: extract what we need from st.preset_browser
@@ -721,7 +593,6 @@ pub fn show(
     // Mutual exclusion with Advanced's per-output sections is enforced
     // inside `advanced::show` (it checks `st.output_panel_open` and
     // skips the duplicate surfaces) — keeps egui Grid IDs unique.
-    #[cfg(feature = "v3")]
     {
         const OUTPUT_PANEL_MAX_WIDTH: f32 = 360.0;
         let out_anim_id = ui.id().with("output_panel_open");
@@ -749,10 +620,8 @@ pub fn show(
         }
     }
 
-    // 003-T3.2: layer thumbnail strip on the left edge. Only under v3;
-    // v2 builds keep the tabbed UI unchanged. Rendered BEFORE the
-    // CentralPanel so egui's panel layout claims the left edge first.
-    #[cfg(feature = "v3")]
+    // 003-T3.2: layer thumbnail strip on the left edge. Rendered BEFORE
+    // the CentralPanel so egui's panel layout claims the left edge first.
     egui::SidePanel::left("rmap_layer_strip")
         .resizable(false)
         // Width sized so the row's interior fits cleanly:
@@ -783,7 +652,6 @@ pub fn show(
     // innermost (last declared). show_day_strip is declared FIRST so it
     // occupies the outermost bottom edge. cue_strip is declared SECOND so
     // it sits directly above show_day_strip, i.e. between it and the canvas.
-    #[cfg(feature = "v3")]
     egui::TopBottomPanel::bottom("rmap_show_day_strip")
         .resizable(false)
         .show_inside(ui, |ui| {
@@ -804,7 +672,7 @@ pub fn show(
     // P6.10.2 — collapsed (36px) or expanded (80px) audio bands strip.
     // The strip is visible when the audio feature is active and a provider
     // is installed. A chevron button toggles collapse/expand.
-    #[cfg(all(feature = "v3", feature = "audio"))]
+    #[cfg(feature = "audio")]
     if crate::modulators::audio::is_audio_active() {
         let panel_h: f32 = if st.audio_bands_expanded { 80.0 } else { 36.0 };
         egui::TopBottomPanel::bottom("rmap_audio_bands_strip")
@@ -852,7 +720,6 @@ pub fn show(
     // 003-T4.2–T4.5: cue strip — horizontal row of scene tiles above the
     // show-day strip. Declared after show_day_strip so egui places it
     // between show_day_strip and the canvas (inner panel).
-    #[cfg(feature = "v3")]
     egui::TopBottomPanel::bottom("rmap_cue_strip")
         .resizable(false)
         .exact_size(crate::windows::cue_strip::STRIP_HEIGHT)
@@ -863,15 +730,12 @@ pub fn show(
                 &mut st.thumbnail_cache,
                 inputs.crossfade_progress,
                 // V31.7.3: pending-quantize cue index for armed-tile visual.
-                #[cfg(feature = "v3")]
                 inputs.pending_cue,
                 // P6.4.1: transport state for 3-state tile rendering.
-                #[cfg(feature = "v3")]
                 inputs.transport.as_ref(),
             ) {
                 // P6.3.1 — clicking a cue tile also selects it for the
                 // detail panel. The detail panel appears above the cue strip.
-                #[cfg(feature = "v3")]
                 if let crate::controls::Command::SceneRecall(idx) = cmd {
                     st.selected_cue = Some(idx);
                 }
@@ -888,7 +752,6 @@ pub fn show(
     // time row off. Wrapped in `ScrollArea::vertical` as a belt-and-
     // braces so a tighter window that can't afford ~230 px still keeps
     // every field reachable.
-    #[cfg(feature = "v3")]
     if let Some(cue_idx) = st.selected_cue {
         if let Some(cue) = project.cues.get(cue_idx).cloned() {
             let panel_height = 240.0_f32;
@@ -907,10 +770,9 @@ pub fn show(
     }
 
     egui::CentralPanel::default().show_inside(ui, |ui| {
-        // 003-T3.1: under v3 the canvas is always the central surface.
+        // 003-T3.1: the canvas is always the central surface.
         // T3.4 will replace this hard-coded scene render with toolbar +
         // mode-aware drawing.
-        #[cfg(feature = "v3")]
         {
             // 003-T3.4: real toolbar replacing the T3.1 temporary checkbox.
             if let Some(req) = crate::windows::toolbar::show(ui, project, st, scene, inputs) {
@@ -918,91 +780,11 @@ pub fn show(
             }
             show_scene_tab(ui, project, st, scene, inputs);
         }
-        // 003-T3.6: Mapping arm deleted; show_mapping_tab is gone.
-        #[cfg(not(feature = "v3"))]
-        match st.tab {
-            ControlTab::Scene => show_scene_tab(ui, project, st, scene, inputs),
-            ControlTab::Layers => {
-                if matches!(show_layers_tab(ui, project, st), ControlPanelAction::RebuildLayers) {
-                    action = ControlPanelAction::RebuildLayers;
-                }
-            }
-            ControlTab::Scenes => action = show_scenes_tab(ui, project, st),
-        }
-
-        // 003-T3.12 / T3.11: under v3 these blocks move into
-        // Advanced (Master section + Project section). v2 keeps them here.
-        #[cfg(not(feature = "v3"))]
-        {
-            ui.add_space(8.0);
-            egui::CollapsingHeader::new("Project file")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.label("Save / load JSON projects (*.rmap.json). Layer SVG paths are stored as-is.");
-                    ui.horizontal(|ui| {
-                        let edit = egui::TextEdit::singleline(&mut st.project_save_path)
-                            .desired_width(340.0)
-                            .hint_text("my_show.rmap.json");
-                        let resp = ui.add(edit);
-                        if resp.changed() {
-                            st.project_save_message.clear();
-                        }
-                        if ui.button("Save").clicked() {
-                            let trim = st.project_save_path.trim();
-                            if trim.is_empty() {
-                                st.project_save_message = "Enter a path ending in .rmap.json".into();
-                            } else if !trim.ends_with(".rmap.json") {
-                                st.project_save_message =
-                                    "Filename should end with .rmap.json".into();
-                            } else {
-                                match project.save(Path::new(trim)) {
-                                    Ok(()) => {
-                                        st.project_save_message =
-                                            format!("Saved to {}", trim);
-                                    }
-                                    Err(e) => {
-                                        st.project_save_message = format!("Save failed: {e}");
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    if !st.project_save_message.is_empty() {
-                        ui.label(&st.project_save_message);
-                    }
-                    #[cfg(feature = "v3")]
-                    {
-                        if let Some(new) =
-                            command_checkbox(ui, "Windowed output", project.output_windowed)
-                        {
-                            st.pending_mutations
-                                .push(project.set_output_windowed_mutation(new));
-                        }
-                    }
-                    #[cfg(not(feature = "v3"))]
-                    {
-                        ui.checkbox(&mut project.output_windowed, "Windowed output");
-                    }
-                    ui.label(
-                        "When saved in the project: opens a 1280×720 window on the output monitor instead of fullscreen. Restart rmap to apply.",
-                    );
-                });
-
-            ui.add_space(8.0);
-            egui::CollapsingHeader::new("Master (gamma)")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.add(egui::Slider::new(&mut project.gamma, 0.2..=4.0).text("gamma"));
-                    ui.add(egui::Slider::new(&mut project.brightness, -1.0..=1.0).text("brightness"));
-                    ui.add(egui::Slider::new(&mut project.contrast, 0.0..=4.0).text("contrast"));
-                });
-        }
     });
 
     // 003-T5.12 — in-app Glossary window. Rendered here (using the egui
     // context, not `ui`) so it floats over the panel layout. Toggled by
     // the "Glossary" button added to the toolbar's right section.
-    #[cfg(feature = "v3")]
     show_glossary_window(ui.ctx(), &mut st.glossary_open);
 
     action
@@ -1019,7 +801,6 @@ pub fn show(
 /// Called when a cue tile is selected. Dispatches `SetCueTiming` mutations
 /// through `st.pending_mutations` on drag-release (same pattern as
 /// `command_dragvalue_f32` — no undo-stack flood during drag).
-#[cfg(feature = "v3")]
 fn show_cue_detail_panel(
     ui: &mut egui::Ui,
     project: &Project,
@@ -1215,18 +996,12 @@ fn show_cue_detail_panel(
 fn show_scene_tab(
     ui: &mut Ui,
     project: &mut Project,
-    #[cfg_attr(not(feature = "v3"), allow(unused_variables))] st: &mut ControlPanelState,
+    st: &mut ControlPanelState,
     scene: &mut SceneEditorState,
     inputs: &ControlPanelInputs,
 ) {
-    // 003-T3.8 — v3: per-mode instruction banner replaces the static v2 label.
-    // v2: keep the original verbose hint unchanged.
-    #[cfg(feature = "v3")]
+    // 003-T3.8 — per-mode instruction banner.
     scene_editor::mode_banner(ui, scene);
-    #[cfg(not(feature = "v3"))]
-    ui.label(
-        "Live preview. Click a layer to select; drag to move; Shift-drag to scale; Alt-drag to rotate. Drag a mask vertex to move; double-click an edge to insert; Shift-click a vertex to delete. Drop SVG / PNG / JPG to add a layer.",
-    );
     // P1.UX: the "selected: layer N (id)" label was a second
     // conditional row above the canvas; appearing on selection
     // pushed the canvas down a line → operator reported a visible
@@ -1245,7 +1020,6 @@ fn show_scene_tab(
         // off `session_age`, so the copy reads as breathing rather
         // than spinning. The 5 s escalation toast lives in app.rs
         // where the toast queue is owned (see `connecting_toast_emitted`).
-        #[cfg(feature = "v3")]
         {
             let dots = match inputs.session_age.as_millis() / 400 % 4 {
                 0 => "",
@@ -1256,8 +1030,6 @@ fn show_scene_tab(
             ui.label(format!("Connecting to projector{dots}"));
             ui.ctx().request_repaint();
         }
-        #[cfg(not(feature = "v3"))]
-        ui.label("(scene preview not yet registered — output window not initialized)");
         return;
     };
     let (out_w, out_h) = inputs.output_size;
@@ -1284,7 +1056,6 @@ fn show_scene_tab(
 
     // 003-T3.9 — mode-aware cursor: only set while the pointer is inside
     // the scene preview rect so leaving the canvas restores the OS default.
-    #[cfg(feature = "v3")]
     if resp.hovered() {
         ui.output_mut(|out| out.cursor_icon = scene_editor::cursor_for_mode(scene.mode));
     }
@@ -1302,7 +1073,6 @@ fn show_scene_tab(
                     .get(w_idx)
                     .map(|l| (after + 1).min(l.warp.mask_polygon.len()));
                 if let Some(insert_at) = insert_at {
-                    #[cfg(feature = "v3")]
                     {
                         st.pending_mutations.push(
                             crate::project::command::Mutation::AddLayerMaskVertex {
@@ -1311,14 +1081,6 @@ fn show_scene_tab(
                                 point,
                             },
                         );
-                        scene.selected = Some(scene_editor::Selection::MaskVertex {
-                            warp: w_idx,
-                            idx: insert_at,
-                        });
-                    }
-                    #[cfg(not(feature = "v3"))]
-                    if let Some(layer) = project.layers.get_mut(w_idx) {
-                        layer.warp.mask_polygon.insert(insert_at, point);
                         scene.selected = Some(scene_editor::Selection::MaskVertex {
                             warp: w_idx,
                             idx: insert_at,
@@ -1333,7 +1095,6 @@ fn show_scene_tab(
                 if let Some(len) = len {
                     if len > 3 {
                         // ≥3 guard preserved on both code paths.
-                        #[cfg(feature = "v3")]
                         {
                             st.pending_mutations.push(
                                 crate::project::command::Mutation::RemoveLayerMaskVertex {
@@ -1341,12 +1102,6 @@ fn show_scene_tab(
                                     idx: v_idx,
                                 },
                             );
-                            scene.selected = None;
-                            scene.drag = None;
-                        }
-                        #[cfg(not(feature = "v3"))]
-                        if let Some(layer) = project.layers.get_mut(w_idx) {
-                            layer.warp.mask_polygon.remove(v_idx);
                             scene.selected = None;
                             scene.drag = None;
                         }
@@ -1381,10 +1136,6 @@ fn show_scene_tab(
     // The hint dismisses naturally the moment a layer is added or the
     // drag ends: the next frame finds the predicate false and skips
     // the overlay.
-    //
-    // Gated on `v3` because the `windows::primitives` module itself is
-    // v3-only — the v2 default build still ships the bare scene tab.
-    #[cfg(feature = "v3")]
     {
         let hovered_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
         if project.layers.is_empty() || hovered_files {
@@ -1405,7 +1156,6 @@ fn show_scene_tab(
     // 003-T3.5 — paint the selected layer's warp grid only when the
     // operator is in Warp mode. Other layers' grids stay hidden so the
     // canvas tracks the operator's per-layer focus.
-    #[cfg(feature = "v3")]
     if scene.mode == scene_editor::EditMode::Warp {
         let warp_layer = match scene.selected {
             Some(scene_editor::Selection::Layer(idx)) => Some(idx),
@@ -1430,16 +1180,11 @@ fn show_scene_tab(
             i.key_pressed(egui::Key::Escape),
         )
     });
-    #[cfg(feature = "v3")]
-    {
-        let emitted =
-            scene_editor::handle_scene_input(&resp, project, scene, inner, pointer, modifiers);
-        if let Some(m) = emitted {
-            st.pending_mutations.push(m);
-        }
+    let emitted =
+        scene_editor::handle_scene_input(&resp, project, scene, inner, pointer, modifiers);
+    if let Some(m) = emitted {
+        st.pending_mutations.push(m);
     }
-    #[cfg(not(feature = "v3"))]
-    scene_editor::handle_scene_input(&resp, project, scene, inner, pointer, modifiers);
     if esc {
         scene.selected = None;
         scene.drag = None;
@@ -1494,414 +1239,10 @@ fn show_scene_tab(
     }
 }
 
-// unique_layer_id is called only from show_layers_tab, which is v2-only.
-#[cfg(not(feature = "v3"))]
-fn unique_layer_id(project: &Project) -> String {
-    let mut n = project.layers.len();
-    loop {
-        let id = format!("layer{n}");
-        if !project.layers.iter().any(|l| l.id == id) {
-            return id;
-        }
-        n += 1;
-    }
-}
-
-// T3.2: under v3 the layer list lives in the layer_strip. v2 keeps this tab.
-#[cfg(not(feature = "v3"))]
-fn show_layers_tab(
-    ui: &mut Ui,
-    project: &mut Project,
-    st: &mut ControlPanelState,
-) -> ControlPanelAction {
-    let mut action = ControlPanelAction::None;
-
-    // 003-T2.14 — native "+ Add image" button. Sits above the typed-path
-    // field so the operator's eye lands on the picker first; the typed
-    // path stays available behind the v3-keep-typed-path opt-out and is
-    // removed entirely in T-003-T2.15.
-    #[cfg(feature = "v3")]
-    if ui
-        .button("+ Add image")
-        .on_hover_text("Pick a JPG, PNG, or SVG to add as a new layer")
-        .clicked()
-    {
-        if let Some(picked) = crate::windows::file_dialogs::pick_image_to_add() {
-            // Same extension policy as the drop handler: SVG → svg
-            // layer, raster → image layer, anything else falls through
-            // to a friendly inline error. The picker's filter already
-            // restricts choices to JPG/PNG/SVG, but operators can
-            // switch the filter to "All files" in the native panel,
-            // so we still validate.
-            let ext = picked
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase());
-            let id = unique_layer_id(project);
-            let layer = match ext.as_deref() {
-                Some("svg") => Some(crate::project::schema::layer_from_svg_path(
-                    id,
-                    picked.clone(),
-                )),
-                Some("png") | Some("jpg") | Some("jpeg") => Some(
-                    crate::project::schema::layer_from_image_path(id, picked.clone()),
-                ),
-                _ => None,
-            };
-            match layer {
-                Some(new_layer) => {
-                    let position = project.layers.len();
-                    st.selected_layer = position;
-                    st.pending_mutations.push(Mutation::AddLayer {
-                        layer: new_layer,
-                        position,
-                    });
-                    st.new_layer_path_input.clear();
-                    st.add_layer_error.clear();
-                    action = ControlPanelAction::RebuildLayers;
-                    tracing::info!(
-                        target: "rmap::ux",
-                        event = "layer_added_via_picker",
-                        path = %picked.display(),
-                    );
-                }
-                None => {
-                    st.add_layer_error =
-                        "That file type isn't supported yet. Try a JPG, PNG, or SVG.".into();
-                }
-            }
-        }
-    }
-
-    // 003-T2.15 — typed-path "Add layer" field is removed under v3
-    // now that drag-drop (T2.12) and the "+ Add image" picker (T2.14)
-    // both work and are easier to reach. The v2 default build still
-    // ships the typed path while v3 stabilises; both branches share
-    // the `add_layer_error` field so the picker's "unsupported file"
-    // message renders below either flow.
-    #[cfg(not(feature = "v3"))]
-    {
-        ui.label("Add an SVG as a new compositor layer (bottom list order = draw order).");
-        ui.horizontal(|ui| {
-            let edit = egui::TextEdit::singleline(&mut st.new_layer_path_input)
-                .desired_width(280.0)
-                .hint_text("/absolute/or/relative/path.svg");
-            let resp = ui.add(edit);
-            if resp.changed() {
-                st.add_layer_error.clear();
-            }
-            if ui.button("Add layer").clicked() {
-                let trimmed = st.new_layer_path_input.trim();
-                if trimmed.is_empty() {
-                    st.add_layer_error = "Enter path to an SVG file.".into();
-                } else {
-                    let p = PathBuf::from(trimmed);
-                    let ext_ok = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-                    if !p.exists() {
-                        st.add_layer_error = "Path does not exist.".into();
-                    } else if !p.is_file() {
-                        st.add_layer_error = "Path is not a file.".into();
-                    } else if !ext_ok {
-                        st.add_layer_error = "File must have extension .svg.".into();
-                    } else if let Ok(canonical) = p.canonicalize() {
-                        let id = unique_layer_id(project);
-                        let new_layer = schema::layer_from_svg_path(id, canonical);
-                        project.layers.push(new_layer);
-                        st.selected_layer = project.layers.len() - 1;
-                        st.new_layer_path_input.clear();
-                        st.add_layer_error.clear();
-                        action = ControlPanelAction::RebuildLayers;
-                    } else {
-                        st.add_layer_error = "Could not resolve path.".into();
-                    }
-                }
-            }
-        });
-    }
-    #[cfg(feature = "v3")]
-    ui.label("Drop a JPG, PNG, or SVG onto the canvas, or use + Add image above. Order in this list = draw order, top to bottom.");
-    if !st.add_layer_error.is_empty() {
-        ui.colored_label(theme::DESTRUCTIVE, &st.add_layer_error);
-    }
-
-    ui.add_space(6.0);
-    ui.label("Reorder (↑ / ↓). GPU layers reload after reorder.");
-    let len = project.layers.len();
-    let mut swap_up: Option<usize> = None;
-    let mut swap_down: Option<usize> = None;
-
-    for (i, layer) in project.layers.iter_mut().enumerate() {
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                #[cfg(feature = "v3")]
-                {
-                    if let Some(new) = command_checkbox(ui, &layer.id, layer.enabled) {
-                        st.pending_mutations.push(Mutation::SetLayerEnabled(
-                            crate::project::command::SetLayerEnabled {
-                                layer_idx: i,
-                                new,
-                                old: layer.enabled,
-                            },
-                        ));
-                    }
-                }
-                #[cfg(not(feature = "v3"))]
-                {
-                    ui.checkbox(&mut layer.enabled, &format!("{}", layer.id));
-                }
-                ui.label(match &layer.kind {
-                    crate::project::schema::LayerKind::Svg { svg_path } => {
-                        svg_path.display().to_string()
-                    }
-                    crate::project::schema::LayerKind::Image { path, .. } => {
-                        path.display().to_string()
-                    }
-                    crate::project::schema::LayerKind::Video { path, .. } => {
-                        path.display().to_string()
-                    }
-                    crate::project::schema::LayerKind::FxLayer { preset_id, .. } => {
-                        format!("FX preset: {preset_id}")
-                    }
-                    crate::project::schema::LayerKind::Ndi { source_name } => {
-                        format!("NDI: {source_name}")
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label("blend");
-                #[cfg(feature = "v3")]
-                {
-                    let current_mode = layer.blend_mode;
-                    let mut staged: Option<BlendMode> = None;
-                    egui::ComboBox::from_id_salt(("blend", i))
-                        .selected_text(blend_label(current_mode))
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                BlendMode::Normal,
-                                BlendMode::Add,
-                                BlendMode::Multiply,
-                                BlendMode::Screen,
-                            ] {
-                                if ui
-                                    .selectable_label(current_mode == mode, blend_label(mode))
-                                    .clicked()
-                                {
-                                    staged = Some(mode);
-                                }
-                            }
-                        });
-                    if let Some(new) = staged {
-                        if new != current_mode {
-                            st.pending_mutations.push(Mutation::SetLayerBlendMode(
-                                crate::project::command::SetLayerBlendMode {
-                                    layer_idx: i,
-                                    new,
-                                    old: current_mode,
-                                },
-                            ));
-                        }
-                    }
-                    if let Some(new) = command_slider(
-                        ui,
-                        &format!("opacity_{i}"),
-                        "opacity",
-                        layer.opacity,
-                        0.0..=1.0,
-                    ) {
-                        st.pending_mutations.push(Mutation::SetLayerOpacity(
-                            crate::project::command::SetLayerOpacity {
-                                layer_idx: i,
-                                new,
-                                old: layer.opacity,
-                            },
-                        ));
-                    }
-                }
-                #[cfg(not(feature = "v3"))]
-                {
-                    egui::ComboBox::from_id_salt(("blend", i))
-                        .selected_text(blend_label(layer.blend_mode))
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                BlendMode::Normal,
-                                BlendMode::Add,
-                                BlendMode::Multiply,
-                                BlendMode::Screen,
-                            ] {
-                                if ui
-                                    .selectable_label(layer.blend_mode == mode, blend_label(mode))
-                                    .clicked()
-                                {
-                                    layer.blend_mode = mode;
-                                }
-                            }
-                        });
-                    ui.add(egui::Slider::new(&mut layer.opacity, 0.0..=1.0).text("opacity"));
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("↑").clicked() && i > 0 {
-                    swap_up = Some(i);
-                }
-                if ui.button("↓").clicked() && i + 1 < len {
-                    swap_down = Some(i);
-                }
-            });
-        });
-    }
-
-    if let Some(i) = swap_up {
-        #[cfg(feature = "v3")]
-        {
-            st.pending_mutations
-                .push(Mutation::SwapLayers(crate::project::command::SwapLayers {
-                    i,
-                    j: i - 1,
-                }));
-        }
-        #[cfg(not(feature = "v3"))]
-        {
-            project.layers.swap(i, i - 1);
-        }
-        if st.selected_layer == i {
-            st.selected_layer = i - 1;
-        } else if st.selected_layer == i - 1 {
-            st.selected_layer = i;
-        }
-        action = ControlPanelAction::RebuildLayers;
-    }
-    if let Some(i) = swap_down {
-        #[cfg(feature = "v3")]
-        {
-            st.pending_mutations
-                .push(Mutation::SwapLayers(crate::project::command::SwapLayers {
-                    i,
-                    j: i + 1,
-                }));
-        }
-        #[cfg(not(feature = "v3"))]
-        {
-            project.layers.swap(i, i + 1);
-        }
-        if st.selected_layer == i {
-            st.selected_layer = i + 1;
-        } else if st.selected_layer == i + 1 {
-            st.selected_layer = i;
-        }
-        action = ControlPanelAction::RebuildLayers;
-    }
-
-    action
-}
-
-// T3.16: blend_label is called in show_layers_tab (v2-only now).
-#[cfg(not(feature = "v3"))]
-fn blend_label(m: BlendMode) -> &'static str {
-    match m {
-        BlendMode::Normal => "Normal",
-        BlendMode::Add => "Add",
-        BlendMode::Multiply => "Multiply",
-        BlendMode::Screen => "Screen",
-    }
-}
-
 // 003-T3.6: show_mapping_tab deleted. Mapping content has fully migrated to
 // Advanced > Selected layer > Mapping (T3.15). Zone templates + corner-pin
 // direct manipulation are reachable via the canvas (T3.5). The
 // checker-pattern 480×270 placeholder canvas is gone.
-
-// Scene slot UI lives in the v2 Scenes tab. Under v3 scenes are recalled
-// via keyboard; a future task will surface this UI elsewhere.
-#[cfg(not(feature = "v3"))]
-fn show_scenes_tab(
-    ui: &mut Ui,
-    project: &mut Project,
-    #[cfg_attr(not(feature = "v3"), allow(unused_variables))] st: &mut ControlPanelState,
-) -> ControlPanelAction {
-    let mut action = ControlPanelAction::None;
-    ui.label("Slots 1–9 (keyboard recall). Save captures the full project state.");
-    #[cfg(feature = "v3")]
-    {
-        if let Some(new) = command_slider(
-            ui,
-            "crossfade_duration_s",
-            "crossfade duration (s)",
-            project.crossfade_duration_s,
-            0.0..=5.0,
-        ) {
-            st.pending_mutations
-                .push(project.set_crossfade_duration_s_mutation(new));
-        }
-    }
-    #[cfg(not(feature = "v3"))]
-    {
-        ui.add(
-            egui::Slider::new(&mut project.crossfade_duration_s, 0.0..=5.0)
-                .text("crossfade duration (s)"),
-        );
-    }
-    ui.label(
-        "Crossfade only fires when both scenes share the same layer paths in the same order; structural changes snap instantly.",
-    );
-    ui.add_space(4.0);
-    for slot in 0..9 {
-        ui.horizontal(|ui| {
-            ui.label(format!("{}", slot + 1));
-            if ui.button("save").clicked() {
-                #[cfg(feature = "v3")]
-                {
-                    // Build the post-save scenes Vec without writing to project,
-                    // then push as a SetProjectScenes mutation so undo can
-                    // restore the slot list (including any placeholder additions).
-                    let mut new = project.cues.clone();
-                    while new.len() <= slot {
-                        new.push(crate::project::schema::Cue::new(
-                            format!("scene{}", new.len() + 1),
-                            serde_json::json!({}),
-                            None,
-                        ));
-                    }
-                    new[slot].snapshot = snapshot(project);
-                    st.pending_mutations
-                        .push(project.set_project_scenes_mutation(new));
-                }
-                #[cfg(not(feature = "v3"))]
-                {
-                    while project.cues.len() <= slot {
-                        project.cues.push(crate::project::schema::Cue::new(
-                            format!("scene{}", project.cues.len() + 1),
-                            serde_json::json!({}),
-                            None,
-                        ));
-                    }
-                    project.cues[slot].snapshot = snapshot(project);
-                }
-            }
-            // Tell apart "recall is no-op because the slot was never
-            // saved" from "recall fired but I missed the visual change."
-            // A saved slot's snapshot is non-empty Object; a freshly-
-            // pushed placeholder has `Object({})`. Empty placeholders
-            // shouldn't be recallable.
-            let has_data = project
-                .cues
-                .get(slot)
-                .map(|s| match &s.snapshot {
-                    serde_json::Value::Object(m) => !m.is_empty(),
-                    _ => false,
-                })
-                .unwrap_or(false);
-            // App routes recall through the same scheduling logic as the
-            // keyboard hotkey (T-M7-04). Don't `restore` here directly —
-            // that would bypass crossfade scheduling.
-            let recall = ui.add_enabled(has_data, egui::Button::new("recall"));
-            if recall.clicked() {
-                action = ControlPanelAction::SceneRecall(slot);
-            }
-            ui.label(if has_data { "saved" } else { "empty" });
-        });
-    }
-    action
-}
 
 pub(super) fn effect_label(e: &Effect) -> &'static str {
     match e {
@@ -1923,14 +1264,8 @@ pub(super) fn effect_label(e: &Effect) -> &'static str {
 /// slider commits. The caller composes this with the pre-edit effects snapshot
 /// to build a `Mutation::SetLayerEffects`.
 ///
-/// The enum is unconditional (no cfg gate) so `show_effect`'s return type is
-/// the same under all feature combinations. Under non-v3 builds the type is
-/// dead code; the emit paths inside `show_effect` are cfg-gated so the return
-/// value is always `None` without v3.
-///
 /// `Copy` was dropped in 003-T1.22 when `ModulatorSwitch` was added (Modulator
 /// is not Copy). Existing move semantics are unaffected — push/destructure uses moves.
-#[allow(dead_code)] // populated only under the v3 feature
 #[derive(Debug, Clone)]
 pub(crate) enum EffectChange {
     /// `Effect::Transform.translate[0]` set to `new`.
@@ -1943,7 +1278,6 @@ pub(crate) enum EffectChange {
     /// In both cases, carries the complete new `Modulator` to install; the
     /// caller reads `old` from the project at emit time and pushes a
     /// `Mutation::SetModulator`.
-    #[cfg(feature = "v3")]
     ModulatorSwitch {
         effect_idx: usize,
         field: ModulatorField,
@@ -1957,19 +1291,11 @@ pub(super) fn show_effect(
     effect: &mut Effect,
     inside_advanced: bool,
     // P0.2.5: layer index, needed to construct `LearnTarget` for the
-    // MIDI-learn context menu inside `modulator_slider` (v3 only).
-    // Present unconditionally so all call sites have a consistent signature;
-    // the non-v3 path ignores it.
+    // MIDI-learn context menu inside `modulator_slider`.
     layer_idx: usize,
 ) -> Option<EffectChange> {
-    // `mut` is required under v3 (assignment inside cfg block); lint disagrees
-    // in non-v3 builds where the write sites are compiled out.
     #[allow(unused_mut)]
     let mut change: Option<EffectChange> = None;
-    // layer_idx is used only by the v3 modulator_slider context menu; suppress
-    // the dead-code lint in non-v3 builds.
-    #[cfg(not(feature = "v3"))]
-    let _ = layer_idx;
     match effect {
         Effect::Color {
             hue,
@@ -1977,102 +1303,61 @@ pub(super) fn show_effect(
             brightness,
             contrast,
         } => {
-            #[cfg(feature = "v3")]
-            {
-                change = change.or(modulator_slider(
-                    ui,
-                    (idx, "hue"),
-                    "hue (deg)",
-                    hue,
-                    -180.0..=180.0,
-                    ModulatorField::ColorHue,
-                    idx,
-                    layer_idx,
-                ));
-                change = change.or(modulator_slider(
-                    ui,
-                    (idx, "sat"),
-                    "saturation",
-                    saturation,
-                    0.0..=2.0,
-                    ModulatorField::ColorSaturation,
-                    idx,
-                    layer_idx,
-                ));
-                change = change.or(modulator_slider(
-                    ui,
-                    (idx, "bri"),
-                    "brightness",
-                    brightness,
-                    -1.0..=1.0,
-                    ModulatorField::ColorBrightness,
-                    idx,
-                    layer_idx,
-                ));
-                change = change.or(modulator_slider(
-                    ui,
-                    (idx, "con"),
-                    "contrast",
-                    contrast,
-                    0.0..=2.0,
-                    ModulatorField::ColorContrast,
-                    idx,
-                    layer_idx,
-                ));
-            }
-            #[cfg(not(feature = "v3"))]
-            {
-                modulator_slider(ui, (idx, "hue"), "hue (deg)", hue, -180.0..=180.0, (), idx);
-                modulator_slider(
-                    ui,
-                    (idx, "sat"),
-                    "saturation",
-                    saturation,
-                    0.0..=2.0,
-                    (),
-                    idx,
-                );
-                modulator_slider(
-                    ui,
-                    (idx, "bri"),
-                    "brightness",
-                    brightness,
-                    -1.0..=1.0,
-                    (),
-                    idx,
-                );
-                modulator_slider(ui, (idx, "con"), "contrast", contrast, 0.0..=2.0, (), idx);
-            }
+            change = change.or(modulator_slider(
+                ui,
+                (idx, "hue"),
+                "hue (deg)",
+                hue,
+                -180.0..=180.0,
+                ModulatorField::ColorHue,
+                idx,
+                layer_idx,
+            ));
+            change = change.or(modulator_slider(
+                ui,
+                (idx, "sat"),
+                "saturation",
+                saturation,
+                0.0..=2.0,
+                ModulatorField::ColorSaturation,
+                idx,
+                layer_idx,
+            ));
+            change = change.or(modulator_slider(
+                ui,
+                (idx, "bri"),
+                "brightness",
+                brightness,
+                -1.0..=1.0,
+                ModulatorField::ColorBrightness,
+                idx,
+                layer_idx,
+            ));
+            change = change.or(modulator_slider(
+                ui,
+                (idx, "con"),
+                "contrast",
+                contrast,
+                0.0..=2.0,
+                ModulatorField::ColorContrast,
+                idx,
+                layer_idx,
+            ));
         }
         Effect::Tint { .. } => {
             ui.label("(Tint not yet implemented; see Effect::Tint stub)");
         }
         Effect::Blur { radius_px } => {
-            #[cfg(feature = "v3")]
-            {
-                change = change.or(modulator_slider(
-                    ui,
-                    (idx, "blur"),
-                    "radius (px)",
-                    radius_px,
-                    0.0..=32.0,
-                    ModulatorField::BlurRadius,
-                    idx,
-                    layer_idx,
-                ));
-            }
-            #[cfg(not(feature = "v3"))]
-            {
-                modulator_slider(
-                    ui,
-                    (idx, "blur"),
-                    "radius (px)",
-                    radius_px,
-                    0.0..=32.0,
-                    (),
-                    idx,
-                );
-            }
+            change = change.or(modulator_slider(
+                ui,
+                (idx, "blur"),
+                "radius (px)",
+                radius_px,
+                0.0..=32.0,
+                ModulatorField::BlurRadius,
+                idx,
+                layer_idx,
+            ));
         }
         Effect::Transform {
             translate,
@@ -2080,73 +1365,54 @@ pub(super) fn show_effect(
             scale_x,
             scale_y,
         } => {
-            #[cfg(feature = "v3")]
-            {
-                if let Some(new) = command_slider(
-                    ui,
-                    &format!("effect_{idx}_tx"),
-                    "tx",
-                    translate[0],
-                    -1.0..=1.0,
-                ) {
-                    change = Some(EffectChange::TransformTranslateX(new));
-                }
-                if let Some(new) = command_slider(
-                    ui,
-                    &format!("effect_{idx}_ty"),
-                    "ty",
-                    translate[1],
-                    -1.0..=1.0,
-                ) {
-                    change = change.or(Some(EffectChange::TransformTranslateY(new)));
-                }
-                change = change.or(modulator_slider(
-                    ui,
-                    (idx, "rot"),
-                    "rotate (deg)",
-                    rotate_deg,
-                    -180.0..=180.0,
-                    ModulatorField::TransformRotateDeg,
-                    idx,
-                    layer_idx,
-                ));
-                change = change.or(modulator_slider(
-                    ui,
-                    (idx, "scx"),
-                    "scale x",
-                    scale_x,
-                    0.1..=3.0,
-                    ModulatorField::TransformScaleX,
-                    idx,
-                    layer_idx,
-                ));
-                change = change.or(modulator_slider(
-                    ui,
-                    (idx, "scy"),
-                    "scale y",
-                    scale_y,
-                    0.1..=3.0,
-                    ModulatorField::TransformScaleY,
-                    idx,
-                    layer_idx,
-                ));
+            if let Some(new) = command_slider(
+                ui,
+                &format!("effect_{idx}_tx"),
+                "tx",
+                translate[0],
+                -1.0..=1.0,
+            ) {
+                change = Some(EffectChange::TransformTranslateX(new));
             }
-            #[cfg(not(feature = "v3"))]
-            {
-                ui.add(egui::Slider::new(&mut translate[0], -1.0..=1.0).text("tx"));
-                ui.add(egui::Slider::new(&mut translate[1], -1.0..=1.0).text("ty"));
-                modulator_slider(
-                    ui,
-                    (idx, "rot"),
-                    "rotate (deg)",
-                    rotate_deg,
-                    -180.0..=180.0,
-                    (),
-                    idx,
-                );
-                modulator_slider(ui, (idx, "scx"), "scale x", scale_x, 0.1..=3.0, (), idx);
-                modulator_slider(ui, (idx, "scy"), "scale y", scale_y, 0.1..=3.0, (), idx);
+            if let Some(new) = command_slider(
+                ui,
+                &format!("effect_{idx}_ty"),
+                "ty",
+                translate[1],
+                -1.0..=1.0,
+            ) {
+                change = change.or(Some(EffectChange::TransformTranslateY(new)));
             }
+            change = change.or(modulator_slider(
+                ui,
+                (idx, "rot"),
+                "rotate (deg)",
+                rotate_deg,
+                -180.0..=180.0,
+                ModulatorField::TransformRotateDeg,
+                idx,
+                layer_idx,
+            ));
+            change = change.or(modulator_slider(
+                ui,
+                (idx, "scx"),
+                "scale x",
+                scale_x,
+                0.1..=3.0,
+                ModulatorField::TransformScaleX,
+                idx,
+                layer_idx,
+            ));
+            change = change.or(modulator_slider(
+                ui,
+                (idx, "scy"),
+                "scale y",
+                scale_y,
+                0.1..=3.0,
+                ModulatorField::TransformScaleY,
+                idx,
+                layer_idx,
+            ));
         }
         Effect::External { id, params } => {
             // P2.7.3: when no external passes are registered (id is empty —
@@ -2161,12 +1427,10 @@ pub(super) fn show_effect(
                     "No external passes registered \u{2014} connect a plugin to populate this entry.",
                 );
             } else {
-                // T3.17: raw JSON only inside Advanced. v2 callers always pass
-                // `inside_advanced = true` (v2 has no Advanced concept, so the
-                // Effects tab keeps showing JSON).  Under v3, `show_effect` is
-                // only called from `advanced::show_effect_chain`, so `inside_advanced`
-                // is always true there too.  The flag guards a future surface that
-                // might call `show_effect` outside Advanced.
+                // T3.17: raw JSON only inside Advanced. `show_effect` is
+                // only called from `advanced::show_effect_chain`, so
+                // `inside_advanced` is always true today. The flag guards a
+                // future surface that might call `show_effect` outside Advanced.
                 ui.label(format!("id: {id}"));
                 if inside_advanced {
                     ui.label("params (JSON, edited via project file):");
@@ -2184,7 +1448,6 @@ pub(super) fn show_effect(
             // Modulator-driven mix factor; `offset` is a static UV-space
             // [f32; 2]. Modulator slider for decay; plain DragValue for
             // each offset axis.
-            #[cfg(feature = "v3")]
             {
                 change = change.or(modulator_slider(
                     ui,
@@ -2196,13 +1459,6 @@ pub(super) fn show_effect(
                     idx,
                     layer_idx,
                 ));
-            }
-            #[cfg(not(feature = "v3"))]
-            {
-                // Non-v3 path: read-only display; full modulator-slider
-                // UX lands under v3.
-                let _ = (decay, layer_idx);
-                ui.label("decay: <modulator>");
             }
             ui.horizontal(|row| {
                 row.label("offset");
@@ -2271,11 +1527,10 @@ pub(super) fn show_effect(
 /// out-of-range value.
 ///
 /// P0.2.3b/c migration recipe — every existing inline modulator
-/// picker switches to this helper. Defaults match the v3 hand-rolled
+/// picker switches to this helper. Defaults match the hand-rolled
 /// values for Static / Sine; the new variants (Triangle / Noise /
 /// Bpm / Audio / OscBound / MidiBound) follow the same `span * 0.5`
 /// amp + midpoint-offset pattern.
-#[cfg(feature = "v3")]
 pub(crate) fn modulator_for_source(
     source: crate::windows::components::binding_picker::BindingSource,
     range: &std::ops::RangeInclusive<f32>,
@@ -2326,10 +1581,8 @@ pub(crate) fn modulator_for_source(
     }
 }
 
-/// Inner body of `modulator_slider` — shared between v3 and non-v3.
-/// Returns `Some(EffectChange::ModulatorSwitch { .. })` in v3 mode on a
-/// variant switch; in non-v3 it writes directly to `*m` and returns `None`.
-#[cfg(feature = "v3")]
+/// Inner body of `modulator_slider`. Returns
+/// `Some(EffectChange::ModulatorSwitch { .. })` on a variant switch.
 // P0.2.5 added `layer_idx` for the MIDI-learn context menu; clippy counts 8.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn modulator_slider(
@@ -2416,66 +1669,16 @@ pub(crate) fn modulator_slider(
     change
 }
 
-/// Inner body of `modulator_slider` — non-v3 version. Writes directly to `*m`.
-#[cfg(not(feature = "v3"))]
-pub(crate) fn modulator_slider(
-    ui: &mut Ui,
-    salt: (usize, &'static str),
-    label: &str,
-    m: &mut Modulator,
-    range: std::ops::RangeInclusive<f32>,
-    _field: (),
-    _effect_idx: usize,
-) -> Option<EffectChange> {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        let cur_label = match m {
-            Modulator::Static(_) => "static",
-            Modulator::Sine { .. } => "sine",
-            Modulator::Triangle { .. } => "tri",
-            Modulator::Noise { .. } => "noise",
-            Modulator::Bpm { .. } => "bpm",
-            Modulator::Audio { .. } => "audio",
-            Modulator::OscBound { .. } => "osc",
-            Modulator::MidiBound { .. } => "midi",
-        };
-        egui::ComboBox::from_id_salt(salt)
-            .selected_text(cur_label)
-            .show_ui(ui, |ui| {
-                let is_static = matches!(m, Modulator::Static(_));
-                let is_sine = matches!(m, Modulator::Sine { .. });
-                if ui.selectable_label(is_static, "static").clicked() && !is_static {
-                    *m = Modulator::Static(*range.start());
-                }
-                if ui.selectable_label(is_sine, "sine").clicked() && !is_sine {
-                    let span = range.end() - range.start();
-                    *m = Modulator::Sine {
-                        period_s: 1.0,
-                        amp: span * 0.5,
-                        phase: 0.0,
-                        offset: (range.start() + range.end()) * 0.5,
-                    };
-                }
-            });
-    });
-    modulator_slider_params(ui, salt, m, range);
-    None
-}
-
 /// Parameter sliders for the currently-active `Modulator` variant.
 ///
-/// In v3 mode (`#[cfg(feature = "v3")]`): reads `m` read-only, uses
-/// `command_slider` / `command_dragvalue_u32` helpers, and returns
-/// `Some(new_modulator)` when a slider commits a value.  The caller
-/// (`modulator_slider`) wraps that into `EffectChange::ModulatorSwitch`.
-///
-/// In non-v3 mode: binds `egui::Slider` directly to `*m`'s fields and
-/// always returns `None`.
+/// Reads `m` read-only, uses the `command_slider` /
+/// `command_dragvalue_u32` helpers, and returns `Some(new_modulator)`
+/// when a slider commits a value.  The caller (`modulator_slider`) wraps
+/// that into `EffectChange::ModulatorSwitch`.
 ///
 /// `salt` is forwarded to the widget id so that each parameter slider has
 /// a globally-unique id even when the same variant appears on multiple
 /// effects or layers.
-#[cfg(feature = "v3")]
 fn modulator_slider_params(
     ui: &mut Ui,
     salt: (usize, &'static str),
@@ -2643,70 +1846,6 @@ fn modulator_slider_params(
     new_modulator
 }
 
-/// Parameter sliders for the currently-active `Modulator` variant — non-v3 version.
-/// Binds `egui::Slider` / `egui::DragValue` directly to `*m`'s fields. Always returns `None`.
-#[cfg(not(feature = "v3"))]
-fn modulator_slider_params(
-    ui: &mut Ui,
-    _salt: (usize, &'static str),
-    m: &mut Modulator,
-    range: std::ops::RangeInclusive<f32>,
-) -> Option<Modulator> {
-    match m {
-        Modulator::Static(v) => {
-            ui.add(egui::Slider::new(v, range.clone()).text("value"));
-        }
-        Modulator::Sine {
-            period_s,
-            amp,
-            phase,
-            offset,
-        } => {
-            let span = range.end() - range.start();
-            ui.add(egui::Slider::new(period_s, 0.05..=10.0).text("period (s)"));
-            ui.add(egui::Slider::new(amp, 0.0..=span).text("amp"));
-            ui.add(egui::Slider::new(phase, 0.0..=std::f32::consts::TAU).text("phase"));
-            ui.add(egui::Slider::new(offset, range.clone()).text("offset"));
-        }
-        Modulator::Bpm {
-            divisor,
-            amp,
-            offset,
-        } => {
-            let span = range.end() - range.start();
-            // Render the divisor preset combo. Drives `*divisor` directly so
-            // the project mutates in-place; no Mutation is constructed here
-            // because the non-v3 path doesn't use the undo stack.
-            bpm_divisor_combo_direct(ui, "bpm_divisor_non_v3", divisor);
-            ui.add(egui::Slider::new(amp, 0.0..=span).text("amp"));
-            ui.add(egui::Slider::new(offset, range.clone()).text("offset"));
-        }
-        Modulator::Triangle { .. } | Modulator::Noise { .. } => {
-            ui.label("(this modulator variant has no UI in v1)");
-        }
-        Modulator::OscBound { addr, .. } => {
-            ui.label(format!("OSC: {addr}"));
-        }
-        Modulator::MidiBound { cc, channel, .. } => {
-            ui.label(format!("MIDI CC {cc} / Ch {}", *channel + 1));
-        }
-        Modulator::Audio {
-            band,
-            smoothing: _,
-            amp,
-            offset,
-        } => {
-            let span = range.end() - range.start();
-            ui.add(egui::DragValue::new(band).range(0..=7u8).prefix("band "));
-            ui.add(egui::Slider::new(amp, 0.0..=span).text("amp"));
-            ui.add(egui::Slider::new(offset, range.clone()).text("offset"));
-            ui.label("(audio: requires --features audio at build; reads live FFT bands)");
-        }
-    }
-    ui.add_space(2.0);
-    None
-}
-
 // ---------------------------------------------------------------------------
 // 003-T5.12 — in-app Glossary window
 // ---------------------------------------------------------------------------
@@ -2714,10 +1853,6 @@ fn modulator_slider_params(
 /// Render a floating egui `Window` listing every [`GlossaryTerm`] with its
 /// headline and body text. Toggled by `open`; the window's own close button
 /// also clears the flag so the operator has two ways to dismiss it.
-///
-/// This is a `v3`-only function (`advanced.rs` and `glossary.rs` are both
-/// behind the `v3` feature gate).
-#[cfg(feature = "v3")]
 fn show_glossary_window(ctx: &egui::Context, open: &mut bool) {
     use crate::windows::glossary::{all_terms, entry};
 
@@ -2755,13 +1890,11 @@ fn show_glossary_window(ctx: &egui::Context, open: &mut bool) {
 /// docs.rs page. Update when the canonical public URL is established.
 ///
 /// TODO: replace with the GitHub README URL when the repository is public.
-#[cfg(feature = "v3")]
 pub const HELP_URL: &str = "https://docs.rs/rmap";
 
 /// Open `HELP_URL` in the user's default browser (macOS `open` command).
 /// Returns `Ok(())` immediately — the browser opens asynchronously. Logs a
 /// warning (does not panic) if the `open` subprocess cannot be spawned.
-#[cfg(feature = "v3")]
 pub fn open_help_url() {
     match std::process::Command::new("open").arg(HELP_URL).spawn() {
         Ok(_) => {
@@ -2776,7 +1909,7 @@ pub fn open_help_url() {
 // ---------------------------------------------------------------------------
 // 003-T5.12 unit tests
 // ---------------------------------------------------------------------------
-#[cfg(all(test, feature = "v3"))]
+#[cfg(test)]
 mod help_tests {
     use super::HELP_URL;
     use crate::windows::glossary::{all_terms, entry};

@@ -1,14 +1,11 @@
 //! Project file: load, save, version migration.
 
-#[cfg(feature = "v3")]
 pub mod audit;
-#[cfg(feature = "v3")]
 pub mod command;
 pub mod migrate;
 pub mod scene_instantiation;
 pub mod scene_templates;
 pub mod schema;
-#[cfg(feature = "v3")]
 pub mod undo;
 pub mod zone_templates;
 
@@ -653,10 +650,9 @@ mod tests {
     }
 
     /// Bug reproducer #2: full Save → Save → Recall flow through the
-    /// `UndoStack` (the runtime path the v3 SceneSave + cue-strip-click
+    /// `UndoStack` (the runtime path the SceneSave + cue-strip-click
     /// dispatchers actually take). Catches anything subtle that gets
     /// missed when calling `mutation.apply` directly.
-    #[cfg(feature = "v3")]
     #[test]
     fn save_save_recall_through_undo_stack_preserves_cue_strip() {
         use crate::project::command::{ApplyProjectSnapshot, Mutation};
@@ -697,7 +693,7 @@ mod tests {
         stack.push(mut2, &mut p);
         assert_eq!(p.cues.len(), 2, "after save cue 2");
 
-        // Recall cue 1 — exact mirror of schedule_scene_recall's v3 arm.
+        // Recall cue 1 — exact mirror of schedule_scene_recall's arm.
         let target = p.cues[0].snapshot.clone();
         let cur = snapshot(&p);
         let recall_mut = Mutation::ApplyProjectSnapshot(ApplyProjectSnapshot {
@@ -715,11 +711,10 @@ mod tests {
     }
 
     /// Bug reproducer: clicking an already-created cue tile must not
-    /// wipe the cue strip. Simulates the v3 cue-recall path end-to-end:
+    /// wipe the cue strip. Simulates the cue-recall path end-to-end:
     /// save cue, save cue, recall cue 0 via `Mutation::ApplyProjectSnapshot`.
     /// `project.cues.len()` must remain 2 after the recall — the cue
     /// strip's visible tile count is bound to this length.
-    #[cfg(feature = "v3")]
     #[test]
     fn recall_via_mutation_preserves_cue_strip() {
         use crate::project::command::{ApplyProjectSnapshot, ReverseStorage};
@@ -748,7 +743,7 @@ mod tests {
         assert_eq!(p.cues.len(), 2);
 
         // Recall cue 1 via the same Mutation::ApplyProjectSnapshot path
-        // the v3 cue strip uses (see schedule_scene_recall in src/app.rs).
+        // the cue strip uses (see schedule_scene_recall in src/app.rs).
         let target = p.cues[0].snapshot.clone();
         let cur = snapshot(&p);
         let mutation = ApplyProjectSnapshot {
@@ -835,7 +830,6 @@ mod tests {
     /// them with `invalid type: floating point 1.0, expected u32`. That broke
     /// the entire crossfade tick path (~40 errors/second visible in the
     /// operator's rmap.log when crossfade_duration_s > 0).
-    #[cfg(feature = "v3")]
     #[test]
     fn interpolated_snapshot_deserializes_back_to_project() {
         let mut p = Project::default();
@@ -1124,7 +1118,6 @@ mod tests {
     ///  3. Drag a warp corner via `SetLayerWarpCorner`.
     ///  4. Save the current state to scene slot 0 via `SetProjectScenes`.
     ///  5. Undo all the way back; assert the project returns to zero layers.
-    #[cfg(feature = "v3")]
     #[test]
     fn canonical_first_session_mutations_round_trip() {
         use crate::project::command::Mutation;

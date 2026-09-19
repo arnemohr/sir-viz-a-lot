@@ -15,15 +15,7 @@
 //!
 //! ## Colour constants
 //!
-//! Constants are `pub` and not `#[cfg(feature = "v3")]`-gated: both v2
-//! and v3 paint paths may import them.  The *migration of existing
-//! literals* to these constants is scoped to v3 paint sites.
-
-// Theme constants are intentionally ungated (see module doc) so they are
-// available to both v2 and v3 paint paths. When v3 is inactive most of them
-// have no call sites, so suppress the resulting dead_code lint globally for
-// this module rather than cluttering every constant declaration.
-#![cfg_attr(not(feature = "v3"), allow(dead_code))]
+//! Constants are `pub` so every paint path may import them.
 
 // ── Background hierarchy ────────────────────────────────────────────────────
 //

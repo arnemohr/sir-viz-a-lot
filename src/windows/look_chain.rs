@@ -1,8 +1,5 @@
 //! 004-T1.25–T1.29, T1.32 — Look chain section: unified per-layer effect
 //! chain UI. Replaces the T1.24 stub.
-//!
-//! Gated on `#[cfg(feature = "v3")]` at the module-registration site in
-//! `windows/mod.rs`; no inner attribute needed.
 
 use egui::{Color32, Frame, RichText, Sense, Ui, Vec2};
 

@@ -346,16 +346,15 @@ fn load_thumbnail_texture(
 ///   next quantize boundary (`None` when quantize is off or no cue is
 ///   pending). The tile renders with an accent border (same visual as the
 ///   crossfade target) so the operator can see the pending fire.
-#[cfg_attr(not(feature = "v3"), allow(unused_variables))]
 pub fn show(
     ui: &mut Ui,
     project: &Project,
     cache: &mut ThumbnailCache,
     crossfade_progress: Option<(usize, f32)>,
-    #[cfg(feature = "v3")] pending_cue: Option<usize>,
+    pending_cue: Option<usize>,
     // P6.4.1 — optional transport state for 3-state tile rendering.
     // When `None`, falls back to the pre-P6.4 crossfade-only visual.
-    #[cfg(feature = "v3")] transport: Option<&crate::transport::TransportState>,
+    transport: Option<&crate::transport::TransportState>,
 ) -> Option<Command> {
     let mut out: Option<Command> = None;
 
@@ -392,7 +391,6 @@ pub fn show(
 
                 for (idx, scene) in project.cues.iter().enumerate() {
                     // P6.4.1 — compute TileState from TransportState.
-                    #[cfg(feature = "v3")]
                     let tile_state = {
                         if let Some(ts) = transport {
                             if ts.current_cue == Some(idx) {
@@ -412,9 +410,7 @@ pub fn show(
                         scene,
                         cache,
                         crossfade_progress,
-                        #[cfg(feature = "v3")]
                         pending_cue,
-                        #[cfg(feature = "v3")]
                         tile_state,
                     );
                     if tile_resp.clicked() {
@@ -438,15 +434,14 @@ pub fn show(
 /// The pending tile is rendered with an accent border matching the
 /// crossfade-target visual so the operator can see the armed state.
 /// `tile_state` (P6.4.1): discriminant from `TransportState`.
-#[cfg_attr(not(feature = "v3"), allow(unused_variables))]
 fn scene_tile(
     ui: &mut Ui,
     idx: usize,
     scene: &crate::project::schema::Cue,
     cache: &mut ThumbnailCache,
     crossfade_progress: Option<(usize, f32)>,
-    #[cfg(feature = "v3")] pending_cue: Option<usize>,
-    #[cfg(feature = "v3")] tile_state: TileState,
+    pending_cue: Option<usize>,
+    tile_state: TileState,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::click());
 
@@ -460,25 +455,14 @@ fn scene_tile(
         // Live → solid ACCENT.
         // Also preserve: crossfade target → ACCENT, pending-quantize → ACCENT.
         let highlight = crossfade_progress.is_some_and(|(t, _)| t == idx);
-        #[cfg(feature = "v3")]
         let highlight = highlight || pending_cue == Some(idx);
-        #[cfg(feature = "v3")]
         let amber = egui::Color32::from_rgb(0xd4, 0x9a, 0x00); // distinct from ACCENT
-        #[cfg(feature = "v3")]
         let border_col = match tile_state {
             TileState::Live => theme::ACCENT,
             TileState::ArmedNext => amber,
             TileState::Idle if highlight => theme::ACCENT,
             TileState::Idle if resp.hovered() => theme::TEXT_SECONDARY,
             TileState::Idle => theme::BG_PANEL.linear_multiply(3.0),
-        };
-        #[cfg(not(feature = "v3"))]
-        let border_col = if highlight {
-            theme::ACCENT
-        } else if resp.hovered() {
-            theme::TEXT_SECONDARY
-        } else {
-            theme::BG_PANEL.linear_multiply(3.0)
         };
         let rounding = egui::CornerRadius::same(4);
         painter.rect_filled(rect, rounding, bg);
@@ -545,7 +529,6 @@ fn scene_tile(
         }
 
         // P6.4.1 — Live state: solid accent bottom bar + "LIVE" badge.
-        #[cfg(feature = "v3")]
         if tile_state == TileState::Live {
             // Solid 3-px bottom bar in ACCENT colour.
             let bar_rect =
@@ -565,7 +548,6 @@ fn scene_tile(
         }
 
         // P6.4.1 — ArmedNext: amber pulsing ring (painted over the border).
-        #[cfg(feature = "v3")]
         if tile_state == TileState::ArmedNext {
             // A second, slightly inset stroke for the amber armed ring.
             let armed_rounding = egui::CornerRadius::same(4);

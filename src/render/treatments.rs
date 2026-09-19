@@ -367,7 +367,7 @@ pub fn is_registered(preset_id: &str) -> bool {
 
 /// Param descriptors for the named preset. Returns an empty slice for
 /// unknown presets and for presets with no tunable parameters (identity).
-#[allow(dead_code)] // consumed by `windows::controls` (v3-gated picker)
+#[allow(dead_code)] // consumed by the `windows::controls` picker
 pub fn param_descriptors(preset_id: &str) -> &'static [ParamDescriptor] {
     match preset_id {
         IDENTITY_PRESET_ID => &[],
@@ -413,7 +413,7 @@ pub fn param_descriptors(preset_id: &str) -> &'static [ParamDescriptor] {
 /// At all defaults (`exposure=0, contrast=1, shoulder=0`) the shader is
 /// a passthrough — the preset is visually transparent until the operator
 /// tunes a slider.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const TONE_MAP_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "exposure",
@@ -440,7 +440,7 @@ const TONE_MAP_DESCRIPTORS: &[ParamDescriptor] = &[
 
 /// Static descriptors for the `luminance_reveal` preset (P1.3.3).
 /// Defaults: 50 % threshold, gentle softness band, non-inverted.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const LUMINANCE_REVEAL_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "threshold",
@@ -468,7 +468,7 @@ const LUMINANCE_REVEAL_DESCRIPTORS: &[ParamDescriptor] = &[
 /// Static descriptors for the `collage` preset (P1.3.6).
 /// PCleanup.8.3b: added `mode` (0=grid default, 1=kaleidoscope, 2=mosaic).
 /// Default mode=0 preserves existing 2×2 grid behaviour for all projects.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const COLLAGE_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "mix",
@@ -497,7 +497,7 @@ const COLLAGE_DESCRIPTORS: &[ParamDescriptor] = &[
 /// PCleanup.8.3a: added `zone_mode` (default 0 = ignore_zone = existing
 /// behaviour) and `outside_levels` (only meaningful at zone_mode=2).
 /// Default zone_mode=0 preserves pre-8.3a output for all existing projects.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const PALETTE_EXTRACT_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "levels",
@@ -539,7 +539,7 @@ const PALETTE_EXTRACT_DESCRIPTORS: &[ParamDescriptor] = &[
 /// Static descriptors for the `texture_overlay` preset (P1.3.4).
 /// Defaults: mix = 0 (identity passthrough; preset visually transparent
 /// until `mix` slides above zero), no offset, Normal blend.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const TEXTURE_OVERLAY_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "mix",
@@ -578,7 +578,7 @@ const TEXTURE_OVERLAY_DESCRIPTORS: &[ParamDescriptor] = &[
 /// PCleanup.8.3c: added `radius_mode` (0=edge-band default, 1=distance-driven)
 /// and `distance_falloff` (only meaningful at radius_mode=1). Default
 /// radius_mode=0 preserves existing behaviour exactly for all projects.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const BLUR_MASK_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "max_radius_px",
@@ -622,7 +622,7 @@ const BLUR_MASK_DESCRIPTORS: &[ParamDescriptor] = &[
 /// until they increase the amplitude slider. Decay controls how quickly
 /// the ripple band falls off from the mask edge; frequency sets the
 /// spatial frequency of the sinusoidal modulation.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const DISPLACEMENT_RIPPLE_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "amplitude",
@@ -832,7 +832,7 @@ const ZONE_LENS_DESCRIPTORS: &[ParamDescriptor] = &[
 /// Particle count: 1..=512; default 32 (per the spec).
 /// Radius: normalised UV radius of each spotlight's Gaussian influence area.
 /// Drift speed: UV/s; 0 = static particles (useful for spatial accents).
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const SPOTLIGHTS_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "particle_count",
@@ -872,7 +872,7 @@ const SPOTLIGHTS_DESCRIPTORS: &[ParamDescriptor] = &[
 ///
 /// Shares `particle_count`, `radius`, `drift_speed` semantics with
 /// `spotlights` — same compute pass, same SSBO, same MAX_SPOTLIGHTS cap.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const DRIFT_PINHOLES_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "particle_count",
@@ -913,7 +913,7 @@ const DRIFT_PINHOLES_DESCRIPTORS: &[ParamDescriptor] = &[
 /// `smear_duration` controls how many seconds of motion the brushstroke
 /// trails behind each particle.  At `drift_speed = 0` (no motion), the
 /// stroke degrades to a circular Gaussian matching drift_pinholes.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const DRIFT_BRUSHSTROKES_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "particle_count",
@@ -959,7 +959,7 @@ const DRIFT_BRUSHSTROKES_DESCRIPTORS: &[ParamDescriptor] = &[
 /// drift outward along the SDF gradient over `lifetime_s` seconds, and
 /// brighten source pixels they pass over by a Gaussian falloff scaled by
 /// remaining life-fraction.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const EDGE_SPARKS_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "particle_count",
@@ -1004,7 +1004,7 @@ const EDGE_SPARKS_DESCRIPTORS: &[ParamDescriptor] = &[
 /// the fragment samples `t_source` at the original UV — bit-exact pass.
 /// `frequency` and `ripple_speed` control the visual shape; `ripple_decay`
 /// tunes how fast each bounce's ripple fades.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const COLLISION_RIPPLES_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "particle_count",
@@ -1063,7 +1063,7 @@ const COLLISION_RIPPLES_DESCRIPTORS: &[ParamDescriptor] = &[
 /// samples at original UV.  `pull` selects pull-toward (+1) vs push-away
 /// (-1) and intermediate blend.  Same compute as spotlights, so the
 /// particle-count / drift_speed semantics match.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const PORTAL_WARP_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "particle_count",
@@ -1106,7 +1106,7 @@ const PORTAL_WARP_DESCRIPTORS: &[ParamDescriptor] = &[
 /// Identity at default ior = 1.0 — the operator sees no change until they
 /// increase the ior slider. edge_width controls the SDF-distance band around
 /// the mask edge where refraction applies.
-#[allow(dead_code)] // referenced only through `param_descriptors` (v3 UI)
+#[allow(dead_code)] // referenced only through `param_descriptors`
 const REFRACTION_DESCRIPTORS: &[ParamDescriptor] = &[
     ParamDescriptor {
         key: "ior",

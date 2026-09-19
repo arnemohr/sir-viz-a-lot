@@ -9,8 +9,6 @@
 //! - `SourceRect { .. }` — tombstone label (schema v4 removed this variant).
 //!
 //! Esc anywhere inside the panel clears the selection.
-//!
-//! This module is `#[cfg(feature = "v3")]`-only; see `src/windows/mod.rs`.
 
 use egui::Ui;
 

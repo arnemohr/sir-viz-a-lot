@@ -79,13 +79,11 @@ pub struct MidiSource {
     /// P6.12.1 — shared MTC decoder position slot. `None` when no MTC
     /// signal has been received yet. Read by the transport tick via
     /// `EditingState.mtc_position`.
-    #[cfg(feature = "v3")]
     pub mtc_position:
         std::sync::Arc<std::sync::Mutex<Option<crate::project::schema::TimecodePosition>>>,
     /// P6.12.2 — shared MIDI-clock BPM slot. `None` when no 0xF8 pulses have
     /// been received yet. Read by the transport tick to update the BPM clock
     /// and display "MIDI Clock" as the tap source in the transport HUD.
-    #[cfg(feature = "v3")]
     pub midi_clock_bpm: std::sync::Arc<std::sync::RwLock<Option<f32>>>,
 }
 
@@ -107,23 +105,19 @@ impl MidiSource {
         crate::modulators::midi::install(Arc::new(registry));
 
         // P6.12.1 — MTC decoder. Shared with each port callback via Arc.
-        #[cfg(feature = "v3")]
         let mtc_decoder = {
             let dec = crate::sync::mtc::MtcDecoder::new();
             let pos = dec.position();
             (std::sync::Arc::new(std::sync::Mutex::new(dec)), pos)
         };
-        #[cfg(feature = "v3")]
         let (mtc_decoder_arc, mtc_position) = mtc_decoder;
 
         // P6.12.2 — MIDI-clock BPM tracker. Shared with each port callback.
-        #[cfg(feature = "v3")]
         let midi_clock_tracker = {
             let tracker = crate::sync::midi_clock::MidiClockTracker::new();
             let bpm = tracker.bpm();
             (std::sync::Arc::new(std::sync::Mutex::new(tracker)), bpm)
         };
-        #[cfg(feature = "v3")]
         let (midi_clock_arc, midi_clock_bpm) = midi_clock_tracker;
 
         // First pass to enumerate; each `connect` consumes its `MidiInput`,
@@ -139,10 +133,8 @@ impl MidiSource {
             let tx_for_callback = tx.clone();
             let registry_for_callback = registry_arc.clone();
             // P6.12.1 — clone the MTC decoder Arc for this port's callback.
-            #[cfg(feature = "v3")]
             let mtc_for_callback = mtc_decoder_arc.clone();
             // P6.12.2 — clone the MIDI-clock tracker Arc.
-            #[cfg(feature = "v3")]
             let midi_clock_for_callback = midi_clock_arc.clone();
             match midi.connect(
                 &port,
@@ -151,7 +143,6 @@ impl MidiSource {
                     // P6.12.1 — MTC quarter-frame messages (status 0xF1).
                     // Handle before the Note-On decode so they don't fall
                     // through to the generic handler.
-                    #[cfg(feature = "v3")]
                     if message.len() >= 2 && message[0] == 0xF1 {
                         if let Ok(mut dec) = mtc_for_callback.lock() {
                             dec.push_quarter_frame(message[1]);
@@ -159,7 +150,6 @@ impl MidiSource {
                         return;
                     }
                     // P6.12.2 — MIDI clock pulse (status 0xF8, no data bytes).
-                    #[cfg(feature = "v3")]
                     if !message.is_empty() && message[0] == 0xF8 {
                         if let Ok(mut tracker) = midi_clock_for_callback.lock() {
                             tracker.push_pulse();
@@ -184,7 +174,6 @@ impl MidiSource {
                         // as the binding target and skip the registry write.
                         // The `take_target_if_armed` check + clear is atomic
                         // (single Mutex critical section).
-                        #[cfg(feature = "v3")]
                         if let Some((target, scale, offset)) =
                             crate::controls::midi_learn::take_target_if_armed()
                         {
@@ -219,9 +208,7 @@ impl MidiSource {
         Ok(Self {
             rx,
             connections,
-            #[cfg(feature = "v3")]
             mtc_position,
-            #[cfg(feature = "v3")]
             midi_clock_bpm,
         })
     }

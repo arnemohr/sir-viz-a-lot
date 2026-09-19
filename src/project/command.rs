@@ -1,6 +1,6 @@
 //! 003-T1.14 — typed project mutations with Reverse storage.
 //!
-//! `Mutation` is the type that flows through the v3 undo stack
+//! `Mutation` is the type that flows through the undo stack
 //! (`UndoStack`, T-003-T1.15) and through the central
 //! `apply_command` dispatcher (T-003-T1.16). Every variant carries
 //! enough state to be reversible: applying a Mutation returns
@@ -11,7 +11,7 @@
 //! existing keyboard / MIDI / OSC input-event enum). Input events
 //! are session-scoped side-effects; Mutations are project-scoped
 //! state transitions. The two will converge in a later refactor;
-//! v3 keeps them separate for migration safety.
+//! They are kept separate for migration safety.
 //!
 //! # Reverse-storage rules — mandatory
 //!
@@ -4109,7 +4109,7 @@ mod tests {
     /// harness seeds the project via `fresh_project()`, which uses
     /// `layer_from_svg_path` and the default 3-element effect chain — so
     /// the empty-vec case is never exercised by the property tests. This
-    /// closes that gap directly through the v3 mutation pipeline.
+    /// closes that gap directly through the mutation pipeline.
     #[test]
     fn apply_project_snapshot_preserves_empty_effects_vec() {
         let mut p = fresh_project();

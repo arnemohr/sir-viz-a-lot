@@ -12,7 +12,6 @@
 ///
 /// Short so hover feedback is snappy; long enough to not feel like a
 /// hard cut when the pointer drifts into a control.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 pub const HOVER_FADE_MS: f32 = 120.0;
 
 /// Duration (ms) for drag-ease animations (e.g. thumbnail scale during drag).
@@ -26,7 +25,6 @@ pub const DRAG_EASE_MS: f32 = 160.0;
 ///
 /// Longest token; gives structural layout changes a bit more air so the
 /// operator's eye can follow where attention should go next.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 pub const TRANSITION_MS: f32 = 220.0;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -40,7 +38,6 @@ pub const TRANSITION_MS: f32 = 220.0;
 ///
 /// This is allocation-free: egui stores the animated state keyed by `id`
 /// in its per-frame memory without heap allocation.
-#[cfg_attr(not(feature = "v3"), allow(dead_code))]
 pub fn animate_bool_to(ui: &mut egui::Ui, id: egui::Id, target: bool, duration_ms: f32) -> f32 {
     ui.ctx()
         .animate_bool_with_time(id, target, duration_ms / 1000.0)

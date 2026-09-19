@@ -234,15 +234,10 @@ fn decode_message(msg: &OscMessage) -> Option<Command> {
                 .map(|n| Command::SceneRecall(n - 1))
         }
         // P6.9.2 — transport control addresses.
-        #[cfg(feature = "v3")]
         "/rmap/cue/go" => Some(Command::CueGo),
-        #[cfg(feature = "v3")]
         "/rmap/cue/prev" => Some(Command::CueArmPrev),
-        #[cfg(feature = "v3")]
         "/rmap/cue/next" => Some(Command::CueArmNext),
-        #[cfg(feature = "v3")]
         "/rmap/cue/back" => Some(Command::CueBackStep),
-        #[cfg(feature = "v3")]
         a if a.starts_with("/rmap/cue/") => {
             // /rmap/cue/N (N = 1..=9) → SceneRecall(N-1) (fire cue N).
             let suffix = &a["/rmap/cue/".len()..];
@@ -458,7 +453,6 @@ mod tests {
     }
 
     // P6.9.2 — transport control address tests.
-    #[cfg(feature = "v3")]
     #[test]
     fn decode_cue_go() {
         assert!(matches!(
@@ -467,7 +461,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "v3")]
     #[test]
     fn decode_cue_navigation() {
         assert!(matches!(
@@ -484,7 +477,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "v3")]
     #[test]
     fn decode_cue_fire_by_number() {
         match decode_message(&msg("/rmap/cue/1")) {
@@ -497,7 +489,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "v3")]
     #[test]
     fn decode_cue_out_of_range_is_none() {
         assert!(decode_message(&msg("/rmap/cue/0")).is_none());

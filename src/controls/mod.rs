@@ -9,10 +9,8 @@ pub mod keyboard;
 #[cfg(feature = "midi")]
 pub mod midi;
 /// P0.2.5 — process-wide MIDI-learn state (armed target, timeout, take).
-/// Gated on v3 because `LearnTarget` embeds `ModulatorField` from
-/// `project::command`, which is itself v3-only. The right-click menu that
-/// arms learn-mode lives exclusively in the v3 `modulator_slider`.
-#[cfg(feature = "v3")]
+/// `LearnTarget` embeds `ModulatorField` from `project::command`. The
+/// right-click menu that arms learn-mode lives in `modulator_slider`.
 pub mod midi_learn;
 #[cfg(feature = "osc")]
 pub mod osc;
@@ -28,7 +26,6 @@ use crate::clock::TapSource;
 /// `Demo` payload is a stable identifier — currently only `"window-glow"`
 /// — that maps to a path under `assets/demos/` resolved at launch time
 /// by `resolve_project_source` (see `src/app.rs`).
-#[cfg(feature = "v3")]
 #[derive(Debug, Clone)]
 pub enum ProjectSource {
     Empty,
@@ -40,7 +37,6 @@ pub enum ProjectSource {
 /// `Both` is the safe default (matches single-projector behaviour: the only
 /// output goes fullscreen). `LeadOnly` lets the operator keep the Follow
 /// window onscreen as a cueing surface while the Lead projector goes live.
-#[cfg(feature = "v3")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GoLiveTarget {
     /// Fullscreen every output (Lead + Follow). Default.
@@ -72,7 +68,6 @@ pub enum Command {
     /// Treated as `non_undoable` (the operator cannot Cmd-Z back to
     /// the launcher) — the variant is recorded in telemetry but never
     /// pushed onto the undo stack.
-    #[cfg(feature = "v3")]
     Launch {
         project: ProjectSource,
         monitor: usize,
@@ -91,7 +86,6 @@ pub enum Command {
     /// `missing_path` is captured from the audit finding so the dialog
     /// can prefill its title and filter to the extension the operator
     /// is replacing.
-    #[cfg(feature = "v3")]
     OpenRelinkPicker {
         layer_idx: usize,
         missing_path: std::path::PathBuf,
@@ -100,13 +94,11 @@ pub enum Command {
     /// in `apply_command` opens an rfd Save dialog; on a successful pick
     /// the project is written via `save_portable` (relativises asset paths),
     /// `project_file_path` is updated, and the dirty flag is cleared.
-    #[cfg(feature = "v3")]
     OpenSaveAsPicker,
     /// 003-T4.3 — operator clicked the "+" tile in the cue strip, requesting
     /// that the current project state be saved as a new scene slot. The handler
     /// in `apply_command` captures a thumbnail placeholder and pushes a
     /// `Mutation::SetProjectScenes` through the undo stack.
-    #[cfg(feature = "v3")]
     SceneSave,
     /// 003-T4.17 — operator clicked "Go live". Transitions
     /// `AppState::Editing → GoLive` and hot-swaps the projector to borderless
@@ -118,34 +110,28 @@ pub enum Command {
     /// somehow leaks into the editing dispatch path after the transition.
     ///
     /// `non_undoable: true` — the operator cannot Cmd-Z back from a live show.
-    #[cfg(feature = "v3")]
     EnterGoLive,
     /// 003-T4.17 — operator clicked "Stop". Transitions
     /// `AppState::GoLive → Editing` and returns the projector to windowed mode.
     ///
     /// Same dispatch note as `EnterGoLive`.
-    #[cfg(feature = "v3")]
     ExitGoLive,
     /// 003-T4.16a — operator clicked "Preview". Opens a child `PreviewWindow`
     /// on the laptop in `EditingState::preview_window` so the operator can
     /// dry-run the show without a projector.
     ///
     /// No display-sleep assertion is held during preview mode.
-    #[cfg(feature = "v3")]
     OpenPreview,
     /// 003-T4.16a — close the preview window opened by `OpenPreview`.
     /// The child surface is dropped; the next frame skips preview rendering.
-    #[cfg(feature = "v3")]
     ClosePreview,
     /// P0.2.5 — MIDI callback captured a CC while learn-mode was armed.
     /// Carries the target parameter address and the raw `(channel, cc)` pair.
     /// Dispatched from the midir callback thread; handled in `apply_command`
     /// by building a `SetModulator(MidiBound)` mutation on the undo stack.
     ///
-    /// Double-gated: `midi` because it originates in the MIDI callback;
-    /// `v3` because `apply_command` needs `set_modulator_mutation` and the
-    /// undo stack, both of which are v3-only.
-    #[cfg(all(feature = "v3", feature = "midi"))]
+    /// Gated on `midi` because it originates in the MIDI callback.
+    #[cfg(feature = "midi")]
     MidiLearnCapture {
         target: crate::controls::midi_learn::LearnTarget,
         channel: u8,
@@ -164,24 +150,19 @@ pub enum Command {
     /// P6.4.2 — Fire the armed cue (Space key, MIDI Note 60 when a cue is
     /// armed). When no cue is armed, falls back to TapTempo (Note 60 dual
     /// role — see the MIDI dispatcher for the conditional dispatch).
-    #[cfg(feature = "v3")]
     CueGo,
     /// P6.4.2 — Move the armed-next pointer one step forward (→ key).
-    #[cfg(feature = "v3")]
     CueArmNext,
     /// P6.4.2 — Move the armed-next pointer one step backward (← key).
-    #[cfg(feature = "v3")]
     CueArmPrev,
     /// P6.4.2 — Back-step: fire the previous cue and re-arm the current
     /// one (Backspace key).
-    #[cfg(feature = "v3")]
     CueBackStep,
     /// P7.7.3 — Operator clicked "Load" on the calibration-offer toast.
     /// The path was already resolved at toast-creation time (same-directory
     /// discovery after project open).  The handler in `apply_command` loads
     /// the calibration file from `path` and applies it to the session, emitting
     /// a Warn toast for each unmatched surface.
-    #[cfg(feature = "v3")]
     AcceptCalibrationOffer {
         path: std::path::PathBuf,
     },

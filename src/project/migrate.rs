@@ -1541,7 +1541,6 @@ mod tests {
     /// P3.6.3 — A v7 project without any `zone_role` keys migrates to v8
     /// identically: `zone_role = None` on all layers, schema_version == 8,
     /// and no zone-related audit findings. CPU-only test (no GPU).
-    #[cfg(feature = "v3")]
     #[test]
     fn old_v7_project_loads_identically_after_migration() {
         use crate::project::audit::{AuditEnv, AuditKind, ProjectAudit};

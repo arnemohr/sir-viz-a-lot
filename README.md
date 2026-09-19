@@ -523,7 +523,6 @@ The canonical key-binding list is in
 
 ### Cargo features
 
-- `v3` — UI/UX overhaul (state machine, command/mutation pattern, undo).
 - `midi`, `osc` — MIDI CC and OSC live input. **Default-on**.
 - `audio` — 8-band FFT audio input. **Off by default** because the
   `cpal` dependency adds meaningful build-time cost. Audio-band
@@ -535,7 +534,7 @@ The canonical key-binding list is in
 
 ```bash
 cargo build --features audio                                # default + audio
-cargo build --no-default-features --features audio,v3,osc,midi  # minimal
+cargo build --no-default-features --features audio,osc,midi  # minimal
 ```
 
 ### Build profiles

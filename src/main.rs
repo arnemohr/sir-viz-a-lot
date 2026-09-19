@@ -27,7 +27,6 @@ mod show_day;
 mod svg_layer;
 /// P6.12.1 — Timecode sync decoders.
 mod sync;
-#[cfg(feature = "v3")]
 mod telemetry;
 mod test_patterns;
 /// P6.5.1 — Transport state machine.
@@ -146,7 +145,6 @@ fn init_tracing() -> Vec<tracing_appender::non_blocking::WorkerGuard> {
     // so only the privacy-reviewed Plan §11.7 telemetry events land in
     // ux_metrics_<date>.json. Returns None if the log dir is missing —
     // we keep the main subscriber pipeline running either way.
-    #[cfg(feature = "v3")]
     let (ux_layer, ux_guard) = match log_dir.as_ref() {
         Some(dir) => match crate::telemetry::ux_metrics_layer(dir) {
             Some((layer, guard)) => (Some(layer), Some(guard)),
@@ -159,15 +157,12 @@ fn init_tracing() -> Vec<tracing_appender::non_blocking::WorkerGuard> {
         .with(filter)
         .with(fmt::layer())
         .with(fmt::layer().with_writer(file_writer).with_ansi(false));
-    #[cfg(feature = "v3")]
     let registry = registry.with(ux_layer);
     registry.init();
 
     tracing::info!(?log_dir, "logging initialized");
 
-    #[cfg_attr(not(feature = "v3"), allow(unused_mut))]
     let mut guards = vec![file_guard];
-    #[cfg(feature = "v3")]
     if let Some(g) = ux_guard {
         guards.push(g);
     }

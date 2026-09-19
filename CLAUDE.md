@@ -12,7 +12,7 @@ A spec-driven workflow is in active use. Numbered task IDs in commit messages (`
 
 Nested `CLAUDE.md` files live next to the code they govern; Claude Code auto-loads them when working in those areas. **Read them before editing — they cover silent-corruption traps that the type system can't catch.**
 
-- **`src/project/CLAUDE.md`** — scene snapshot invariants (`restore_scene` ≠ `restore`, `snapshots_share_layer_topology` gating); v3 `Mutation` Reverse-storage rules (whole-enum, effects-vec, snapshot); the `Command` vs `Mutation` separation.
+- **`src/project/CLAUDE.md`** — scene snapshot invariants (`restore_scene` ≠ `restore`, `snapshots_share_layer_topology` gating); `Mutation` Reverse-storage rules (whole-enum, effects-vec, snapshot); the `Command` vs `Mutation` separation.
 - **`src/render/CLAUDE.md`** — GPU bring-up split (device before surface), per-frame render-graph order (including the Look chain — the per-layer `Vec<EffectNode>` that is the unified treatment + effects surface), surface-acquisition outcome mapping, the `panic_restore` frame wrapper, build-time WGSL validation.
 
 ## Commands
@@ -58,7 +58,6 @@ Heavier checks (clippy `--all-features`, the full test suite, doctests) live in 
 
 - `gpu-tests` — opts in the headless-wgpu golden-image harness (`tests/headless_gpu.rs`). Off by default so `cargo test` stays CPU-only.
 - `audio` (`cpal` + `rustfft`), `midi` (`midir`), `osc` (`rosc`) — M7 input sources. Each is gated so the show-day binary stays lean. Do not promote to default.
-- `v3` — Spec 003 UI/UX overhaul (state machine, command/mutation pattern, undo, launcher, project audit). Currently behind the flag while v3 ships incrementally; planned to flip to default at M3.
 
 ## Architecture (big picture)
 
@@ -78,7 +77,7 @@ Per-state `ControlFlow`: `Editing`/`GoLive` use `Poll` (vsync-driven redraws); `
 
 **For GPU lifecycle and the per-frame render graph, see `src/render/CLAUDE.md`.**
 
-**For scene snapshot invariants and v3 Mutation Reverse-storage rules, see `src/project/CLAUDE.md`.** Both are auto-loaded when you work in those directories.
+**For scene snapshot invariants and `Mutation` Reverse-storage rules, see `src/project/CLAUDE.md`.** Both are auto-loaded when you work in those directories.
 
 ### Live input
 
