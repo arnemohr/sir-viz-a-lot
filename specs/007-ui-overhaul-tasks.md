@@ -88,9 +88,15 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 - [ ] **007-T1.9 (S)** Adopt `primitives::slider_row` / `drag_row` across all inspector
   sections (label left, value+unit right, double-click reset, scrub). Accept: no raw
   `egui::Slider::new(..).text(..)` left in `src/ui`.
-- [ ] **007-T1.10 (S)** Keyboard unification: one `keymap.rs` table consumed by both windows
+- [x] **007-T1.10 (S)** Keyboard unification: one `keymap.rs` table consumed by both windows
   (`V W M R Esc Space B F T L ⌘0 ⌘= ⌘- arrows 1–9 Delete`); `keyboard-accelerators.md`
   regenerated from the table via a test that asserts the doc lists every binding.
+  `dispatch_egui` consumes matched keys before any widget renders (fixes the Space/Enter
+  focused-button fake-click bug T2.5 and T3.2 both hit); mode pills / top-bar / perform-bar
+  buttons `surrender_focus()` on click as the belt half. Output window's `Space` and
+  arrows/`Delete`/`⌫`/`Enter` deliberately keep their pre-existing `KeyboardSource` /
+  cue-nav meaning (see `ui::keymap`'s module doc) rather than adopting `next_cue`/nudge/
+  delete/confirm-draw blind, with no stage handles visible on the projector feed.
 
 ## Wave 2 — Rig (T2.1→T2.3 sequential; T2.4 after; T2.5/T2.6/T2.7 parallel)
 
