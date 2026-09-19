@@ -387,7 +387,7 @@ fn nudge_value(
         crate::ui::Selection::WarpCorner {
             layer,
             corner: (r, c),
-        } => project.layers.get(layer)?.warp.grid.get(r)?.get(c).copied(),
+        } => project.layers.get(layer)?.mesh_corner(r, c),
         crate::ui::Selection::MaskVertex { layer, vertex } => project
             .layers
             .get(layer)?
@@ -430,13 +430,12 @@ fn set_nudge_value(
             layer,
             corner: (r, c),
         } => {
-            if let Some(p) = project
-                .layers
-                .get_mut(layer)
-                .and_then(|l| l.warp.grid.get_mut(r))
-                .and_then(|row| row.get_mut(c))
-            {
-                *p = value;
+            // 007-T3.1 — writes both `warp.grid` and
+            // `bezier_mesh.anchors`; before this the nudge moved the
+            // handle but not the rendered image (`sync_from_layer`
+            // prefers `bezier_mesh`).
+            if let Some(layer) = project.layers.get_mut(layer) {
+                layer.set_mesh_corner(r, c, value);
             }
         }
         crate::ui::Selection::MaskVertex { layer, vertex } => {

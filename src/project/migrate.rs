@@ -151,6 +151,78 @@ pub fn migrate(mut value: Value) -> Result<(Value, MigrationOutcome), ProjectErr
     }
 }
 
+/// 007-T3.1 — repair `warp.grid` ↔ `bezier_mesh.anchors` drift.
+///
+/// **No schema bump.** v14 stays v14: the drift is a *data* bug, not a
+/// shape change, and projects written by an older 1.1 build carry the
+/// current version number already — bumping to v15 would leave exactly
+/// the affected files unmigrated. So this runs on the typed `Project`
+/// after deserialisation, from `Project::load`, on every version
+/// including the no-migration-needed fast path. It is idempotent: a
+/// second run finds every layer coherent and changes nothing.
+///
+/// ## Which side wins
+///
+/// Between v10 and 007-T3.1, `WarpRenderer::sync_from_layer` rendered
+/// `bezier_mesh` whenever it was `Some` (always, post-v10) while the
+/// corner-pin drag wrote only `warp.grid`. So a drifted project has a
+/// `warp.grid` the operator dragged and a `bezier_mesh` that never
+/// moved. Two branches:
+///
+/// 1. **`bezier_mesh.is_straight()`** — the mesh carries no authored
+///    curvature, so it holds no information the grid doesn't. The
+///    operator's visible intent was the drag: rebuild `bezier_mesh`
+///    from `warp.grid` via [`BezierMesh::from_grid`], preserving the
+///    mask fields.
+/// 2. **Otherwise** — the operator authored curvature through the
+///    Bezier path; that is the richer, render-authoritative value.
+///    Mirror `bezier_mesh.anchors` back into `warp.grid`.
+///
+/// Returns the number of layers repaired (`0` for a coherent project),
+/// so tests and the audit can assert on it.
+pub fn migrate_v14_fixup_mesh_coherence(project: &mut crate::project::schema::Project) -> usize {
+    use crate::project::schema::BezierMesh;
+    let mut repaired = 0usize;
+    for layer in project.layers.iter_mut() {
+        if layer.mesh_is_coherent() {
+            continue;
+        }
+        let Some(bm) = layer.bezier_mesh.as_ref() else {
+            continue;
+        };
+        if bm.is_straight() {
+            // Branch 1 — the drag wins.
+            let mut rebuilt = BezierMesh::from_grid(&layer.warp);
+            // Mask data lives on the Bezier mesh from v10 onwards; keep
+            // whatever the stale mesh carried rather than the warp's copy.
+            rebuilt.mask_polygon = bm.mask_polygon.clone();
+            rebuilt.mask_feather = bm.mask_feather;
+            rebuilt.zone_role = bm.zone_role;
+            layer.bezier_mesh = Some(rebuilt);
+        } else {
+            // Branch 2 — authored curvature wins.
+            let bm = bm.clone();
+            bm.mirror_into_grid(&mut layer.warp);
+        }
+        repaired += 1;
+        debug_assert!(
+            layer.mesh_is_coherent(),
+            "migrate_v14_fixup_mesh_coherence left a layer incoherent",
+        );
+    }
+    debug_assert!(
+        (0..project.layers.len()).all(|i| project.mesh_is_coherent(i)),
+        "migrate_v14_fixup_mesh_coherence must leave every layer coherent",
+    );
+    if repaired > 0 {
+        tracing::info!(
+            layers = repaired,
+            "repaired warp.grid / bezier_mesh.anchors drift on load (007-T3.1)"
+        );
+    }
+    repaired
+}
+
 /// P1.4.2 — convert the legacy `LayerKind::Video.loop_seamless: bool`
 /// field to `loop_mode: "Loop" | "Once"`. Walks every layer; on any
 /// Video variant that carries `loop_seamless`, the field is removed
@@ -852,7 +924,7 @@ fn migrate_v13_to_v14_rig(value: &mut Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::migrate;
+    use super::{migrate, migrate_v14_fixup_mesh_coherence};
     use crate::project::Project;
     use crate::project::schema::CURRENT_SCHEMA_VERSION;
 
@@ -2231,5 +2303,80 @@ mod tests {
             migrated["rig"], v14["rig"],
             "an already-v14 project's rig must be left untouched"
         );
+    }
+
+    // ── 007-T3.1: mesh-coherence fixup ──────────────────────────────────
+
+    /// A layer whose `warp.grid` and `bezier_mesh.anchors` disagree —
+    /// exactly what a 1.1 build wrote after a corner drag.
+    fn drifted_project(bow_the_bezier: bool) -> Project {
+        use crate::project::schema::{BezierMesh, WarpMesh};
+        let mut p = Project::default();
+        p.layers.push(crate::project::schema::layer_from_image_path(
+            "l1",
+            std::path::PathBuf::from("a.png"),
+        ));
+        let layer = &mut p.layers[0];
+        layer.warp = WarpMesh::default_placement();
+        layer.bezier_mesh = Some(BezierMesh::from_grid(&layer.warp));
+        if bow_the_bezier {
+            let bm = layer.bezier_mesh.as_mut().unwrap();
+            bm.handles_h[0][0] = Some([0.4, 0.05]);
+        }
+        // The operator's drag: only the legacy grid moved.
+        layer.warp.grid[0][0] = [0.01, 0.02];
+        assert!(!p.layers[0].mesh_is_coherent(), "fixture must be drifted");
+        p
+    }
+
+    #[test]
+    fn fixup_rebuilds_a_straight_bezier_from_the_dragged_grid() {
+        let mut p = drifted_project(false);
+        assert_eq!(migrate_v14_fixup_mesh_coherence(&mut p), 1);
+        assert!(p.layers[0].mesh_is_coherent());
+        assert_eq!(
+            p.layers[0].bezier_mesh.as_ref().unwrap().anchors[0][0],
+            [0.01, 0.02],
+            "a straight mesh carries no information the grid doesn't — the drag wins"
+        );
+        assert_eq!(p.layers[0].warp.grid[0][0], [0.01, 0.02]);
+    }
+
+    #[test]
+    fn fixup_keeps_authored_curvature_and_mirrors_it_into_the_grid() {
+        let mut p = drifted_project(true);
+        let anchor = p.layers[0].bezier_mesh.as_ref().unwrap().anchors[0][0];
+        assert_eq!(migrate_v14_fixup_mesh_coherence(&mut p), 1);
+        assert!(p.layers[0].mesh_is_coherent());
+        assert_eq!(
+            p.layers[0].warp.grid[0][0], anchor,
+            "the curved mesh is authoritative — the grid mirror follows it"
+        );
+        assert_eq!(
+            p.layers[0].bezier_mesh.as_ref().unwrap().handles_h[0][0],
+            Some([0.4, 0.05]),
+            "authored curvature must survive the fixup"
+        );
+    }
+
+    #[test]
+    fn fixup_is_idempotent_and_a_no_op_on_a_coherent_project() {
+        let mut p = drifted_project(false);
+        assert_eq!(migrate_v14_fixup_mesh_coherence(&mut p), 1);
+        let before = serde_json::to_value(&p).expect("serialize");
+        assert_eq!(
+            migrate_v14_fixup_mesh_coherence(&mut p),
+            0,
+            "a second pass must find nothing to repair"
+        );
+        let after = serde_json::to_value(&p).expect("serialize");
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn fixup_leaves_a_pre_v10_layer_alone() {
+        let mut p = drifted_project(false);
+        p.layers[0].bezier_mesh = None;
+        assert_eq!(migrate_v14_fixup_mesh_coherence(&mut p), 0);
     }
 }

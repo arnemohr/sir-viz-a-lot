@@ -314,6 +314,104 @@ impl LayerConfig {
             _ => &self.id,
         }
     }
+
+    // -----------------------------------------------------------------
+    // 007-T3.1 — mesh coherence: one placement, two representations
+    // -----------------------------------------------------------------
+
+    /// 007-T3.1 — read a mesh corner. `bezier_mesh.anchors` is
+    /// render-authoritative (`WarpRenderer::sync_from_layer` prefers it
+    /// whenever `Some`, which is always true post-v10-migration);
+    /// `warp.grid` is its derived mirror, kept in step so legacy readers
+    /// (mask hit-testing, `snapshots_share_layer_topology`, the audit)
+    /// keep working. Reads the authoritative one.
+    pub fn mesh_corner(&self, r: usize, c: usize) -> Option<[f32; 2]> {
+        match &self.bezier_mesh {
+            Some(bm) => bm.anchors.get(r).and_then(|row| row.get(c)).copied(),
+            None => self.warp.grid.get(r).and_then(|row| row.get(c)).copied(),
+        }
+    }
+
+    /// 007-T3.1 — write a mesh corner to **both** representations.
+    ///
+    /// This is the fix for the 007-T3.4-discovered bug: corner-pin drag
+    /// wrote `warp.grid` only, while the renderer read `bezier_mesh`, so
+    /// dragging a corner was a visual no-op. Every per-corner writer —
+    /// the live drag in `windows/scene_editor.rs`, the arrow nudge in
+    /// `ui/stage/mod.rs`, and `Mutation::{SetLayerWarpCorner,
+    /// MoveBezierAnchor}` — goes through here or mirrors the same way.
+    ///
+    /// Tangent handles are deliberately **not** moved: this is the
+    /// corner-pin gesture, where every handle is `None` anyway.
+    /// `MoveBezierAnchor` (the Bezier-mode anchor drag) propagates
+    /// handles rigidly on top of this write.
+    ///
+    /// Returns `true` when at least one representation was written.
+    pub fn set_mesh_corner(&mut self, r: usize, c: usize, pos: [f32; 2]) -> bool {
+        let mut wrote = false;
+        if let Some(p) = self.warp.grid.get_mut(r).and_then(|row| row.get_mut(c)) {
+            *p = pos;
+            wrote = true;
+        }
+        if let Some(bm) = self.bezier_mesh.as_mut() {
+            if let Some(p) = bm.anchors.get_mut(r).and_then(|row| row.get_mut(c)) {
+                *p = pos;
+                wrote = true;
+            }
+        }
+        wrote
+    }
+
+    /// 007-T3.1 — `true` when `warp.grid` and `bezier_mesh.anchors`
+    /// describe the same placement (same dimensions, bit-equal points).
+    /// A layer with no `bezier_mesh` is vacuously coherent.
+    ///
+    /// Backs `Project::mesh_is_coherent`'s `debug_assert!` and the
+    /// proptest invariant "every mesh mutation leaves the layer
+    /// coherent".
+    pub fn mesh_is_coherent(&self) -> bool {
+        let Some(bm) = &self.bezier_mesh else {
+            return true;
+        };
+        if bm.rows != self.warp.rows || bm.cols != self.warp.cols {
+            return false;
+        }
+        if bm.anchors.len() != self.warp.grid.len() {
+            return false;
+        }
+        bm.anchors.iter().zip(self.warp.grid.iter()).all(|(a, g)| {
+            a.len() == g.len()
+                && a.iter().zip(g.iter()).all(|(p, q)| {
+                    p[0].to_bits() == q[0].to_bits() && p[1].to_bits() == q[1].to_bits()
+                })
+        })
+    }
+
+    /// 007-T3.1 — the layer's warp kind, derived rather than stored.
+    /// `Bezier` exactly when the layer carries a `bezier_mesh` whose
+    /// tangent handles are not all straight; `CornerPin` otherwise.
+    pub fn warp_kind(&self) -> WarpKind {
+        match &self.bezier_mesh {
+            Some(bm) if !bm.is_straight() => WarpKind::Bezier,
+            _ => WarpKind::CornerPin,
+        }
+    }
+}
+
+/// 007-T3.1 — how a layer's placement mesh is being edited.
+///
+/// **Derived, never stored.** See [`BezierMesh::is_straight`]: a Bezier
+/// mesh whose handles all sit on their straight positions *is* a
+/// corner-pin mesh, so a `warp_kind` field in the schema could only ever
+/// disagree with the geometry. The Geometry section's toggle is a UI
+/// mode (`SceneEditorState::bezier_edit`) plus, in the
+/// Bezier → Corner-pin direction, a `BezierMesh::straighten` mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarpKind {
+    /// Straight edges; the Coons patch degenerates to bilinear.
+    CornerPin,
+    /// At least one tangent handle is off its straight position.
+    Bezier,
 }
 
 /// P3.2.1 — semantic role tag for a mask polygon, drawn from a closed
@@ -618,6 +716,256 @@ impl BezierMesh {
             zone_role: self.zone_role,
             unknown_zone_role_raw: None,
         })
+    }
+
+    // -----------------------------------------------------------------
+    // 007-T3.1 — derived warp kind: "corner-pin" is a *straight* Bezier
+    // -----------------------------------------------------------------
+
+    /// 007-T3.1 — canonical *straight* position for `handles_h[r][c]`.
+    ///
+    /// A handle slot serves two roles in this model (see the struct doc
+    /// and `render::warp::build_bezier_vertices`): `handles_h[r][c]` is
+    /// the outbound (`P1`) control point of the edge `c → c+1` **and**
+    /// the inbound (`P2`) control point of the edge `c-1 → c`. The two
+    /// roles only agree for a uniform single-cell row, so the canonical
+    /// straight value is defined by the *outbound* role wherever it
+    /// exists (`c < cols`), falling back to the inbound role for the
+    /// last column. `None` is the representation-independent straight
+    /// value and is what [`straighten`](Self::straighten) writes —
+    /// this function exists so [`is_straight`](Self::is_straight) also
+    /// accepts an explicitly-written straight handle.
+    ///
+    /// Returns `None` for an out-of-range or degenerate index.
+    pub fn straight_h(&self, r: usize, c: usize) -> Option<[f32; 2]> {
+        let row = self.anchors.get(r)?;
+        let here = *row.get(c)?;
+        if let Some(next) = row.get(c + 1) {
+            Some(lerp2(here, *next, 1.0 / 3.0))
+        } else if c > 0 {
+            let prev = *row.get(c - 1)?;
+            Some(lerp2(prev, here, 2.0 / 3.0))
+        } else {
+            None
+        }
+    }
+
+    /// 007-T3.1 — canonical *straight* position for `handles_v[r][c]`.
+    /// Row-wise mirror of [`straight_h`](Self::straight_h).
+    pub fn straight_v(&self, r: usize, c: usize) -> Option<[f32; 2]> {
+        let here = *self.anchors.get(r)?.get(c)?;
+        if let Some(next) = self.anchors.get(r + 1).and_then(|row| row.get(c)) {
+            Some(lerp2(here, *next, 1.0 / 3.0))
+        } else if r > 0 {
+            let prev = *self.anchors.get(r - 1)?.get(c)?;
+            Some(lerp2(prev, here, 2.0 / 3.0))
+        } else {
+            None
+        }
+    }
+
+    /// 007-T3.1 — resolved position of `handles_h[r][c]`: the explicit
+    /// handle when set, else the straight position. What the overlay
+    /// paints and hit-tests, so an operator can grab a handle that has
+    /// never been dragged.
+    pub fn resolved_h(&self, r: usize, c: usize) -> Option<[f32; 2]> {
+        match self.handles_h.get(r).and_then(|row| row.get(c)).copied() {
+            Some(Some(p)) => Some(p),
+            _ => self.straight_h(r, c),
+        }
+    }
+
+    /// 007-T3.1 — resolved position of `handles_v[r][c]`. See
+    /// [`resolved_h`](Self::resolved_h).
+    pub fn resolved_v(&self, r: usize, c: usize) -> Option<[f32; 2]> {
+        match self.handles_v.get(r).and_then(|row| row.get(c)).copied() {
+            Some(Some(p)) => Some(p),
+            _ => self.straight_v(r, c),
+        }
+    }
+
+    /// 007-T3.1 — **this mesh is a corner-pin mesh**: every tangent
+    /// handle is either unset (`None`) or sits on its straight position
+    /// within [`STRAIGHT_EPS`], so the Coons patch degenerates to the
+    /// bilinear interpolation of the anchors.
+    ///
+    /// This is the *derived* `WarpKind`: the schema carries no
+    /// `warp_kind` field (v14 stays), because a straight Bezier mesh
+    /// **is** a corner-pin mesh — storing the mode separately would let
+    /// it disagree with the geometry it claims to describe, which is
+    /// exactly the class of bug 007-T3.1 fixed between `warp.grid` and
+    /// `bezier_mesh.anchors`.
+    pub fn is_straight(&self) -> bool {
+        for (r, row) in self.handles_h.iter().enumerate() {
+            for (c, h) in row.iter().enumerate() {
+                if let Some(p) = h {
+                    match self.straight_h(r, c) {
+                        Some(s) => {
+                            if (p[0] - s[0]).abs() > STRAIGHT_EPS
+                                || (p[1] - s[1]).abs() > STRAIGHT_EPS
+                            {
+                                return false;
+                            }
+                        }
+                        None => return false,
+                    }
+                }
+            }
+        }
+        for (r, row) in self.handles_v.iter().enumerate() {
+            for (c, h) in row.iter().enumerate() {
+                if let Some(p) = h {
+                    match self.straight_v(r, c) {
+                        Some(s) => {
+                            if (p[0] - s[0]).abs() > STRAIGHT_EPS
+                                || (p[1] - s[1]).abs() > STRAIGHT_EPS
+                            {
+                                return false;
+                            }
+                        }
+                        None => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// 007-T3.1 — drop every tangent handle back to `None` (the
+    /// canonical straight representation). Destructive: curvature the
+    /// operator authored is gone, which is why the Geometry section's
+    /// `Bezier → Corner-pin` toggle asks for confirmation first.
+    pub fn straighten(&mut self) {
+        for row in self.handles_h.iter_mut() {
+            for h in row.iter_mut() {
+                *h = None;
+            }
+        }
+        for row in self.handles_v.iter_mut() {
+            for h in row.iter_mut() {
+                *h = None;
+            }
+        }
+    }
+
+    /// 007-T3.1 — build a straight (corner-pin) Bezier mesh from a
+    /// `WarpMesh` grid. Alias of [`from_warp_mesh`](Self::from_warp_mesh)
+    /// under the name the coherence model uses: `warp.grid` is the
+    /// *derived mirror*, this is the direction that rebuilds the
+    /// render-authoritative mesh from it.
+    pub fn from_grid(warp: &WarpMesh) -> Self {
+        Self::from_warp_mesh(warp)
+    }
+
+    /// 007-T3.1 — write this mesh's anchors (and dimensions) into
+    /// `warp`, leaving `warp`'s mask fields alone. The single place the
+    /// derived mirror is refreshed wholesale; per-corner writers go
+    /// through [`LayerConfig::set_mesh_corner`].
+    pub fn mirror_into_grid(&self, warp: &mut WarpMesh) {
+        warp.rows = self.rows;
+        warp.cols = self.cols;
+        warp.grid = self.anchors.clone();
+    }
+
+    /// 007-T3.1 — sample the mesh's outer boundary as a closed polyline
+    /// in normalised projector space, `steps` samples per cell edge.
+    /// Used by the Warp overlay to draw the *actual* rendered edge
+    /// (which bows with the tangent handles) rather than the straight
+    /// anchor-to-anchor lines of the corner-pin grid.
+    pub fn boundary_polyline(&self, steps: usize) -> Vec<[f32; 2]> {
+        let steps = steps.max(1);
+        let rows = self.anchors.len();
+        if rows == 0 {
+            return Vec::new();
+        }
+        let cols = self.anchors[0].len();
+        if cols == 0 {
+            return Vec::new();
+        }
+        let (last_r, last_c) = (rows - 1, cols - 1);
+        let mut out: Vec<[f32; 2]> = Vec::new();
+        // Top edge, left → right.
+        for c in 0..last_c {
+            self.push_h_edge(&mut out, 0, c, steps, false);
+        }
+        // Right edge, top → bottom.
+        for r in 0..last_r {
+            self.push_v_edge(&mut out, r, last_c, steps, false);
+        }
+        // Bottom edge, right → left.
+        for c in (0..last_c).rev() {
+            self.push_h_edge(&mut out, last_r, c, steps, true);
+        }
+        // Left edge, bottom → top.
+        for r in (0..last_r).rev() {
+            self.push_v_edge(&mut out, r, 0, steps, true);
+        }
+        out
+    }
+
+    fn push_h_edge(&self, out: &mut Vec<[f32; 2]>, r: usize, c: usize, steps: usize, rev: bool) {
+        let (Some(p0), Some(p3)) = (
+            self.anchors.get(r).and_then(|row| row.get(c)).copied(),
+            self.anchors.get(r).and_then(|row| row.get(c + 1)).copied(),
+        ) else {
+            return;
+        };
+        let h0 = self
+            .resolved_h(r, c)
+            .unwrap_or_else(|| lerp2(p0, p3, 1.0 / 3.0));
+        let h1 = self
+            .resolved_h(r, c + 1)
+            .unwrap_or_else(|| lerp2(p0, p3, 2.0 / 3.0));
+        push_cubic(out, p0, h0, h1, p3, steps, rev);
+    }
+
+    fn push_v_edge(&self, out: &mut Vec<[f32; 2]>, r: usize, c: usize, steps: usize, rev: bool) {
+        let (Some(p0), Some(p3)) = (
+            self.anchors.get(r).and_then(|row| row.get(c)).copied(),
+            self.anchors.get(r + 1).and_then(|row| row.get(c)).copied(),
+        ) else {
+            return;
+        };
+        let h0 = self
+            .resolved_v(r, c)
+            .unwrap_or_else(|| lerp2(p0, p3, 1.0 / 3.0));
+        let h1 = self
+            .resolved_v(r + 1, c)
+            .unwrap_or_else(|| lerp2(p0, p3, 2.0 / 3.0));
+        push_cubic(out, p0, h0, h1, p3, steps, rev);
+    }
+}
+
+/// 007-T3.1 — tolerance for "this handle is at its straight position".
+/// Loose enough to absorb the float error of a round-trip through a
+/// lerp, tight enough that a hand-dragged handle never reads as straight
+/// (a 1e-5 nudge is ~0.02 output px on a 1920-wide projector).
+pub const STRAIGHT_EPS: f32 = 1e-5;
+
+fn lerp2(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+/// Sample one cubic Bezier into `out`, omitting the final point (the
+/// next segment contributes it). `rev` walks the curve backwards.
+fn push_cubic(
+    out: &mut Vec<[f32; 2]>,
+    p0: [f32; 2],
+    h0: [f32; 2],
+    h1: [f32; 2],
+    p3: [f32; 2],
+    steps: usize,
+    rev: bool,
+) {
+    for i in 0..steps {
+        let t = i as f32 / steps as f32;
+        let t = if rev { 1.0 - t } else { t };
+        let u = 1.0 - t;
+        let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        out.push([
+            b0 * p0[0] + b1 * h0[0] + b2 * h1[0] + b3 * p3[0],
+            b0 * p0[1] + b1 * h0[1] + b2 * h1[1] + b3 * p3[1],
+        ]);
     }
 }
 
@@ -1902,5 +2250,154 @@ mod tests {
     fn option_zone_role_none_maps_to_zero() {
         assert_eq!(zone_role_to_u32(None), 0u32);
         assert_eq!(zone_role_to_u32(Some(ZoneRole::Window)), 1u32);
+    }
+
+    // ── 007-T3.1: derived warp kind + mesh coherence ────────────────────
+
+    #[test]
+    fn a_fresh_bezier_mesh_is_straight() {
+        assert!(BezierMesh::identity(1, 1).is_straight());
+        assert!(BezierMesh::identity(3, 4).is_straight());
+        assert!(BezierMesh::default_placement().is_straight());
+    }
+
+    #[test]
+    fn from_grid_is_straight_and_copies_the_anchors() {
+        let mut warp = WarpMesh::default_placement();
+        warp.grid[0][0] = [0.1, 0.2];
+        let bm = BezierMesh::from_grid(&warp);
+        assert!(bm.is_straight(), "a grid carries no curvature");
+        assert_eq!(bm.anchors, warp.grid);
+        assert_eq!((bm.rows, bm.cols), (warp.rows, warp.cols));
+    }
+
+    #[test]
+    fn an_explicitly_straight_handle_still_reads_as_straight() {
+        // `straighten` writes `None`, but the UI may write the straight
+        // coordinate explicitly; `is_straight` must accept both.
+        let mut bm = BezierMesh::identity(1, 1);
+        bm.handles_h[0][0] = bm.straight_h(0, 0);
+        bm.handles_v[0][0] = bm.straight_v(0, 0);
+        assert!(bm.is_straight());
+    }
+
+    #[test]
+    fn a_dragged_handle_is_not_straight_and_straighten_undoes_it() {
+        let mut bm = BezierMesh::identity(1, 1);
+        let straight = bm.straight_h(0, 0).unwrap();
+        bm.handles_h[0][0] = Some([straight[0], straight[1] - 0.25]);
+        assert!(!bm.is_straight(), "a bowed edge is not corner-pin");
+        bm.straighten();
+        assert!(bm.is_straight());
+        assert!(
+            bm.handles_h.iter().flatten().all(|h| h.is_none()),
+            "straighten writes the canonical None, not a coordinate"
+        );
+    }
+
+    #[test]
+    fn straighten_round_trips_through_from_grid() {
+        let warp = WarpMesh::default_placement();
+        let mut bowed = BezierMesh::from_grid(&warp);
+        bowed.handles_v[0][1] = Some([0.9, 0.3]);
+        assert!(!bowed.is_straight());
+        bowed.straighten();
+        let fresh = BezierMesh::from_grid(&warp);
+        assert_eq!(bowed.anchors, fresh.anchors);
+        assert_eq!(bowed.handles_h, fresh.handles_h);
+        assert_eq!(bowed.handles_v, fresh.handles_v);
+    }
+
+    #[test]
+    fn straight_position_is_the_one_third_lerp() {
+        let bm = BezierMesh::identity(1, 1);
+        // Anchors of a 1x1 identity mesh are the unit square.
+        assert!(approx(bm.straight_h(0, 0).unwrap(), [1.0 / 3.0, 0.0], 1e-6));
+        // Last column falls back to the inbound (2/3) role.
+        assert!(approx(bm.straight_h(0, 1).unwrap(), [2.0 / 3.0, 0.0], 1e-6));
+        assert!(approx(bm.straight_v(0, 0).unwrap(), [0.0, 1.0 / 3.0], 1e-6));
+    }
+
+    #[test]
+    fn a_straight_boundary_polyline_stays_on_the_quad() {
+        let bm = BezierMesh::identity(1, 1);
+        let pts = bm.boundary_polyline(8);
+        assert_eq!(pts.len(), 4 * 8, "four edges, eight samples each");
+        // Every sample of a straight unit-square boundary lies on the edge.
+        for p in &pts {
+            let on_edge = p[0].abs() < 1e-5
+                || (p[0] - 1.0).abs() < 1e-5
+                || p[1].abs() < 1e-5
+                || (p[1] - 1.0).abs() < 1e-5;
+            assert!(on_edge, "sample {p:?} left the straight boundary");
+        }
+    }
+
+    #[test]
+    fn a_bowed_boundary_polyline_leaves_the_quad() {
+        let mut bm = BezierMesh::identity(1, 1);
+        // Pull the top edge's outbound handle well above the frame.
+        bm.handles_h[0][0] = Some([1.0 / 3.0, -0.4]);
+        bm.handles_h[0][1] = Some([2.0 / 3.0, -0.4]);
+        let pts = bm.boundary_polyline(16);
+        assert!(
+            pts.iter().any(|p| p[1] < -0.1),
+            "a bowed top edge must sample outside the anchor quad"
+        );
+    }
+
+    fn coherence_fixture() -> LayerConfig {
+        let mut layer = layer_from_image_path("l1", std::path::PathBuf::from("a.png"));
+        layer.warp = WarpMesh::default_placement();
+        layer.bezier_mesh = Some(BezierMesh::from_grid(&layer.warp));
+        layer
+    }
+
+    #[test]
+    fn set_mesh_corner_writes_both_representations() {
+        let mut layer = coherence_fixture();
+        assert!(layer.mesh_is_coherent());
+        assert!(layer.set_mesh_corner(0, 0, [0.05, 0.07]));
+        assert_eq!(layer.warp.grid[0][0], [0.05, 0.07]);
+        assert_eq!(
+            layer.bezier_mesh.as_ref().unwrap().anchors[0][0],
+            [0.05, 0.07],
+            "the render-authoritative mesh must move with the mirror"
+        );
+        assert!(layer.mesh_is_coherent());
+    }
+
+    #[test]
+    fn mesh_is_coherent_catches_a_one_sided_write() {
+        let mut layer = coherence_fixture();
+        // Exactly the pre-007-T3.1 bug: grid moves, anchors don't.
+        layer.warp.grid[1][1] = [0.9, 0.9];
+        assert!(!layer.mesh_is_coherent());
+    }
+
+    #[test]
+    fn a_layer_without_a_bezier_mesh_is_vacuously_coherent() {
+        let mut layer = coherence_fixture();
+        layer.bezier_mesh = None;
+        assert!(layer.mesh_is_coherent());
+        assert_eq!(layer.warp_kind(), WarpKind::CornerPin);
+    }
+
+    #[test]
+    fn warp_kind_is_derived_from_the_handles() {
+        let mut layer = coherence_fixture();
+        assert_eq!(layer.warp_kind(), WarpKind::CornerPin);
+        layer.bezier_mesh.as_mut().unwrap().handles_h[0][0] = Some([0.9, 0.9]);
+        assert_eq!(layer.warp_kind(), WarpKind::Bezier);
+        layer.bezier_mesh.as_mut().unwrap().straighten();
+        assert_eq!(layer.warp_kind(), WarpKind::CornerPin);
+    }
+
+    #[test]
+    fn mesh_corner_reads_the_authoritative_mesh() {
+        let mut layer = coherence_fixture();
+        layer.bezier_mesh.as_mut().unwrap().anchors[0][1] = [0.42, 0.24];
+        assert_eq!(layer.mesh_corner(0, 1), Some([0.42, 0.24]));
+        assert_eq!(layer.mesh_corner(9, 9), None);
     }
 }

@@ -612,27 +612,40 @@ pub struct SetLayerWarpDimensions {
     pub old_cols: u32,
     /// Pre-mutation grid (full snapshot — see Reverse rule 3).
     pub old_grid: Vec<Vec<[f32; 2]>>,
+    /// 007-T3.1 — the render-authoritative `bezier_mesh` matching
+    /// `new_grid`. A resolution change invalidates every tangent handle
+    /// (they are indexed by anchor), so the new mesh is straight; both
+    /// sides are stored so undo restores the authored handles exactly.
+    pub new_bezier: Option<crate::project::schema::BezierMesh>,
+    /// Pre-mutation `bezier_mesh` snapshot. See [`Self::new_bezier`].
+    pub old_bezier: Option<crate::project::schema::BezierMesh>,
 }
 
 impl ReverseStorage for SetLayerWarpDimensions {
     fn apply(self, project: &mut Project) -> Self {
-        let warp = &mut project
+        let layer = project
             .layers
             .get_mut(self.layer_idx)
-            .expect("SetLayerWarpDimensions: layer_idx out of range")
-            .warp;
+            .expect("SetLayerWarpDimensions: layer_idx out of range");
         debug_assert!(
-            warp.rows == self.old_rows && warp.cols == self.old_cols,
+            layer.warp.rows == self.old_rows && layer.warp.cols == self.old_cols,
             "SetLayerWarpDimensions stale Reverse: warp dims=({}, {}), expected old=({}, {})",
-            warp.rows,
-            warp.cols,
+            layer.warp.rows,
+            layer.warp.cols,
             self.old_rows,
             self.old_cols
         );
         let post_grid = self.new_grid;
-        warp.grid = post_grid.clone();
-        warp.rows = self.new_rows;
-        warp.cols = self.new_cols;
+        let post_bezier = self.new_bezier;
+        layer.warp.grid = post_grid.clone();
+        layer.warp.rows = self.new_rows;
+        layer.warp.cols = self.new_cols;
+        layer.bezier_mesh = post_bezier.clone();
+        debug_assert!(
+            layer.mesh_is_coherent(),
+            "SetLayerWarpDimensions left layer {} incoherent",
+            self.layer_idx
+        );
         SetLayerWarpDimensions {
             layer_idx: self.layer_idx,
             new_rows: self.old_rows,
@@ -641,6 +654,8 @@ impl ReverseStorage for SetLayerWarpDimensions {
             old_rows: self.new_rows,
             old_cols: self.new_cols,
             old_grid: post_grid,
+            new_bezier: self.old_bezier,
+            old_bezier: post_bezier,
         }
     }
 }
@@ -1111,29 +1126,46 @@ pub struct ResetLayerWarpMesh {
     pub new: crate::project::schema::WarpMesh,
     /// Pre-mutation `WarpMesh` snapshot.
     pub old: crate::project::schema::WarpMesh,
+    /// 007-T3.1 — the render-authoritative `bezier_mesh` that goes with
+    /// `new`. Stored explicitly (rather than derived inside `apply`) so
+    /// the Reverse is bit-exact in both directions: deriving on redo
+    /// would rebuild a mesh whose handles the operator may since have
+    /// authored. `Project::set_reset_layer_warp_mesh_mutation` fills it
+    /// with `BezierMesh::from_grid(&new)`.
+    pub new_bezier: Option<crate::project::schema::BezierMesh>,
+    /// Pre-mutation `bezier_mesh` snapshot. See [`Self::new_bezier`].
+    pub old_bezier: Option<crate::project::schema::BezierMesh>,
 }
 
 impl ReverseStorage for ResetLayerWarpMesh {
     fn apply(self, project: &mut Project) -> Self {
-        let warp = &mut project
+        let layer = project
             .layers
             .get_mut(self.layer_idx)
-            .expect("ResetLayerWarpMesh: layer_idx out of range")
-            .warp;
+            .expect("ResetLayerWarpMesh: layer_idx out of range");
         debug_assert!(
-            warp.rows == self.old.rows && warp.cols == self.old.cols,
+            layer.warp.rows == self.old.rows && layer.warp.cols == self.old.cols,
             "ResetLayerWarpMesh stale Reverse: warp dims=({}, {}), expected old=({}, {})",
-            warp.rows,
-            warp.cols,
+            layer.warp.rows,
+            layer.warp.cols,
             self.old.rows,
             self.old.cols
         );
         let post = self.new;
-        *warp = post.clone();
+        let post_bezier = self.new_bezier;
+        layer.warp = post.clone();
+        layer.bezier_mesh = post_bezier.clone();
+        debug_assert!(
+            layer.mesh_is_coherent(),
+            "ResetLayerWarpMesh left layer {} incoherent",
+            self.layer_idx
+        );
         ResetLayerWarpMesh {
             layer_idx: self.layer_idx,
             new: self.old,
             old: post,
+            new_bezier: self.old_bezier,
+            old_bezier: post_bezier,
         }
     }
 }
@@ -1150,6 +1182,13 @@ pub struct ResetLayerBezierMesh {
     pub new: Option<crate::project::schema::BezierMesh>,
     /// Pre-mutation `bezier_mesh` snapshot.
     pub old: Option<crate::project::schema::BezierMesh>,
+    /// 007-T3.1 — the derived `warp` mirror matching `new`. Replacing
+    /// the render-authoritative mesh must move its mirror with it or
+    /// legacy readers (mask hit-testing, the audit,
+    /// `snapshots_share_layer_topology`) see the pre-mutation placement.
+    pub new_warp: crate::project::schema::WarpMesh,
+    /// Pre-mutation `warp` snapshot. See [`Self::new_warp`].
+    pub old_warp: crate::project::schema::WarpMesh,
 }
 
 impl ReverseStorage for ResetLayerBezierMesh {
@@ -1171,11 +1210,20 @@ impl ReverseStorage for ResetLayerBezierMesh {
             );
         }
         let post = self.new;
+        let post_warp = self.new_warp;
         layer.bezier_mesh = post.clone();
+        layer.warp = post_warp.clone();
+        debug_assert!(
+            layer.mesh_is_coherent(),
+            "ResetLayerBezierMesh left layer {} incoherent",
+            self.layer_idx
+        );
         ResetLayerBezierMesh {
             layer_idx: self.layer_idx,
             new: self.old,
             old: post,
+            new_warp: self.old_warp,
+            old_warp: post_warp,
         }
     }
 }
@@ -1619,6 +1667,25 @@ impl ReverseStorage for MoveBezierAnchor {
             }
         }
 
+        // 007-T3.1 — mirror the anchor into `warp.grid`, the derived
+        // representation legacy readers (mask hit-testing, the audit,
+        // `snapshots_share_layer_topology`) still consult. Bit-exact in
+        // both directions: the Reverse writes `old_pos` through the same
+        // assignment, so an undo restores the mirror exactly.
+        if let Some(p) = layer
+            .warp
+            .grid
+            .get_mut(self.anchor_row)
+            .and_then(|row| row.get_mut(self.anchor_col))
+        {
+            *p = self.new_pos;
+        }
+        debug_assert!(
+            layer.mesh_is_coherent(),
+            "MoveBezierAnchor left layer {} incoherent",
+            self.layer_idx
+        );
+
         MoveBezierAnchor {
             layer_idx: self.layer_idx,
             anchor_row: self.anchor_row,
@@ -1833,11 +1900,11 @@ pub struct SetLayerWarpCorner {
 
 impl ReverseStorage for SetLayerWarpCorner {
     fn apply(self, project: &mut Project) -> Self {
-        let warp = &mut project
+        let layer = project
             .layers
             .get_mut(self.layer_idx)
-            .expect("SetLayerWarpCorner: layer_idx out of range")
-            .warp;
+            .expect("SetLayerWarpCorner: layer_idx out of range");
+        let warp = &layer.warp;
         debug_assert!(
             (warp.grid[self.r][self.c][0] - self.old[0]).abs() < 1e-6
                 && (warp.grid[self.r][self.c][1] - self.old[1]).abs() < 1e-6,
@@ -1847,7 +1914,18 @@ impl ReverseStorage for SetLayerWarpCorner {
             self.old[0],
             self.old[1]
         );
-        warp.grid[self.r][self.c] = self.new;
+        // 007-T3.1 — write BOTH representations. Before this, the corner
+        // drag moved `warp.grid` only while `WarpRenderer::sync_from_layer`
+        // rendered `bezier_mesh` (always `Some` post-v10-migration), so
+        // corner-pin warping was a visual no-op. `set_mesh_corner` is the
+        // single writer; the Reverse below installs `old` through the same
+        // path, so undo restores both bit-exactly.
+        layer.set_mesh_corner(self.r, self.c, self.new);
+        debug_assert!(
+            layer.mesh_is_coherent(),
+            "SetLayerWarpCorner left layer {} incoherent",
+            self.layer_idx
+        );
         SetLayerWarpCorner {
             layer_idx: self.layer_idx,
             r: self.r,
@@ -3844,6 +3922,18 @@ impl Project {
     ) -> Mutation {
         let warp = &self.layers[layer_idx].warp;
         let new_grid = crate::project::schema::resample_grid(&warp.grid, new_rows, new_cols);
+        // 007-T3.1 — keep the render-authoritative mesh in step. Handles
+        // are anchor-indexed, so a resolution change necessarily drops
+        // them; `old_bezier` carries them back on undo.
+        let new_bezier = self.layers[layer_idx].bezier_mesh.as_ref().map(|prev| {
+            let mut b =
+                crate::project::schema::BezierMesh::identity(new_rows.max(1), new_cols.max(1));
+            b.anchors = new_grid.clone();
+            b.mask_polygon = prev.mask_polygon.clone();
+            b.mask_feather = prev.mask_feather;
+            b.zone_role = prev.zone_role;
+            b
+        });
         Mutation::SetLayerWarpDimensions(SetLayerWarpDimensions {
             layer_idx,
             new_rows,
@@ -3852,6 +3942,8 @@ impl Project {
             old_rows: warp.rows,
             old_cols: warp.cols,
             old_grid: warp.grid.clone(),
+            new_bezier,
+            old_bezier: self.layers[layer_idx].bezier_mesh.clone(),
         })
     }
 
@@ -3988,10 +4080,23 @@ impl Project {
         new: crate::project::schema::WarpMesh,
     ) -> Mutation {
         let old = self.layers[layer_idx].warp.clone();
+        // 007-T3.1 — the reset replaces the whole placement, so the
+        // render-authoritative `bezier_mesh` is rebuilt straight from the
+        // new grid (a reset *is* a corner-pin mesh by definition). Both
+        // sides are stored so undo/redo stay bit-exact.
+        let new_bezier = self.layers[layer_idx].bezier_mesh.as_ref().map(|prev| {
+            let mut b = crate::project::schema::BezierMesh::from_grid(&new);
+            b.mask_polygon = prev.mask_polygon.clone();
+            b.mask_feather = prev.mask_feather;
+            b.zone_role = prev.zone_role;
+            b
+        });
         Mutation::ResetLayerWarpMesh(ResetLayerWarpMesh {
             layer_idx,
             new,
             old,
+            new_bezier,
+            old_bezier: self.layers[layer_idx].bezier_mesh.clone(),
         })
     }
 
@@ -4020,10 +4125,20 @@ impl Project {
         new: Option<crate::project::schema::BezierMesh>,
     ) -> Mutation {
         let old = self.layers[layer_idx].bezier_mesh.clone();
+        let old_warp = self.layers[layer_idx].warp.clone();
+        // 007-T3.1 — the `warp` mirror follows the new authoritative mesh.
+        // When `new` is `None` the layer falls back to rendering `warp`
+        // directly, so the mirror is left exactly as it is.
+        let mut new_warp = old_warp.clone();
+        if let Some(bm) = &new {
+            bm.mirror_into_grid(&mut new_warp);
+        }
         Mutation::ResetLayerBezierMesh(ResetLayerBezierMesh {
             layer_idx,
             new,
             old,
+            new_warp,
+            old_warp,
         })
     }
 
@@ -6206,6 +6321,114 @@ mod tests {
         assert_eq!(before, after_undo, "undo must restore byte-equally");
     }
 
+    // ── 007-T3.1: mesh coherence across the point mutations ─────────────
+
+    /// A project whose layer 0 carries a coherent grid + Bezier mesh.
+    fn coherent_project() -> Project {
+        let mut p = fresh_project();
+        p.layers[0].warp = crate::project::schema::WarpMesh::default_placement();
+        p.layers[0].bezier_mesh = Some(crate::project::schema::BezierMesh::from_grid(
+            &p.layers[0].warp,
+        ));
+        assert!(p.mesh_is_coherent(0));
+        p
+    }
+
+    /// **The 007-T3.1 bug fix, asserted.** `SetLayerWarpCorner` used to
+    /// move `warp.grid` alone while `WarpRenderer::sync_from_layer`
+    /// rendered `bezier_mesh`, so a corner drag changed nothing on the
+    /// projector.
+    #[test]
+    fn set_layer_warp_corner_moves_the_render_authoritative_mesh() {
+        let mut p = coherent_project();
+        let before = serde_json::to_value(&p).unwrap();
+        let m = p.set_layer_warp_corner_mutation(0, 0, 0, [0.03, 0.04]);
+        let reverse = m.apply(&mut p);
+        assert_eq!(p.layers[0].warp.grid[0][0], [0.03, 0.04]);
+        assert_eq!(
+            p.layers[0].bezier_mesh.as_ref().unwrap().anchors[0][0],
+            [0.03, 0.04],
+            "the mesh the renderer reads must move with the drag"
+        );
+        assert!(p.mesh_is_coherent(0));
+        let _ = reverse.apply(&mut p);
+        assert_eq!(
+            before,
+            serde_json::to_value(&p).unwrap(),
+            "undo must restore both representations byte-equally"
+        );
+    }
+
+    #[test]
+    fn move_bezier_anchor_mirrors_into_the_legacy_grid() {
+        let mut p = coherent_project();
+        let before = serde_json::to_value(&p).unwrap();
+        let m = p.move_bezier_anchor_mutation(0, 1, 1, [0.8, 0.85]);
+        let reverse = m.apply(&mut p);
+        assert_eq!(
+            p.layers[0].warp.grid[1][1],
+            [0.8, 0.85],
+            "legacy readers (mask hit-test, audit) must see the new placement"
+        );
+        assert!(p.mesh_is_coherent(0));
+        let _ = reverse.apply(&mut p);
+        assert_eq!(before, serde_json::to_value(&p).unwrap());
+    }
+
+    #[test]
+    fn move_bezier_anchor_carries_its_handles_and_undoes_bit_exactly() {
+        let mut p = coherent_project();
+        {
+            let bm = p.layers[0].bezier_mesh.as_mut().unwrap();
+            bm.handles_h[0][0] = Some([0.4, 0.2]);
+        }
+        let before = serde_json::to_value(&p).unwrap();
+        let m = p.move_bezier_anchor_mutation(0, 0, 0, [0.3, 0.35]);
+        let reverse = m.apply(&mut p);
+        let h = p.layers[0].bezier_mesh.as_ref().unwrap().handles_h[0][0].unwrap();
+        assert!(
+            (h[0] - 0.45).abs() < 1e-6 && (h[1] - 0.3).abs() < 1e-6,
+            "handles ride the anchor rigidly, got {h:?}"
+        );
+        let _ = reverse.apply(&mut p);
+        assert_eq!(
+            before,
+            serde_json::to_value(&p).unwrap(),
+            "the float `+=` handle propagation must still undo bit-exactly"
+        );
+    }
+
+    #[test]
+    fn resizing_the_grid_keeps_both_representations_in_step() {
+        let mut p = coherent_project();
+        let before = serde_json::to_value(&p).unwrap();
+        let m = p.set_layer_warp_dimensions_mutation(0, 2, 3);
+        let reverse = m.apply(&mut p);
+        assert!(p.mesh_is_coherent(0));
+        let bm = p.layers[0].bezier_mesh.as_ref().unwrap();
+        assert_eq!((bm.rows, bm.cols), (2, 3));
+        assert!(bm.is_straight(), "a resample cannot preserve handles");
+        let _ = reverse.apply(&mut p);
+        assert_eq!(before, serde_json::to_value(&p).unwrap());
+    }
+
+    #[test]
+    fn resetting_the_warp_mesh_resets_the_bezier_mesh_too() {
+        let mut p = coherent_project();
+        p.layers[0].bezier_mesh.as_mut().unwrap().handles_v[0][0] = Some([0.1, 0.5]);
+        let before = serde_json::to_value(&p).unwrap();
+        let identity = crate::project::schema::WarpMesh::identity();
+        let m = p.set_reset_layer_warp_mesh_mutation(0, identity);
+        let reverse = m.apply(&mut p);
+        assert!(p.mesh_is_coherent(0));
+        assert!(
+            p.layers[0].bezier_mesh.as_ref().unwrap().is_straight(),
+            "a reset is a corner-pin mesh by definition"
+        );
+        let _ = reverse.apply(&mut p);
+        assert_eq!(before, serde_json::to_value(&p).unwrap());
+    }
+
     /// 003-T1.17 — property-based test for the Reverse-storage
     /// invariant (Risk R11 mitigation).
     ///
@@ -7763,6 +7986,36 @@ mod tests {
                 while stack.undo(&mut p).is_some() {}
                 let after = serde_json::to_value(&p).unwrap();
                 prop_assert_eq!(before, after);
+            }
+
+            /// 007-T3.1 — **mesh coherence is a whole-harness invariant.**
+            /// After every generated mutation (and after every undo of
+            /// one), each layer's `warp.grid` must still match its
+            /// `bezier_mesh.anchors` bit-for-bit. A mutation that moves
+            /// one representation and not the other is exactly the bug
+            /// that made corner-pin warping a visual no-op; this catches
+            /// the next one at generation time rather than on a stage.
+            #[test]
+            fn every_mutation_leaves_the_mesh_coherent(
+                kinds in proptest::collection::vec(arb_mutation_kind(), 0..50),
+            ) {
+                let mut p = fresh_project();
+                let mut stack = UndoStack::new();
+                for kind in &kinds {
+                    let m = to_mutation(kind, &p);
+                    stack.push(m, &mut p);
+                    for i in 0..p.layers.len() {
+                        prop_assert!(
+                            p.mesh_is_coherent(i),
+                            "layer {} incoherent after {:?}", i, kind
+                        );
+                    }
+                }
+                while stack.undo(&mut p).is_some() {
+                    for i in 0..p.layers.len() {
+                        prop_assert!(p.mesh_is_coherent(i), "layer {} incoherent after undo", i);
+                    }
+                }
             }
 
             /// Apply N → undo all → redo all → equal to post-apply.

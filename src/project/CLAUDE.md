@@ -26,6 +26,31 @@ The undo system has three **mandatory Reverse-storage rules**. Get them wrong an
 
 Every `Mutation::apply` opens with a `debug_assert!` that the carried `old` value matches the project's *current* state — stale Reverse panics in test/debug builds, compiles out in release. Use `Project::set_*_mutation(...)` constructors when migrating UI call sites (T-003-T1.18+); they capture `old` automatically so contributors can't forget to snapshot the pre-mutation state.
 
+## Mesh coherence — `warp.grid` mirrors `bezier_mesh.anchors` (007-T3.1)
+
+A layer's placement exists in **two representations**, and only one of them renders:
+
+- **`bezier_mesh` is render-authoritative.** `WarpRenderer::sync_from_layer` (`src/render/warp.rs`) tessellates `bezier_mesh` whenever it is `Some` — which is *always*, post-`migrate_v9_to_v10`.
+- **`warp.grid` is a derived mirror.** Legacy readers still consult it: mask hit-testing, `snapshots_share_layer_topology`, `project::audit`'s `DegenerateLayerWarp`, thumbnails, the stage overlay's grid lines.
+
+Between v10 and 007-T3.1 they drifted: the corner-pin drag wrote `warp.grid` only, so **corner-pin warping was a visual no-op**. Every writer must now move both. The rules:
+
+1. **Per-corner writes go through `LayerConfig::set_mesh_corner(r, c, pos)`.** It writes `warp.grid[r][c]` *and* `bezier_mesh.anchors[r][c]`. Used by the live drag (`windows/scene_editor.rs`), the arrow nudge (`ui/stage/mod.rs`), and `SetLayerWarpCorner::apply`. `MoveBezierAnchor::apply` mirrors the same way (it additionally propagates that anchor's tangent handles rigidly).
+2. **Whole-mesh replacements carry both sides in their Reverse.** `ResetLayerWarpMesh` and `SetLayerWarpDimensions` carry `new_bezier` / `old_bezier`; `ResetLayerBezierMesh` carries `new_warp` / `old_warp`; `TransformLayerMesh` carries a whole `MeshSnapshot` (both). **Do not derive the counterpart inside `apply`** — a derived redo would rebuild a mesh whose handles the operator may have authored since, breaking bit-exact round-trips.
+3. **`Project::mesh_is_coherent(layer_idx)` is the invariant.** Every mesh mutation's `apply` closes with a `debug_assert!` on it, and the proptest harness (`every_mutation_leaves_the_mesh_coherent`) re-checks every layer after every generated mutation *and* every undo.
+
+**Index correspondence.** `migrate_v9_to_v10_bezier_mesh` copies `warp.grid` verbatim into `anchors` and sets `rows`/`cols` identically, so the correspondence is the identity map at every index — `anchors[r][c] == grid[r][c]` for all `r`, `c`, interior points included. There is no resampling in either direction.
+
+**Load-time repair.** `migrate::migrate_v14_fixup_mesh_coherence(&mut Project)` runs from `Project::load` *after* deserialisation, on every version including the `v == CURRENT_SCHEMA_VERSION` fast path (no schema bump: the affected saves already say v14, so a v15 bump would skip exactly them). Idempotent. Two branches — a *straight* stale mesh loses to the dragged grid (`BezierMesh::from_grid`), authored curvature wins and mirrors itself into the grid.
+
+## Derived warp kind — there is no `warp_kind` field
+
+`BezierMesh::is_straight()` decides corner-pin vs Bezier: a mesh whose tangent handles are all `None`, or all within `STRAIGHT_EPS` of their straight positions, *is* a corner-pin mesh (the Coons patch degenerates to bilinear — see `build_bezier_vertices`'s `cell_degenerate` fast path). `LayerConfig::warp_kind()` returns that as a `WarpKind`.
+
+A stored `warp_kind` field was deliberately rejected: it could only ever disagree with the geometry it claims to describe, which is the same class of bug as the `warp.grid` / `anchors` drift above. The Geometry section's `Corner-pin ↔ Bezier` toggle is therefore asymmetric — *to Bezier* only arms a session flag (`SceneEditorState::bezier_edit`), *to Corner-pin* confirms and then pushes a `TransformLayerMesh` holding a `straighten()`ed mesh.
+
+**Handle-slot semantics (a trap).** `handles_h[r][c]` serves *two* roles: the outbound (`P1`) control point of the edge `c → c+1` **and** the inbound (`P2`) control point of the edge `c-1 → c`. For an interior column these two straight positions differ, so `BezierMesh::straight_h` defines the canonical value by the outbound role (falling back to inbound at the last column) and `straighten()` writes `None`, which the tessellator reads as straight in *both* roles. Prefer `None` over an explicit straight coordinate anywhere you can.
+
 ## Command vs Mutation — do not collapse
 
 `controls::Command` (an input event from keyboard / MIDI / OSC) and `project::command::Mutation` (a typed project state transition) are **deliberately separate** during the v3 migration. Input events are session-scoped side-effects; mutations are project-scoped reversible state changes. They will converge in a later refactor — do not pre-empt it without a written plan.

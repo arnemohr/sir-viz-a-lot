@@ -41,7 +41,14 @@ impl Project {
         })?;
         let value: serde_json::Value = serde_json::from_str(&text)?;
         let (value, outcome) = migrate::migrate(value)?;
-        let project: Project = serde_json::from_value(value)?;
+        let mut project: Project = serde_json::from_value(value)?;
+        // 007-T3.1 — repair `warp.grid` / `bezier_mesh.anchors` drift left
+        // by 1.1 builds, where corner-pin drag wrote only `warp.grid` while
+        // the renderer read `bezier_mesh`. Idempotent and version-agnostic
+        // (no schema bump — see `migrate_v14_fixup_mesh_coherence`), so it
+        // runs on the `v == CURRENT_SCHEMA_VERSION` fast path too, which is
+        // exactly where the drifted saves live.
+        migrate::migrate_v14_fixup_mesh_coherence(&mut project);
         // T3.0a side-channel: T3.0d's audit pass reads
         // `previous_warp_count` to fire `MultipleWarpsConsolidated`
         // exactly once per session for v3 projects whose migration was
@@ -53,6 +60,23 @@ impl Project {
                 previous_warp_count: outcome.previous_warp_count,
             });
         Ok(project)
+    }
+
+    /// 007-T3.1 — `true` when the layer at `layer_idx` has a coherent
+    /// placement mesh: `warp.grid` (the derived mirror) matches
+    /// `bezier_mesh.anchors` (render-authoritative) bit-for-bit. An
+    /// out-of-range index is vacuously coherent — callers are asserting
+    /// an invariant, not bounds.
+    ///
+    /// Used by `debug_assert!`s in the mesh mutations and by the
+    /// `Mutation` proptest harness, which re-checks it after every
+    /// generated mutation. See `src/project/CLAUDE.md`, "Mesh
+    /// coherence".
+    pub fn mesh_is_coherent(&self, layer_idx: usize) -> bool {
+        self.layers
+            .get(layer_idx)
+            .map(|l| l.mesh_is_coherent())
+            .unwrap_or(true)
     }
 
     /// V31.2.3 — save the project, capturing the live monitor UUID into

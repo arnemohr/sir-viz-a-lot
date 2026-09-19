@@ -675,6 +675,20 @@ impl ProjectAudit {
                     autofix: Some(Mutation::ResetLayerWarpMesh(
                         crate::project::command::ResetLayerWarpMesh {
                             layer_idx,
+                            // 007-T3.1 — the autofix resets the whole
+                            // placement, so the render-authoritative
+                            // `bezier_mesh` is rebuilt straight from the
+                            // repaired grid; leaving it stale would make
+                            // the "fix" invisible on the projector.
+                            new_bezier: layer.bezier_mesh.as_ref().map(|prev| {
+                                let mut b =
+                                    crate::project::schema::BezierMesh::from_grid(&new_mesh);
+                                b.mask_polygon = prev.mask_polygon.clone();
+                                b.mask_feather = prev.mask_feather;
+                                b.zone_role = prev.zone_role;
+                                b
+                            }),
+                            old_bezier: layer.bezier_mesh.clone(),
                             new: new_mesh,
                             old: warp.clone(),
                         },
