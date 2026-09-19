@@ -181,5 +181,14 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 - [x] **007-T4.4 (S)** Docs: README (workspace, Rig, keyboard), CHANGELOG `1.2.0`,
   `keyboard-accelerators.md`, CLAUDE.md (ui/ module guide), `src/ui/CLAUDE.md`
   (how to add a section/overlay/effect).
-- [ ] **007-T4.5 (O)** Final review: `make ci`, `make test-gpu` (report), full driven tour
+- [x] **007-T4.5 (O)** Final review: `make ci`, `make test-gpu` (report), full driven tour
   against spec §11 acceptance, fix findings, tick tracker.
+  Report: `specs/007-ui-overhaul-review.md` (matrix, fixes, open defects,
+  show-day risks, next tasks). Landed as T4.5a–i: Go-live simple fullscreen
+  (the "control window collapses" report was a macOS Space, not a resize);
+  Source's missing-on-disk false positive; `Space` = GO on both windows with
+  tap tempo on `⇧Space` and one cue pointer; the GPU goldens (harness bug +
+  three never-committed baselines — no image changed); tracker/CLAUDE.md/
+  CHANGELOG hygiene; the launcher out of `app.rs` (8401 → 7677 lines); §11.1's
+  cold-start selection and browser name truncation; §11.2's dead GO on an
+  unarmed cue list; tour tooling.
