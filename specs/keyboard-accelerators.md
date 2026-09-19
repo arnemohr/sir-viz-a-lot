@@ -23,7 +23,7 @@ regardless of the operator's locale.
 | `T` | `Command::CycleTestPattern` | Cycle through test patterns. Source: `src/app.rs:3412` |
 | `O` | `Command::ToggleEditorOverlay` | Toggle warp/mask handles on projector. Source: `src/app.rs:3415` |
 | `L` | `EditingTransition::{Enter,Exit}GoLive` | Toggle GoLive (fullscreen on projector). PCleanup.7.5 — peers to the UI "Go live" / "Stop" buttons. Routed outside `apply_command` because the AppState swap happens one level up in `App::window_event` via mem::replace. |
-| `Escape` | `event_loop.exit()` | Quit the application (output window focused). Source: `src/app.rs:3403` |
+| `Escape` | `scene_editor::escape_action` ladder | Cancel MIDI-learn → deselect → back to Layer mode. Never quits the app. 007-T0.2. Source: `src/app.rs:5401`, `src/windows/scene_editor.rs` |
 
 ### Scene recall (output-window focus)
 
@@ -78,7 +78,7 @@ here so a future native menu bar (T4.19) has a clear gap list.
 | Save (in place) | Toolbar "Save" button → `ControlPanelAction::RequestSave` | No `Cmd-S` chord. |
 | Save as… | Toolbar "Save as…" button → `ControlPanelAction::RequestSaveAs` | No `Cmd-Shift-S` chord. |
 | Open | Launcher window; no open-in-editor chord | No `Cmd-O` chord. |
-| Quit (control window) | macOS window close gesture / `Cmd-Q` via the OS app menu | Not wired in our `KeyboardInput` handler. `Escape` on the output window exits; the control window's `CloseRequested` event drops the window without quitting. |
+| Quit | `Cmd-Q` via the OS app menu only | Not wired in our `KeyboardInput` handler. `Escape` never quits (007-T0.2 escalation ladder: cancel learn → deselect → Layer mode); the control window's `CloseRequested` event drops the window without quitting either. |
 
 ---
 

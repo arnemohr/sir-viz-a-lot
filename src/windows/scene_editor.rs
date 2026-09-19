@@ -972,6 +972,50 @@ pub fn mode_banner_copy(mode: EditMode, has_layer_selected: bool) -> &'static st
 }
 
 // ---------------------------------------------------------------------------
+// 007-T0.2 — Escape never quits
+// ---------------------------------------------------------------------------
+
+/// What pressing Escape should do, in priority order. Quit is never one of
+/// the options here — Escape is an in-editor "back off" gesture only; the
+/// app quits solely via the native `⌘Q` menu item (`specs/007-ui-overhaul.md`
+/// §7, §11.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeAction {
+    /// A MIDI-learn target is armed; cancel it.
+    CancelLearn,
+    /// No learn in progress, but something is selected in the scene editor;
+    /// clear the selection (and any in-flight drag).
+    ClearSelection,
+    /// Nothing armed or selected, but we're not in the default `Layer`
+    /// mode; back out to `Layer`.
+    LeaveMode,
+    /// Already at rest (no learn, no selection, already in `Layer` mode);
+    /// do nothing.
+    Nothing,
+}
+
+/// Pure decision function for the Escape-key escalation ladder. Kept free of
+/// winit/egui types so it's unit-testable without a running event loop; the
+/// caller (`app.rs`'s output-window key handler) reads the three inputs from
+/// live state, applies the returned action, and never calls
+/// `event_loop.exit()` from this path.
+///
+/// Priority: cancel MIDI-learn > clear selection > leave non-Layer mode >
+/// no-op. Each step only fires when everything above it doesn't apply, so a
+/// single Escape press does exactly one thing.
+pub fn escape_action(learn_active: bool, has_selection: bool, mode: EditMode) -> EscapeAction {
+    if learn_active {
+        EscapeAction::CancelLearn
+    } else if has_selection {
+        EscapeAction::ClearSelection
+    } else if mode != EditMode::Layer {
+        EscapeAction::LeaveMode
+    } else {
+        EscapeAction::Nothing
+    }
+}
+
+// ---------------------------------------------------------------------------
 // P4.7.1 — Capability-availability hints
 // ---------------------------------------------------------------------------
 
@@ -1313,6 +1357,7 @@ mod tests {
     fn dummy_layer(id: &str, translate: [f32; 2], scale: [f32; 2]) -> LayerConfig {
         LayerConfig {
             id: id.into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("/tmp/x.svg"),
             },
@@ -1389,6 +1434,7 @@ mod tests {
     fn mutate_transform_effect_appends_when_missing() {
         let mut layer = LayerConfig {
             id: "a".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("/tmp/x.svg"),
             },
@@ -1459,6 +1505,47 @@ mod tests {
         assert_eq!(
             super::mode_banner_copy(EditMode::Mask, false),
             "Select a layer first."
+        );
+    }
+
+    // --- 007-T0.2: escape_action tests ---
+
+    /// MIDI-learn armed wins over everything else, regardless of selection
+    /// or mode.
+    #[test]
+    fn escape_action_cancels_learn_when_active() {
+        assert_eq!(
+            super::escape_action(true, true, EditMode::Warp),
+            super::EscapeAction::CancelLearn
+        );
+    }
+
+    /// No learn in progress, but a layer is selected: clear the selection.
+    #[test]
+    fn escape_action_clears_selection_when_selected() {
+        assert_eq!(
+            super::escape_action(false, true, EditMode::Layer),
+            super::EscapeAction::ClearSelection
+        );
+    }
+
+    /// No learn, no selection, but not in the default Layer mode: back out
+    /// to Layer.
+    #[test]
+    fn escape_action_leaves_mode_when_no_selection() {
+        assert_eq!(
+            super::escape_action(false, false, EditMode::Mask),
+            super::EscapeAction::LeaveMode
+        );
+    }
+
+    /// At rest — no learn, no selection, already in Layer mode: no-op.
+    /// Escape must never map to quitting the app.
+    #[test]
+    fn escape_action_nothing_when_at_rest() {
+        assert_eq!(
+            super::escape_action(false, false, EditMode::Layer),
+            super::EscapeAction::Nothing
         );
     }
 

@@ -5399,13 +5399,26 @@ fn handle_editing_window_event(
             // single letters across layouts.
             match key_event.physical_key {
                 PhysicalKey::Code(KeyCode::Escape) => {
-                    // P0.2.5: ESC cancels MIDI-learn when armed; takes priority
-                    // over the normal "exit app" path so the operator can safely
-                    // hit ESC without closing the show.
-                    if crate::controls::midi_learn::is_active() {
-                        crate::controls::midi_learn::cancel();
-                    } else {
-                        event_loop.exit();
+                    // 007-T0.2: ESC is an escalation ladder — cancel MIDI-learn,
+                    // else clear the scene-editor selection, else back out to
+                    // Layer mode. It never quits the app; Quit is `⌘Q` only
+                    // (specs/007-ui-overhaul.md §7, §11.3).
+                    use crate::windows::scene_editor::{EscapeAction, escape_action};
+                    let action = escape_action(
+                        crate::controls::midi_learn::is_active(),
+                        state.scene_editor.selected.is_some(),
+                        state.scene_editor.mode,
+                    );
+                    match action {
+                        EscapeAction::CancelLearn => crate::controls::midi_learn::cancel(),
+                        EscapeAction::ClearSelection => {
+                            state.scene_editor.selected = None;
+                            state.scene_editor.drag = None;
+                        }
+                        EscapeAction::LeaveMode => {
+                            state.scene_editor.mode = crate::windows::scene_editor::EditMode::Layer;
+                        }
+                        EscapeAction::Nothing => {}
                     }
                 }
                 PhysicalKey::Code(KeyCode::KeyB) => {

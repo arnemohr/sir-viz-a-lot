@@ -14,7 +14,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   Remove `v3` from `Cargo.toml` `[features]` + `default`; update CLAUDE.md, README
   build notes, `windows/mod.rs`. Accept: `cargo build --no-default-features` and default
   build both compile; `make test` green; no `v3` string left in `src/` or `Cargo.toml`.
-- [ ] **007-T0.2 (S)** Esc never quits. `app.rs` output-window `Escape`: cancel MIDI-learn
+- [x] **007-T0.2 (S)** Esc never quits. `app.rs` output-window `Escape`: cancel MIDI-learn
   → clear selection → `EditMode::Layer`; never `event_loop.exit()`. Update
   `keyboard-accelerators.md` (A.1 + the Quit row). Accept: unit test on a pure
   `escape_transition(state) -> EscapeAction` helper; grep shows no `exit()` on Escape.
