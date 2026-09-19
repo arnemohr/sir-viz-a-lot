@@ -21,7 +21,7 @@ use egui::Pos2;
 
 use crate::effects::Effect;
 use crate::modulators::Modulator;
-use crate::project::schema::{LayerConfig, Project, WarpMesh};
+use crate::project::schema::{LayerConfig, Project};
 use crate::windows::theme::{
     ACCENT, ACCENT_DIM, GHOST_ALPHA, HANDLE_ACTIVE, HANDLE_DEFAULT, HANDLE_OUTLINE, MASK_EDGE,
     MESH_LINE, TEXT_SECONDARY,
@@ -121,22 +121,24 @@ pub struct DragSession {
 #[derive(Debug, Clone)]
 pub enum DragKind {
     LayerTransform {
-        start_translate: [f32; 2],
-        start_scale: [f32; 2],
-        start_rotate_deg: f32,
         mode: DragMode,
-        /// 003-T3.29 — pre-drag warp snapshot, captured at drag_started
-        /// for the `ResetLayerWarpMesh` Reverse storage (rule 3 — full
-        /// `WarpMesh` snapshot). Under v5 the warp IS the layer's
-        /// placement, so Layer-mode Translate / Scale / Rotate drags
-        /// transform the warp grid (and emit a warp mutation at
-        /// drag-stop) instead of writing to `Effect::Transform`.
+        /// 007-T3.4 — pre-drag whole-mesh snapshot (`warp` + `bezier_mesh`),
+        /// captured at drag_started for the `TransformLayerMesh` Reverse
+        /// storage (rule 3 — whole-snapshot). Placement is the mesh:
+        /// `WarpRenderer::sync_from_layer` renders `bezier_mesh` whenever
+        /// it is `Some` (always true post-v10-migration), so Layer-mode
+        /// Translate / Scale / Rotate drags must move both mesh
+        /// representations together or the render-authoritative one
+        /// silently stops matching the legacy one dragged on screen.
         ///
-        /// Replaces the original `effects_snapshot` field — Layer-
-        /// mode drag no longer touches `Effect::Transform`. Modulator
-        /// pickers and the Effects panel continue to mutate the
-        /// effects chain through their own paths.
-        start_warp: WarpMesh,
+        /// Replaces the pre-007-T3.4 `start_warp: WarpMesh` field, which
+        /// only moved `warp.grid` — dead once `bezier_mesh` became the
+        /// render-authoritative mesh (T4.2's report; see `LayerConfig::
+        /// transform`'s doc comment in `schema.rs`). Also replaces the
+        /// unused `start_translate` / `start_scale` / `start_rotate_deg`
+        /// fields, remnants of the pre-003-T3.29 `Effect::Transform`
+        /// placement model that the drag math already discarded.
+        start_snapshot: crate::project::command::MeshSnapshot,
     },
     /// Mask polygon vertex move (M11). Captures the original normalized
     /// position so live drag is `start + delta_normalized`.
@@ -414,6 +416,19 @@ pub fn effective_static_transform(layer: &LayerConfig) -> ([f32; 2], [f32; 2], f
 /// If the chain doesn't yet contain a Transform effect, append one with
 /// identity defaults first — so `mutate_transform_effect` is always safe
 /// to call from a drag handler.
+///
+/// 007-T3.4 — no longer called from production code: its one call site,
+/// the Geometry section's old Transform rows, was removed (placement is
+/// the mesh, not `Effect::Transform` — see `LayerConfig.transform`'s doc
+/// comment in `schema.rs`; the Look chain / Effects panel edits
+/// `Effect::Transform` directly, see `windows/look_chain.rs`). Kept
+/// `#[allow(dead_code)]` rather than deleted: `project/CLAUDE.md`'s
+/// Effects-Vec Reverse rule (rule 2) names this exact function as the
+/// reason the rule exists, and `mutate_transform_effect_appends_when_missing`
+/// below is the regression test other proptest coverage (`command.rs`'s
+/// `LayerEffectsDragTranslate` / `LayerEffectsDragRotate`) cites by name
+/// as "mirrors this append-then-mutate pattern".
+#[allow(dead_code)]
 pub fn mutate_transform_effect<F>(layer: &mut LayerConfig, mutate: F)
 where
     F: FnOnce(&mut [f32; 2], &mut Modulator, &mut Modulator, &mut Modulator),
@@ -449,8 +464,12 @@ where
 }
 
 /// 003-T3.29 — centroid (mean position) of all warp grid points.
-/// Used as the pivot for Scale / Rotate drags so the quad scales and
-/// rotates "in place" rather than relative to the canvas origin.
+///
+/// 007-T3.4 — production code now goes through `MeshSnapshot::centroid`
+/// (`project::command`), which covers `bezier_mesh` too; these five
+/// grid-only helpers are kept `#[cfg(test)]` as focused unit-test
+/// fixtures for the underlying point-transform math.
+#[cfg(test)]
 fn warp_grid_centroid(grid: &[Vec<[f32; 2]>]) -> [f32; 2] {
     let mut n = 0u32;
     let mut sx = 0.0f32;
@@ -472,6 +491,7 @@ fn warp_grid_centroid(grid: &[Vec<[f32; 2]>]) -> [f32; 2] {
 /// 003-T3.29 — bit-exact grid comparison used by the drag-stop path
 /// to skip the mutation entirely on a zero-delta drag (operator
 /// clicked without moving — no work to undo).
+#[cfg(test)]
 fn grids_byte_equal(a: &[Vec<[f32; 2]>], b: &[Vec<[f32; 2]>]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -491,6 +511,7 @@ fn grids_byte_equal(a: &[Vec<[f32; 2]>], b: &[Vec<[f32; 2]>]) -> bool {
 
 /// 003-T3.29 — return a translated copy of `grid`. Each point shifts
 /// by `(dx, dy)` in projector [0, 1]² space.
+#[cfg(test)]
 fn translated_grid(grid: &[Vec<[f32; 2]>], dx: f32, dy: f32) -> Vec<Vec<[f32; 2]>> {
     grid.iter()
         .map(|row| row.iter().map(|p| [p[0] + dx, p[1] + dy]).collect())
@@ -500,6 +521,7 @@ fn translated_grid(grid: &[Vec<[f32; 2]>], dx: f32, dy: f32) -> Vec<Vec<[f32; 2]
 /// 003-T3.29 — return a copy of `grid` scaled about its centroid by
 /// `factor`. `factor < 1` shrinks; `factor > 1` enlarges. The centroid
 /// is unchanged.
+#[cfg(test)]
 fn scaled_grid(grid: &[Vec<[f32; 2]>], factor: f32) -> Vec<Vec<[f32; 2]>> {
     let [cx, cy] = warp_grid_centroid(grid);
     grid.iter()
@@ -514,6 +536,7 @@ fn scaled_grid(grid: &[Vec<[f32; 2]>], factor: f32) -> Vec<Vec<[f32; 2]>> {
 /// 003-T3.29 — return a copy of `grid` rotated about its centroid by
 /// `theta_rad`. Positive theta rotates clockwise in the canvas
 /// y-down coordinate system (matches egui's mouse delta convention).
+#[cfg(test)]
 fn rotated_grid(grid: &[Vec<[f32; 2]>], theta_rad: f32) -> Vec<Vec<[f32; 2]>> {
     let [cx, cy] = warp_grid_centroid(grid);
     let (s, c) = theta_rad.sin_cos();
@@ -991,8 +1014,6 @@ pub fn handle_scene_input(
                 if matches!(scene.mode, EditMode::Warp | EditMode::Mask) {
                     scene.selected = Selection::Layer(idx);
                 } else {
-                    let (translate, scale, rotate) =
-                        effective_static_transform(&project.layers[idx]);
                     let mode = if modifiers.shift {
                         DragMode::Scale
                     } else if modifiers.alt {
@@ -1000,16 +1021,14 @@ pub fn handle_scene_input(
                     } else {
                         DragMode::Translate
                     };
-                    let start_warp = project.layers[idx].warp.clone();
+                    let start_snapshot =
+                        crate::project::command::MeshSnapshot::from_layer(&project.layers[idx]);
                     scene.selected = Selection::Layer(idx);
                     scene.drag = Some(DragSession {
                         start_screen: pos,
                         kind: DragKind::LayerTransform {
-                            start_translate: translate,
-                            start_scale: scale,
-                            start_rotate_deg: rotate,
                             mode,
-                            start_warp,
+                            start_snapshot,
                         },
                     });
                 }
@@ -1025,45 +1044,41 @@ pub fn handle_scene_input(
             let dy = (pos.y - drag.start_screen.y) / preview_rect.height().max(1.0);
             match &drag.kind {
                 DragKind::LayerTransform {
-                    start_translate,
-                    start_scale,
-                    start_rotate_deg,
                     mode,
-                    start_warp,
-                    ..
+                    start_snapshot,
                 } => {
                     if let Selection::Layer(idx) = scene.selected {
                         if let Some(layer) = project.layers.get_mut(idx) {
-                            // 003-T3.29 — the warp IS the layer's
-                            // placement; Layer-mode drags transform the warp
-                            // grid (about the quad's centroid for Scale /
-                            // Rotate) rather than mutating Effect::Transform.
-                            // The drag math reads `start_warp.grid` (frozen
-                            // at drag-start) so the cumulative transform is
+                            // 007-T3.4 — placement is the mesh: Layer-mode
+                            // drags transform the *whole* mesh (`warp.grid`
+                            // + `warp.mask_polygon` and, when present,
+                            // `bezier_mesh.anchors` / handles / mask
+                            // polygon — see `MeshSnapshot::translated`'s
+                            // doc comment) about the mesh's centroid for
+                            // Scale / Rotate, rather than mutating
+                            // `Effect::Transform` or moving only one mesh
+                            // representation. `start_snapshot` is frozen at
+                            // drag-start so the cumulative transform is
                             // re-applied each frame from a stable origin —
                             // not delta-on-current, which would compound.
-                            {
-                                let _ = (start_translate, start_scale, start_rotate_deg);
-                                let new_grid = match mode {
-                                    DragMode::Translate => {
-                                        translated_grid(&start_warp.grid, dx, dy)
-                                    }
-                                    DragMode::Scale => {
-                                        // Same gesture math as the v4 Effect-
-                                        // Transform path: cumulative drag
-                                        // delta along x+y, floored at 0.05
-                                        // so the quad can't collapse.
-                                        let factor = (1.0 + (dx + dy)).max(0.05);
-                                        scaled_grid(&start_warp.grid, factor)
-                                    }
-                                    DragMode::Rotate => {
-                                        // Cumulative drag along x → 360° spin.
-                                        let theta_rad = (dx * 360.0).to_radians();
-                                        rotated_grid(&start_warp.grid, theta_rad)
-                                    }
-                                };
-                                layer.warp.grid = new_grid;
-                            }
+                            let centroid = start_snapshot.centroid();
+                            let new_snapshot = match mode {
+                                DragMode::Translate => start_snapshot.translated(dx, dy),
+                                DragMode::Scale => {
+                                    // Same gesture math as the pre-existing
+                                    // warp-grid-only path: cumulative drag
+                                    // delta along x+y, floored at 0.05 so
+                                    // the mesh can't collapse.
+                                    let factor = (1.0 + (dx + dy)).max(0.05);
+                                    start_snapshot.scaled_about(centroid, [factor, factor])
+                                }
+                                DragMode::Rotate => {
+                                    // Cumulative drag along x → 360° spin.
+                                    let theta_rad = (dx * 360.0).to_radians();
+                                    start_snapshot.rotated_about(centroid, theta_rad)
+                                }
+                            };
+                            new_snapshot.apply_to(layer);
                         }
                     }
                 }
@@ -1149,25 +1164,34 @@ pub fn handle_scene_input(
     }
 
     if response.drag_stopped() {
-        // 003-T3.29 — Layer-mode Translate / Scale / Rotate drags emit
-        // a single `ResetLayerWarpMesh` covering the full cumulative
-        // delta as a snapshot Reverse (rule 3 — full WarpMesh snap).
-        // The live drag has mutated `layer.warp.grid`; we revert before
-        // emit so `apply` sees project state == old at apply time.
-        // The drain re-applies `new` in the same frame — no flash.
+        // 007-T3.4 — Layer-mode Translate / Scale / Rotate drags emit a
+        // single `TransformLayerMesh` covering the full cumulative delta
+        // as a whole-mesh snapshot Reverse (rule 3): `warp` AND
+        // `bezier_mesh` together, so undo can never leave the two mesh
+        // representations out of sync (see `MeshSnapshot`'s doc comment).
+        // The live drag has already mutated the layer's mesh in place; we
+        // revert before emit so `apply` sees project state == old at
+        // apply time. The drain re-applies `new` in the same frame — no
+        // flash.
         //
-        // Pre-T3.29 this branch emitted `SetLayerEffects` against
+        // Before 007-T3.4 this emitted `ResetLayerWarpMesh`, which only
+        // moved `warp.grid` — dead once `bezier_mesh` became the
+        // render-authoritative mesh (`WarpRenderer::sync_from_layer`
+        // prefers it whenever `Some`, always true post-v10-migration), so
+        // a Layer-mode drag visibly did nothing (T4.2's report). Before
+        // 003-T3.29 this branch emitted `SetLayerEffects` against
         // `effects_snapshot` (T1.24/25/26's effects-Vec Reverse pattern
-        // for Effect::Transform mutations). Under v5 Layer-mode no
-        // longer touches Effect::Transform; modulator pickers and the
+        // for `Effect::Transform` mutations); modulator pickers and the
         // Effects panel still emit `SetLayerEffects` through their own
-        // paths, so the canonical effects-Vec Reverse test in
-        // command.rs (`effects_vec_reverse_no_stray_transform`) stays
-        // load-bearing — just exercises a different code path.
+        // paths for that (distinct, still render-active) field, so the
+        // canonical effects-Vec Reverse test in command.rs
+        // (`effects_vec_reverse_no_stray_transform`) stays load-bearing —
+        // just exercises a different code path.
         if let Some(drag) = scene.drag.as_ref() {
             match &drag.kind {
                 DragKind::LayerTransform {
-                    mode, start_warp, ..
+                    mode,
+                    start_snapshot,
                 } => {
                     if matches!(
                         mode,
@@ -1175,21 +1199,21 @@ pub fn handle_scene_input(
                     ) {
                         if let Selection::Layer(layer_idx) = scene.selected {
                             if let Some(layer) = project.layers.get_mut(layer_idx) {
-                                let old = start_warp.clone();
-                                let new = layer.warp.clone();
+                                let old = start_snapshot.clone();
+                                let new = crate::project::command::MeshSnapshot::from_layer(layer);
                                 // Skip the mutation entirely on a zero-delta
                                 // drag (operator clicked without moving) —
-                                // ResetLayerWarpMesh's debug_assert only
+                                // TransformLayerMesh's debug_assert only
                                 // permits same-state apply when new != old
                                 // would also be a no-op. Cleaner to drop it.
-                                let same = grids_byte_equal(&old.grid, &new.grid);
+                                let same = old.geometry_byte_equal(&new);
                                 // Revert live-drag mutation so `apply` sees
                                 // project state == old (Reverse-storage rule 3).
-                                layer.warp = old.clone();
+                                old.apply_to(layer);
                                 if !same {
                                     emitted = Some(
-                                        crate::project::command::Mutation::ResetLayerWarpMesh(
-                                            crate::project::command::ResetLayerWarpMesh {
+                                        crate::project::command::Mutation::TransformLayerMesh(
+                                            crate::project::command::TransformLayerMesh {
                                                 layer_idx,
                                                 new,
                                                 old,

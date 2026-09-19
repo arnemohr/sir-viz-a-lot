@@ -10,14 +10,23 @@
 //! aim projectors in pixels, so every corner is shown as **px · %** — the
 //! conversion is [`corner_readout`], kept pure so it is unit-testable without
 //! a GPU or an egui context.
+//!
+//! 007-T3.4 — `LayerConfig.transform` is render-inert (see its doc comment
+//! in `schema.rs`); placement is the mesh. The old Transform sub-section
+//! (Position X/Y, Scale X/Y, Rotate — writing `Effect::Transform` via
+//! `mutate_transform_effect`) is gone; [`placement_rows`] shows the same
+//! shape of control (position / size / rotation) but derives every value
+//! from `MeshSnapshot::bounds` and writes back through
+//! `MeshSnapshot::translated` / `scaled_about` / `rotated_about`, exactly
+//! like a Layer-mode stage drag does.
 
 use egui::Ui;
 
-use crate::project::command::Mutation;
+use crate::project::command::MeshSnapshot;
 use crate::project::schema::Project;
 use crate::ui::primitives;
 use crate::ui::{SectionCx, Selection};
-use crate::windows::scene_editor::{EditMode, effective_static_transform, mutate_transform_effect};
+use crate::windows::scene_editor::EditMode;
 use crate::windows::theme;
 
 use super::InspectorSection;
@@ -47,7 +56,7 @@ impl InspectorSection for GeometrySection {
             return;
         };
 
-        transform_rows(ui, cx, idx);
+        placement_rows(ui, cx, idx);
         ui.add_space(theme::SP_2);
         ui.separator();
         warp_kind_row(ui, cx, idx);
@@ -59,86 +68,132 @@ impl InspectorSection for GeometrySection {
 }
 
 // ---------------------------------------------------------------------------
-// Transform
+// Placement — derived from the mesh (007-T3.4)
 // ---------------------------------------------------------------------------
 
-/// Position / scale / rotation live as `Modulator::Static` values inside the
-/// layer's first `Effect::Transform`, so a change here is an **effects-vec**
-/// write: snapshot the vec, mutate, revert, then push `SetLayerEffects` so the
-/// drain reapplies it atomically (`src/project/CLAUDE.md`, rule 2).
-fn transform_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
-    let (translate, scale, rotate) = effective_static_transform(&cx.project.layers[idx]);
+/// Placement read-outs derived from the mesh: centre, size, and rotation
+/// via `MeshSnapshot::bounds`. `LayerConfig.transform` is render-inert
+/// (see its doc comment in `schema.rs`) — placement is `warp` /
+/// `bezier_mesh`, so these rows read and write the mesh directly, not
+/// `Effect::Transform` (a separate, still render-active per-layer content
+/// pan/zoom/rotate effect — untouched by this section).
+///
+/// Each row is an editable `drag_row` in output pixels (operators aim
+/// projectors in pixels, same convention as [`corner_readout`]); a small
+/// `%`-of-frame line sits under the Centre and Size pairs. Committing any
+/// row composes translate → scale-about-new-centre → rotate-about-new-
+/// centre against the pre-edit snapshot — the same order a Layer-mode
+/// stage drag applies — and pushes one `TransformLayerMesh` mutation.
+fn placement_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
+    let output = output_size(cx);
+    let out_w = output.0.max(1) as f32;
+    let out_h = output.1.max(1) as f32;
 
-    let tx = primitives::drag_row(
+    let snapshot = MeshSnapshot::from_layer(&cx.project.layers[idx]);
+    let (centre, size, rotation_deg) = snapshot.bounds();
+
+    let cx_px = primitives::drag_row(
         ui,
-        "geo_tx",
-        "Position X",
-        translate[0],
-        -2.0..=2.0,
-        "",
-        0.0,
+        "geo_centre_x",
+        "Centre X",
+        centre[0] * out_w,
+        (-2.0 * out_w)..=(2.0 * out_w),
+        " px",
+        out_w * 0.5,
     );
-    let ty = primitives::drag_row(
+    let cy_px = primitives::drag_row(
         ui,
-        "geo_ty",
-        "Position Y",
-        translate[1],
-        -2.0..=2.0,
-        "",
-        0.0,
+        "geo_centre_y",
+        "Centre Y",
+        centre[1] * out_h,
+        (-2.0 * out_h)..=(2.0 * out_h),
+        " px",
+        out_h * 0.5,
     );
-    let sx = primitives::drag_row(
+    pct_readout_line(ui, centre);
+
+    let w_px = primitives::drag_row(
         ui,
-        "geo_sx",
-        "Scale X",
-        scale[0],
-        0.05..=8.0,
-        "\u{00D7}",
-        1.0,
+        "geo_width",
+        "Width",
+        size[0] * out_w,
+        1.0..=(4.0 * out_w),
+        " px",
+        out_w * 0.5,
     );
-    let sy = primitives::drag_row(
+    let h_px = primitives::drag_row(
         ui,
-        "geo_sy",
-        "Scale Y",
-        scale[1],
-        0.05..=8.0,
-        "\u{00D7}",
-        1.0,
+        "geo_height",
+        "Height",
+        size[1] * out_h,
+        1.0..=(4.0 * out_h),
+        " px",
+        out_h * 0.5,
     );
+    pct_readout_line(ui, size);
+
     let rot = primitives::drag_row(
         ui,
-        "geo_rot",
-        "Rotate",
-        rotate,
+        "geo_rotation",
+        "Rotation",
+        rotation_deg,
         -360.0..=360.0,
         "\u{00B0}",
         0.0,
     );
 
-    if [tx, ty, sx, sy, rot].iter().all(|v| v.is_none()) {
+    if [cx_px, cy_px, w_px, h_px, rot].iter().all(|v| v.is_none()) {
         return;
     }
-    let final_t = [tx.unwrap_or(translate[0]), ty.unwrap_or(translate[1])];
-    let final_sx = sx.unwrap_or(scale[0]);
-    let final_sy = sy.unwrap_or(scale[1]);
-    let final_rot = rot.unwrap_or(rotate);
 
-    let old_effects = cx.project.layers[idx].effects.clone();
-    mutate_transform_effect(&mut cx.project.layers[idx], |t, r, msx, msy| {
-        *t = final_t;
-        *msx = crate::modulators::Modulator::Static(final_sx);
-        *msy = crate::modulators::Modulator::Static(final_sy);
-        *r = crate::modulators::Modulator::Static(final_rot);
-    });
-    let new_effects = cx.project.layers[idx].effects.clone();
-    cx.project.layers[idx].effects = old_effects.clone();
-    cx.push_mutation(Mutation::SetLayerEffects(
-        crate::project::command::SetLayerEffects {
-            layer_idx: idx,
-            new: new_effects,
-            old: old_effects,
+    let final_centre = [
+        cx_px.map(|v| v / out_w).unwrap_or(centre[0]),
+        cy_px.map(|v| v / out_h).unwrap_or(centre[1]),
+    ];
+    let final_size = [
+        w_px.map(|v| v / out_w).unwrap_or(size[0]),
+        h_px.map(|v| v / out_h).unwrap_or(size[1]),
+    ];
+    let final_rotation_deg = rot.unwrap_or(rotation_deg);
+
+    // Same composition order a Layer-mode drag applies: translate to the
+    // (possibly edited) centre, scale about that centre to the (possibly
+    // edited) size — independently per axis, unlike the drag's uniform
+    // ⇧-scale — then rotate about the same centre to the edited angle.
+    let translated = snapshot.translated(final_centre[0] - centre[0], final_centre[1] - centre[1]);
+    let scale_factor = [
+        if size[0].abs() > 1e-6 {
+            final_size[0] / size[0]
+        } else {
+            1.0
         },
-    ));
+        if size[1].abs() > 1e-6 {
+            final_size[1] / size[1]
+        } else {
+            1.0
+        },
+    ];
+    let scaled = translated.scaled_about(final_centre, scale_factor);
+    let rotated = scaled.rotated_about(
+        final_centre,
+        (final_rotation_deg - rotation_deg).to_radians(),
+    );
+
+    let m = cx.project.transform_layer_mesh_mutation(idx, rotated);
+    cx.push_mutation(m);
+}
+
+/// One small `≈ x %, y %` line under a Centre or Size row pair.
+fn pct_readout_line(ui: &mut Ui, normalized: [f32; 2]) {
+    ui.label(
+        egui::RichText::new(format!(
+            "\u{2248} {:.1} %, {:.1} % of frame",
+            normalized[0] * 100.0,
+            normalized[1] * 100.0
+        ))
+        .small()
+        .color(theme::TEXT_TERTIARY),
+    );
 }
 
 // ---------------------------------------------------------------------------

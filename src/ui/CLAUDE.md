@@ -69,3 +69,5 @@ Rows, cards, chips and sliders come from `primitives.rs`; spacing is
 `theme::SP_1..SP_4` and `ROW_H`, never an ad-hoc `add_space(7.0)`. Colour
 *means* something (§8): accent = selection and focus **only**, red =
 destructive + Blackout, green = live, violet = mask, blue = mesh.
+
+Placement = the mesh (`warp` / `bezier_mesh`); `LayerConfig.transform` is inert — do not add UI that edits it (007-T3.4).

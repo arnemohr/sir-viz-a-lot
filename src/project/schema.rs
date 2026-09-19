@@ -252,6 +252,17 @@ pub struct LayerConfig {
     pub name: Option<String>,
     pub kind: LayerKind,
     pub enabled: bool,
+    /// **Inert since v3/v5 (007-T3.4)** — nothing in the render path reads
+    /// `translate` / `rotate_deg` / `scale` / `anchor` from here. Placement
+    /// is the mesh (`warp` / `bezier_mesh`; see `MeshSnapshot` in
+    /// `project::command`), not this field: schema v5's warp-as-placement
+    /// migration (`migrate_v4_to_v5_warp_as_placement`) already moved
+    /// static placement off `Effect::Transform`, and this field was never
+    /// wired into the render path at all (T4.2's finding — confirmed by
+    /// grep: `transform.` is read nowhere under `src/render`). Kept only
+    /// for file compatibility with pre-existing saves; the UI derives every
+    /// placement read-out and gesture from the mesh instead. Do not add
+    /// new UI that edits this field — see `src/ui/inspector/geometry.rs`.
     pub transform: Transform2D,
     /// 004-T1.3 — per-layer Look chain. Each node wraps one `Effect`
     /// with an `enabled` bypass flag. Changed from `Vec<Effect>` at

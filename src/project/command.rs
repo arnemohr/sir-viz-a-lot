@@ -1180,6 +1180,324 @@ impl ReverseStorage for ResetLayerBezierMesh {
     }
 }
 
+/// 007-T3.4 — snapshot of everything that defines a layer's on-screen
+/// placement.
+///
+/// Placement is the mesh, not `LayerConfig.transform` (render-inert since
+/// v5 — see that field's doc comment in `schema.rs`). Two mesh
+/// representations can be live on a layer at once: the legacy `WarpMesh`
+/// (kept for schema compatibility; still painted / hit-tested by Warp
+/// mode) and, when present, the render-authoritative `BezierMesh`
+/// (`WarpRenderer::sync_from_layer` in `src/render/warp.rs` prefers it
+/// whenever `Some`, which is always true post-v10-migration). A
+/// whole-mesh gesture (Layer-mode drag/scale/rotate, the Geometry
+/// section's derived read-outs) must move both together, or the two
+/// representations drift apart and one becomes visually stale while the
+/// other keeps rendering.
+///
+/// `TransformLayerMesh` stores this whole struct as its Reverse (rule 3,
+/// `src/project/CLAUDE.md`) rather than per-field deltas, so undo can
+/// never leave `warp` and `bezier_mesh` out of sync with each other.
+#[derive(Debug, Clone)]
+pub struct MeshSnapshot {
+    /// The layer's legacy `WarpMesh` (grid corners + mask polygon).
+    pub warp: crate::project::schema::WarpMesh,
+    /// The layer's `BezierMesh`, when present (render-authoritative).
+    pub bezier_mesh: Option<crate::project::schema::BezierMesh>,
+}
+
+impl MeshSnapshot {
+    /// Capture the current mesh state of `layer`.
+    pub fn from_layer(layer: &LayerConfig) -> Self {
+        MeshSnapshot {
+            warp: layer.warp.clone(),
+            bezier_mesh: layer.bezier_mesh.clone(),
+        }
+    }
+
+    /// Write this snapshot's mesh fields back onto `layer`, replacing
+    /// both `warp` and `bezier_mesh` wholesale.
+    pub(crate) fn apply_to(&self, layer: &mut LayerConfig) {
+        layer.warp = self.warp.clone();
+        layer.bezier_mesh = self.bezier_mesh.clone();
+    }
+
+    /// Centroid of the render-authoritative mesh: `bezier_mesh.anchors`
+    /// when present, else `warp.grid`. The single pivot both
+    /// representations scale / rotate about, so they can't drift apart.
+    pub fn centroid(&self) -> [f32; 2] {
+        match &self.bezier_mesh {
+            Some(bm) => mesh_points_centroid(&bm.anchors),
+            None => mesh_points_centroid(&self.warp.grid),
+        }
+    }
+
+    /// Placement read-outs derived from the mesh: `(centre, size,
+    /// rotation_deg)` in normalised `[0, 1]²` projector space.
+    ///
+    /// `centre` is the mean of the mesh's four outer corners. `size` is
+    /// the top edge's length (width) and the left edge's length
+    /// (height) — not an axis-aligned bounding box, so a rotated mesh
+    /// reports its true un-rotated extent instead of a box that grows
+    /// with rotation. `rotation_deg` is the angle of the top edge
+    /// (first→last column of row 0), clockwise from horizontal, matching
+    /// the y-down convention `rotated_about` rotates in.
+    pub fn bounds(&self) -> ([f32; 2], [f32; 2], f32) {
+        let grid: &Vec<Vec<[f32; 2]>> = match &self.bezier_mesh {
+            Some(bm) => &bm.anchors,
+            None => &self.warp.grid,
+        };
+        let Some((tl, tr, bl, br)) = mesh_outer_corners(grid) else {
+            return ([0.5, 0.5], [0.5, 0.5], 0.0);
+        };
+        let centre = [
+            (tl[0] + tr[0] + bl[0] + br[0]) / 4.0,
+            (tl[1] + tr[1] + bl[1] + br[1]) / 4.0,
+        ];
+        let top = [tr[0] - tl[0], tr[1] - tl[1]];
+        let left = [bl[0] - tl[0], bl[1] - tl[1]];
+        let size = [
+            (top[0] * top[0] + top[1] * top[1]).sqrt(),
+            (left[0] * left[0] + left[1] * left[1]).sqrt(),
+        ];
+        let rotation_deg = top[1].atan2(top[0]).to_degrees();
+        (centre, size, rotation_deg)
+    }
+
+    /// A copy of this snapshot translated by `(dx, dy)`: every
+    /// `warp.grid` corner and `warp.mask_polygon` vertex, and — when
+    /// present — every `bezier_mesh.anchors` anchor, `handles_h` /
+    /// `handles_v` control point, and `bezier_mesh.mask_polygon` vertex.
+    /// Handles are absolute control points (not offsets from their
+    /// anchor — see `render::warp::build_bezier_vertices`), so mapping
+    /// them like ordinary points is correct: an affine map of a Bezier
+    /// curve's control points affinely maps the curve itself.
+    ///
+    /// `mask_graph` is intentionally left untouched: it is not yet wired
+    /// into the render path (`src/render/warp.rs`'s "mask_graph
+    /// integration pending W4.2" note) and is 007-T3.2's territory.
+    pub fn translated(&self, dx: f32, dy: f32) -> Self {
+        self.mapped(|p| [p[0] + dx, p[1] + dy])
+    }
+
+    /// A copy of this snapshot scaled about `centroid` by `factor`,
+    /// independently per axis — `[f, f]` is a uniform scale (the
+    /// Layer-mode ⇧-drag gesture); distinct x/y factors support the
+    /// Geometry section's independent Width / Height read-out rows. See
+    /// `translated`'s doc comment for exactly which fields move.
+    pub fn scaled_about(&self, centroid: [f32; 2], factor: [f32; 2]) -> Self {
+        self.mapped(|p| {
+            [
+                centroid[0] + (p[0] - centroid[0]) * factor[0],
+                centroid[1] + (p[1] - centroid[1]) * factor[1],
+            ]
+        })
+    }
+
+    /// A copy of this snapshot rotated by `theta_rad` about `centroid`.
+    /// Positive `theta_rad` rotates clockwise in the y-down canvas
+    /// convention (matches `scene_editor::rotated_grid`). See
+    /// `translated`'s doc comment for exactly which fields move.
+    pub fn rotated_about(&self, centroid: [f32; 2], theta_rad: f32) -> Self {
+        let (s, c) = theta_rad.sin_cos();
+        self.mapped(|p| {
+            let dx = p[0] - centroid[0];
+            let dy = p[1] - centroid[1];
+            [centroid[0] + dx * c - dy * s, centroid[1] + dx * s + dy * c]
+        })
+    }
+
+    /// Bit-exact geometry equality — used to detect a zero-delta gesture
+    /// (nothing to undo) rather than for domain equality. Does not
+    /// compare `mask_feather` / `zone_role`: a whole-mesh transform never
+    /// touches them.
+    pub fn geometry_byte_equal(&self, other: &Self) -> bool {
+        point_grid_byte_equal(&self.warp.grid, &other.warp.grid)
+            && point_list_byte_equal(&self.warp.mask_polygon, &other.warp.mask_polygon)
+            && match (&self.bezier_mesh, &other.bezier_mesh) {
+                (Some(a), Some(b)) => {
+                    point_grid_byte_equal(&a.anchors, &b.anchors)
+                        && handle_grid_byte_equal(&a.handles_h, &b.handles_h)
+                        && handle_grid_byte_equal(&a.handles_v, &b.handles_v)
+                        && point_list_byte_equal(&a.mask_polygon, &b.mask_polygon)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    /// Apply `f` to every point that defines the mesh's placement (see
+    /// `translated`'s doc comment for the exact field list) and return
+    /// the result as a new snapshot.
+    fn mapped(&self, f: impl Fn([f32; 2]) -> [f32; 2]) -> Self {
+        let mut warp = self.warp.clone();
+        for row in warp.grid.iter_mut() {
+            for p in row.iter_mut() {
+                *p = f(*p);
+            }
+        }
+        for p in warp.mask_polygon.iter_mut() {
+            *p = f(*p);
+        }
+        let bezier_mesh = self.bezier_mesh.as_ref().map(|bm| {
+            let mut bm = bm.clone();
+            for row in bm.anchors.iter_mut() {
+                for p in row.iter_mut() {
+                    *p = f(*p);
+                }
+            }
+            for row in bm.handles_h.iter_mut() {
+                for p in row.iter_mut().flatten() {
+                    *p = f(*p);
+                }
+            }
+            for row in bm.handles_v.iter_mut() {
+                for p in row.iter_mut().flatten() {
+                    *p = f(*p);
+                }
+            }
+            for p in bm.mask_polygon.iter_mut() {
+                *p = f(*p);
+            }
+            bm
+        });
+        MeshSnapshot { warp, bezier_mesh }
+    }
+}
+
+/// Mean position of every point in a `WarpMesh.grid` / `BezierMesh.anchors`
+/// grid. `[0.5, 0.5]` for an empty grid (degenerate; shouldn't occur in
+/// practice — every real mesh has at least one cell / four corners).
+fn mesh_points_centroid(grid: &[Vec<[f32; 2]>]) -> [f32; 2] {
+    let mut n = 0u32;
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    for row in grid {
+        for p in row {
+            sx += p[0];
+            sy += p[1];
+            n += 1;
+        }
+    }
+    if n == 0 {
+        [0.5, 0.5]
+    } else {
+        [sx / n as f32, sy / n as f32]
+    }
+}
+
+/// `(top-left, top-right, bottom-left, bottom-right)` corner points.
+type MeshCorners = ([f32; 2], [f32; 2], [f32; 2], [f32; 2]);
+
+/// The four outer corners of a `(rows+1) × (cols+1)` grid. `None` for a
+/// degenerate (empty) grid.
+fn mesh_outer_corners(grid: &[Vec<[f32; 2]>]) -> Option<MeshCorners> {
+    let rows = grid.len();
+    if rows == 0 {
+        return None;
+    }
+    let cols = grid[0].len();
+    if cols == 0 {
+        return None;
+    }
+    let tl = grid[0][0];
+    let tr = grid[0][cols - 1];
+    let bl = grid[rows - 1][0];
+    let br = grid[rows - 1][cols - 1];
+    Some((tl, tr, bl, br))
+}
+
+/// Bit-exact comparison of two `Vec<Vec<[f32; 2]>>` grids (warp corners /
+/// bezier anchors).
+fn point_grid_byte_equal(a: &[Vec<[f32; 2]>], b: &[Vec<[f32; 2]>]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .all(|(ar, br)| point_list_byte_equal(ar, br))
+}
+
+/// Bit-exact comparison of two flat point lists (mask polygons).
+fn point_list_byte_equal(a: &[[f32; 2]], b: &[[f32; 2]]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .all(|(ap, bp)| ap[0].to_bits() == bp[0].to_bits() && ap[1].to_bits() == bp[1].to_bits())
+}
+
+/// Bit-exact comparison of two bezier handle grids (`handles_h` /
+/// `handles_v`), `None` slots included.
+fn handle_grid_byte_equal(a: &[Vec<Option<[f32; 2]>>], b: &[Vec<Option<[f32; 2]>>]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(ar, br)| {
+        ar.len() == br.len()
+            && ar.iter().zip(br.iter()).all(|(ah, bh)| match (ah, bh) {
+                (Some(ap), Some(bp)) => {
+                    ap[0].to_bits() == bp[0].to_bits() && ap[1].to_bits() == bp[1].to_bits()
+                }
+                (None, None) => true,
+                _ => false,
+            })
+    })
+}
+
+/// Payload for [`Mutation::TransformLayerMesh`].
+///
+/// Replaces the entire mesh (`warp` + `bezier_mesh`) at `layer_idx` with
+/// `new` (whole-snapshot Reverse, rule 3 — see [`MeshSnapshot`]'s doc
+/// comment for why per-field Reverse is unsafe here). Layer-mode
+/// drag/scale/rotate and the Geometry section's derived read-outs both
+/// build this via `Project::transform_layer_mesh_mutation`.
+#[derive(Debug, Clone)]
+pub struct TransformLayerMesh {
+    /// Index into `Project.layers`.
+    pub layer_idx: usize,
+    /// Mesh snapshot to install.
+    pub new: MeshSnapshot,
+    /// Pre-mutation mesh snapshot.
+    pub old: MeshSnapshot,
+}
+
+impl ReverseStorage for TransformLayerMesh {
+    fn apply(self, project: &mut Project) -> Self {
+        let layer = project
+            .layers
+            .get_mut(self.layer_idx)
+            .expect("TransformLayerMesh: layer_idx out of range");
+        debug_assert!(
+            layer.warp.rows == self.old.warp.rows && layer.warp.cols == self.old.warp.cols,
+            "TransformLayerMesh stale Reverse: warp dims=({}, {}), expected old=({}, {})",
+            layer.warp.rows,
+            layer.warp.cols,
+            self.old.warp.rows,
+            self.old.warp.cols,
+        );
+        if let (Some(current), Some(expected)) = (&layer.bezier_mesh, &self.old.bezier_mesh) {
+            debug_assert!(
+                current.rows == expected.rows && current.cols == expected.cols,
+                "TransformLayerMesh stale Reverse: bezier_mesh dims=({}, {}), \
+                 expected old=({}, {})",
+                current.rows,
+                current.cols,
+                expected.rows,
+                expected.cols,
+            );
+        }
+        let post = self.new;
+        post.apply_to(layer);
+        TransformLayerMesh {
+            layer_idx: self.layer_idx,
+            new: self.old,
+            old: post,
+        }
+    }
+}
+
 /// P7.3.3 — Payload for [`Mutation::MoveBezierAnchor`].
 ///
 /// Moves a single anchor in `BezierMesh.anchors[row][col]` for the layer at
@@ -2871,6 +3189,13 @@ pub enum Mutation {
     /// 007-T1.2/007-T2.1 — replace `LayerConfig.name`. Delegates to
     /// [`SetLayerName`].
     SetLayerName(SetLayerName),
+
+    /// 007-T3.4 — replace a layer's whole mesh (`warp` + `bezier_mesh`)
+    /// in one undo step. Placement is the mesh, not the render-inert
+    /// `LayerConfig.transform`; Layer-mode drag/scale/rotate and the
+    /// Geometry section's derived read-outs both emit this. Delegates to
+    /// [`TransformLayerMesh`].
+    TransformLayerMesh(TransformLayerMesh),
 }
 
 #[allow(dead_code)] // T-003-T1.18+ wires call sites.
@@ -2962,6 +3287,7 @@ impl Mutation {
             Mutation::ReorderRigFixture(s) => Mutation::ReorderRigFixture(s.apply(project)),
             Mutation::SetUniverse(s) => Mutation::SetUniverse(s.apply(project)),
             Mutation::SetLayerName(s) => Mutation::SetLayerName(s.apply(project)),
+            Mutation::TransformLayerMesh(s) => Mutation::TransformLayerMesh(s.apply(project)),
 
             // --- Asymmetric variants: kept as inline arms ---
             //
@@ -3241,6 +3567,9 @@ impl Mutation {
             | Mutation::AddUniverseAt { .. }
             | Mutation::SetUniverse(_)
             | Mutation::SetLayerName(_) => false,
+            // 007-T3.4 — whole-mesh transforms (Layer-mode drag/scale/
+            // rotate, Geometry read-out edits) are always undoable.
+            Mutation::TransformLayerMesh(_) => false,
         }
     }
 
@@ -3786,6 +4115,20 @@ impl Project {
             layer_idx,
             r,
             c,
+            new,
+            old,
+        })
+    }
+
+    /// 007-T3.4 — build a `TransformLayerMesh` mutation (whole-mesh
+    /// snapshot Reverse). Captures the layer's current `warp` +
+    /// `bezier_mesh` as `old`; `new` is the mesh to install. Used by
+    /// Layer-mode drag/scale/rotate (drag-stop) and by the Geometry
+    /// section's mesh-derived read-out rows.
+    pub fn transform_layer_mesh_mutation(&self, layer_idx: usize, new: MeshSnapshot) -> Mutation {
+        let old = MeshSnapshot::from_layer(&self.layers[layer_idx]);
+        Mutation::TransformLayerMesh(TransformLayerMesh {
+            layer_idx,
             new,
             old,
         })
@@ -5722,6 +6065,147 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------
+    // 007-T3.4 — MeshSnapshot: bounds read-outs + transform round-trips
+    // -----------------------------------------------------------------
+
+    /// A non-square, non-centered warp quad so `bounds()`'s centre/size/
+    /// rotation math can't accidentally pass on a degenerate identity
+    /// mesh (0.5, 0.5 centre / square size would hide a swapped axis).
+    fn sample_mesh_snapshot() -> MeshSnapshot {
+        MeshSnapshot {
+            warp: crate::project::schema::WarpMesh {
+                rows: 1,
+                cols: 1,
+                grid: vec![vec![[0.2, 0.1], [0.8, 0.1]], vec![[0.2, 0.5], [0.8, 0.5]]],
+                mask_polygon: vec![[0.3, 0.2], [0.7, 0.2], [0.7, 0.4], [0.3, 0.4]],
+                mask_feather: 0.0,
+                zone_role: None,
+                unknown_zone_role_raw: None,
+            },
+            bezier_mesh: None,
+        }
+    }
+
+    #[test]
+    fn mesh_bounds_reads_centre_size_and_rotation_of_an_unrotated_quad() {
+        let snap = sample_mesh_snapshot();
+        let (centre, size, rotation_deg) = snap.bounds();
+        assert!((centre[0] - 0.5).abs() < 1e-6, "centre x, got {centre:?}");
+        assert!((centre[1] - 0.3).abs() < 1e-6, "centre y, got {centre:?}");
+        assert!((size[0] - 0.6).abs() < 1e-6, "width, got {size:?}");
+        assert!((size[1] - 0.4).abs() < 1e-6, "height, got {size:?}");
+        assert!(
+            rotation_deg.abs() < 1e-4,
+            "unrotated quad, got {rotation_deg}"
+        );
+    }
+
+    #[test]
+    fn mesh_bounds_reads_rotation_of_a_rotated_quad() {
+        let snap = sample_mesh_snapshot();
+        let centroid = snap.centroid();
+        let rotated = snap.rotated_about(centroid, 30.0_f32.to_radians());
+        let (_, _, rotation_deg) = rotated.bounds();
+        assert!(
+            (rotation_deg - 30.0).abs() < 1e-3,
+            "expected ~30 deg, got {rotation_deg}"
+        );
+    }
+
+    #[test]
+    fn translate_layer_mesh_round_trips_via_bounds() {
+        let snap = sample_mesh_snapshot();
+        let (centre_before, size_before, _) = snap.bounds();
+        let moved = snap.translated(0.1, -0.05);
+        let (centre_after, size_after, _) = moved.bounds();
+        assert!((centre_after[0] - (centre_before[0] + 0.1)).abs() < 1e-6);
+        assert!((centre_after[1] - (centre_before[1] - 0.05)).abs() < 1e-6);
+        // Size is translation-invariant.
+        assert!((size_after[0] - size_before[0]).abs() < 1e-6);
+        assert!((size_after[1] - size_before[1]).abs() < 1e-6);
+
+        // Round-trip: translate back by the inverse delta restores bounds.
+        let back = moved.translated(-0.1, 0.05);
+        let (centre_back, size_back, _) = back.bounds();
+        assert!((centre_back[0] - centre_before[0]).abs() < 1e-6);
+        assert!((centre_back[1] - centre_before[1]).abs() < 1e-6);
+        assert!((size_back[0] - size_before[0]).abs() < 1e-6);
+        assert!((size_back[1] - size_before[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scale_mesh_about_centroid_round_trips() {
+        let snap = sample_mesh_snapshot();
+        let centroid = snap.centroid();
+        let (_, size_before, _) = snap.bounds();
+        let scaled = snap.scaled_about(centroid, [2.0, 2.0]);
+        let (centre_scaled, size_scaled, _) = scaled.bounds();
+        // Centroid is the fixed point of the scale.
+        assert!((centre_scaled[0] - centroid[0]).abs() < 1e-6);
+        assert!((centre_scaled[1] - centroid[1]).abs() < 1e-6);
+        assert!((size_scaled[0] - size_before[0] * 2.0).abs() < 1e-5);
+        assert!((size_scaled[1] - size_before[1] * 2.0).abs() < 1e-5);
+
+        let back = scaled.scaled_about(centroid, [0.5, 0.5]);
+        let (_, size_back, _) = back.bounds();
+        assert!((size_back[0] - size_before[0]).abs() < 1e-5);
+        assert!((size_back[1] - size_before[1]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rotate_mesh_about_centroid_round_trips() {
+        let snap = sample_mesh_snapshot();
+        let centroid = snap.centroid();
+        let rotated = snap.rotated_about(centroid, 40.0_f32.to_radians());
+        let back = rotated.rotated_about(centroid, -40.0_f32.to_radians());
+        let (centre_before, size_before, rot_before) = snap.bounds();
+        let (centre_after, size_after, rot_after) = back.bounds();
+        assert!((centre_after[0] - centre_before[0]).abs() < 1e-5);
+        assert!((centre_after[1] - centre_before[1]).abs() < 1e-5);
+        assert!((size_after[0] - size_before[0]).abs() < 1e-5);
+        assert!((size_after[1] - size_before[1]).abs() < 1e-5);
+        assert!((rot_after - rot_before).abs() < 1e-3);
+    }
+
+    #[test]
+    fn transform_layer_mesh_mutation_reverse_round_trips() {
+        let mut p = fresh_project();
+        let old = MeshSnapshot::from_layer(&p.layers[0]);
+        let new = old.translated(0.2, 0.15);
+        let before = serde_json::to_value(&p).unwrap();
+        let m = p.transform_layer_mesh_mutation(0, new);
+        let reverse = m.apply(&mut p);
+        assert!(
+            (p.layers[0].warp.grid[0][0][0] - (old.warp.grid[0][0][0] + 0.2)).abs() < 1e-6,
+            "apply should install the new mesh"
+        );
+        let _ = reverse.apply(&mut p);
+        let after_undo = serde_json::to_value(&p).unwrap();
+        assert_eq!(
+            before, after_undo,
+            "undo must restore the project byte-equally"
+        );
+    }
+
+    #[test]
+    fn transform_layer_mesh_mutation_moves_bezier_mesh_when_present() {
+        let mut p = fresh_project();
+        p.layers[0].bezier_mesh = Some(crate::project::schema::BezierMesh::identity(1, 1));
+        let old = MeshSnapshot::from_layer(&p.layers[0]);
+        let old_anchor = old.bezier_mesh.as_ref().unwrap().anchors[0][0];
+        let new = old.translated(0.1, 0.2);
+        let before = serde_json::to_value(&p).unwrap();
+        let m = p.transform_layer_mesh_mutation(0, new);
+        let reverse = m.apply(&mut p);
+        let moved_anchor = p.layers[0].bezier_mesh.as_ref().unwrap().anchors[0][0];
+        assert!((moved_anchor[0] - (old_anchor[0] + 0.1)).abs() < 1e-6);
+        assert!((moved_anchor[1] - (old_anchor[1] + 0.2)).abs() < 1e-6);
+        let _ = reverse.apply(&mut p);
+        let after_undo = serde_json::to_value(&p).unwrap();
+        assert_eq!(before, after_undo, "undo must restore byte-equally");
+    }
+
     /// 003-T1.17 — property-based test for the Reverse-storage
     /// invariant (Risk R11 mitigation).
     ///
@@ -5966,6 +6450,19 @@ mod tests {
             /// fixtures currently exist.
             SetFixturePlacementMissingId {
                 pos: [f32; 2],
+            },
+            /// 007-T3.4 — whole-mesh transform on layer 0: translate, then
+            /// scale, then rotate about the pre-transform centroid.
+            /// Exercises the `TransformLayerMesh` whole-snapshot Reverse
+            /// for both mesh representations, whichever state
+            /// `bezier_mesh` happens to be in at generation time (`None`
+            /// or `Some`, depending on prior steps in the sequence —
+            /// `MeshSnapshot::from_layer` reads whatever is live).
+            TransformLayerMesh {
+                dx: f32,
+                dy: f32,
+                scale: f32,
+                rotate_deg: f32,
             },
         }
 
@@ -6730,6 +7227,28 @@ mod tests {
                         old,
                     })
                 }
+                // 007-T3.4 — whole-mesh transform: read layer 0's current
+                // mesh state (whichever shape prior steps left it in),
+                // translate, scale about the pre-transform centroid, then
+                // rotate about the same centroid.
+                MutationKind::TransformLayerMesh {
+                    dx,
+                    dy,
+                    scale,
+                    rotate_deg,
+                } => {
+                    if project.layers.is_empty() {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    } else {
+                        let old = MeshSnapshot::from_layer(&project.layers[0]);
+                        let translated = old.translated(*dx, *dy);
+                        let centroid = translated.centroid();
+                        let new = translated
+                            .scaled_about(centroid, [*scale, *scale])
+                            .rotated_about(centroid, rotate_deg.to_radians());
+                        project.transform_layer_mesh_mutation(0, new)
+                    }
+                }
             }
         }
 
@@ -7138,6 +7657,24 @@ mod tests {
                 (-1.0_f32..=2.0, -1.0_f32..=2.0).prop_map(|(px, py)| {
                     MutationKind::SetFixturePlacementMissingId { pos: [px, py] }
                 }),
+                // 007-T3.4 — whole-mesh transform coverage. `scale` is
+                // bounded away from 0 (a collapsed mesh is a degenerate
+                // case handled by the drag gesture's own 0.05 floor, not
+                // by this mutation) and `rotate_deg` covers a full turn.
+                (
+                    -0.5_f32..=0.5,
+                    -0.5_f32..=0.5,
+                    0.2_f32..=3.0,
+                    -180.0_f32..=180.0,
+                )
+                    .prop_map(|(dx, dy, scale, rotate_deg)| {
+                        MutationKind::TransformLayerMesh {
+                            dx,
+                            dy,
+                            scale,
+                            rotate_deg,
+                        }
+                    }),
             ]
         }
 

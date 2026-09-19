@@ -136,9 +136,18 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   confirm, arrow nudge for corners, per-output test pattern from Perform bar `T` cycles
   outputs. Accept: unit test for hit radius scaling.
 
+- [x] **007-T3.4 (S)** `LayerConfig.transform` is render-inert (found in T4.2: nothing in the
+  render path reads translate/scale/rotate; placement is `warp`/`bezier_mesh`). Remove the
+  Transform rows from the Geometry section and any other UI that edits `transform`; make
+  Layer-mode drag / ⇧-scale / ⌥-rotate and arrow-nudge operate on the mesh (they may already —
+  verify) and show position/size/rotation **derived from the mesh** as read-outs with drag
+  rows that move the whole mesh. Keep the schema field for compatibility with a doc note.
+  Also fix `test-grid.rmap.json`'s transform-only corner layer. Accept: no UI writes
+  `transform`; a unit test asserts mesh-derived read-outs round-trip a translation.
+
 ## Wave 4 — Perform, launcher, polish, docs
 
-- [x] **007-T4.1 (S)** Perform space `ui/perform.rs`: layout swap on GoLive / `L` / toolbar;
+- [ ] **007-T4.1 (S)** Perform space `ui/perform.rs`: layout swap on GoLive / `L` / toolbar;
   cue rows (number, name, timing, NEXT/LIVE), large GO, Blackout/Freeze, meters, live
   output thumbnail; `Build ◼` returns. Accept: driven capture; Space fires; Esc does nothing.
 - [x] **007-T4.2 (S)** Launcher + demos: Recent / New show / Demos; copy rig-first; fix
