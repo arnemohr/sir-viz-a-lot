@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_SCHEMA_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Transform2D {
@@ -243,6 +243,13 @@ pub struct Treatment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerConfig {
     pub id: String,
+    /// 007-T0.3 — operator-facing display name (schema v14+). `id` stays
+    /// immutable and is what mutations/cues reference; `name` is purely
+    /// cosmetic and falls back to `id` via [`Self::display_name`] when
+    /// `None` or empty. `#[serde(default)]` keeps pre-v14 projects loading
+    /// with `name: None`.
+    #[serde(default)]
+    pub name: Option<String>,
     pub kind: LayerKind,
     pub enabled: bool,
     pub transform: Transform2D,
@@ -282,6 +289,20 @@ pub struct LayerConfig {
     /// the neutral value that renders identical to "no mask".
     #[serde(default)]
     pub mask_graph: Option<MaskGraph>,
+}
+
+impl LayerConfig {
+    /// 007-T0.3 — operator-facing name. Returns `name` when it is `Some`
+    /// and non-empty, else falls back to `id`. `id` is never shown as a
+    /// "name" the operator can rename — this is the seam that lets a
+    /// future `Mutation::SetLayerName` (T1.2) change the label without
+    /// touching anything that references the layer by `id`.
+    pub fn display_name(&self) -> &str {
+        match &self.name {
+            Some(name) if !name.is_empty() => name,
+            _ => &self.id,
+        }
+    }
 }
 
 /// P3.2.1 — semantic role tag for a mask polygon, drawn from a closed
@@ -1113,6 +1134,12 @@ pub struct Project {
     /// `Cell` lets the audit consume + clear without `&mut Project`.
     #[serde(skip, default)]
     pub transient_audit_signals: Cell<TransientAuditSignals>,
+    /// 007-T0.3 — LED rig (universes + fixtures), schema v14+. Unconditional
+    /// (no `lighting` cfg gate) because `Rig` is pure data — the type lives
+    /// in `crate::rig::schema`, not `crate::lighting`. `#[serde(default)]`
+    /// keeps pre-v14 projects loading with an empty rig.
+    #[serde(default)]
+    pub rig: crate::rig::schema::Rig,
 }
 
 // ---------------------------------------------------------------------------
@@ -1178,6 +1205,7 @@ impl Default for Project {
             #[cfg(feature = "lighting")]
             light_cue: None,
             transient_audit_signals: Cell::new(TransientAuditSignals::default()),
+            rig: crate::rig::schema::Rig::default(),
         }
     }
 }
@@ -1346,6 +1374,7 @@ pub fn identity_grid(rows: u32, cols: u32) -> Vec<Vec<[f32; 2]>> {
 pub fn layer_from_svg_path(id: impl Into<String>, svg_path: PathBuf) -> LayerConfig {
     LayerConfig {
         id: id.into(),
+        name: None,
         kind: LayerKind::Svg { svg_path },
         enabled: true,
         transform: Transform2D::default(),
@@ -1371,6 +1400,7 @@ pub fn layer_from_svg_path(id: impl Into<String>, svg_path: PathBuf) -> LayerCon
 pub fn layer_from_video_path(id: impl Into<String>, path: PathBuf) -> LayerConfig {
     LayerConfig {
         id: id.into(),
+        name: None,
         kind: LayerKind::Video {
             path,
             speed: 1.0,
@@ -1411,6 +1441,7 @@ pub fn layer_from_fx_preset(
     warp.mask_polygon = vec![[0.2, 0.15], [0.8, 0.15], [0.8, 0.85], [0.2, 0.85]];
     LayerConfig {
         id: id.into(),
+        name: None,
         kind: LayerKind::FxLayer {
             preset_id: preset_id.into(),
             params,
@@ -1440,6 +1471,7 @@ pub fn layer_from_fx_preset(
 pub fn layer_from_image_path(id: impl Into<String>, path: PathBuf) -> LayerConfig {
     LayerConfig {
         id: id.into(),
+        name: None,
         kind: LayerKind::Image {
             path,
             fit: FitMode::Cover,
@@ -1498,6 +1530,48 @@ mod tests {
             }
             other => panic!("expected Video, got {other:?}"),
         }
+    }
+
+    /// 007-T0.3 — `LayerConfig::display_name` falls back to `id` when `name`
+    /// is `None` or an empty string, and prefers `name` when it's a
+    /// non-empty `Some`.
+    #[test]
+    fn display_name_falls_back_to_id() {
+        let mut layer = layer_from_svg_path("layer-1", PathBuf::from("/tmp/a.svg"));
+        assert_eq!(
+            layer.name, None,
+            "layer constructors must default name to None"
+        );
+        assert_eq!(layer.display_name(), "layer-1");
+
+        layer.name = Some(String::new());
+        assert_eq!(
+            layer.display_name(),
+            "layer-1",
+            "an empty-string name must still fall back to id"
+        );
+
+        layer.name = Some("Backdrop".to_string());
+        assert_eq!(layer.display_name(), "Backdrop");
+    }
+
+    /// 007-T0.3 — a v13 layer object (no `name` key) deserializes with
+    /// `name == None` via `#[serde(default)]`; no migration step is needed.
+    #[test]
+    fn layer_config_missing_name_deserializes_as_none() {
+        let json = r#"{
+            "id": "v1",
+            "kind": {"Svg": {"svg_path": "/tmp/a.svg"}},
+            "enabled": true,
+            "transform": {"translate": [0.0,0.0],"rotate_deg":0.0,"scale":[1.0,1.0],"anchor":[0.0,0.0]},
+            "effects": [],
+            "blend_mode": "Normal",
+            "opacity": 1.0,
+            "warp": {"rows":1,"cols":1,"grid":[[[0.0,0.0],[1.0,0.0]],[[0.0,1.0],[1.0,1.0]]],"mask_polygon":[],"mask_feather":0.02}
+        }"#;
+        let lc: LayerConfig = serde_json::from_str(json).expect("deserialize layer without name");
+        assert_eq!(lc.name, None);
+        assert_eq!(lc.display_name(), "v1");
     }
 
     /// P0.4.2 — drag-drop returns `Some(...)` for mp4/mov/m4v extensions

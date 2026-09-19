@@ -353,7 +353,7 @@ pub fn show(
                     let _ = (loop_mode, clip_in, clip_out); // silence unused-vars under non-trim paths
                 }
 
-                // ── layer id label ──────────────────────────────────────
+                // ── layer display-name label ────────────────────────────
                 // `painter.text` does not auto-truncate; long filenames
                 // (e.g. "skokugel_complete_20250511.png") would overflow
                 // both horizontally past the thumbnail column AND
@@ -366,7 +366,10 @@ pub fn show(
                 );
                 let label_colour = theme::TEXT_PRIMARY.linear_multiply(dim);
                 let galley = painter.layout(
-                    layer.id.clone(),
+                    // 007-T0.3 — show the operator-facing display name
+                    // (falls back to `id` until a name is set; T1.2 wires
+                    // up rename).
+                    layer.display_name().to_string(),
                     egui::FontId::proportional(9.5),
                     label_colour,
                     thumb_rect.width(),

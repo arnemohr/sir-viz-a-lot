@@ -18,7 +18,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
   → clear selection → `EditMode::Layer`; never `event_loop.exit()`. Update
   `keyboard-accelerators.md` (A.1 + the Quit row). Accept: unit test on a pure
   `escape_transition(state) -> EscapeAction` helper; grep shows no `exit()` on Escape.
-- [ ] **007-T0.3 (S)** Schema v14: `LayerConfig.name: Option<String>` +
+- [x] **007-T0.3 (S)** Schema v14: `LayerConfig.name: Option<String>` +
   `LayerConfig::display_name()`, `Project.rig: Rig` (types in new `src/rig/schema.rs`:
   `Rig`, `UniverseConfig`, `RigFixture`, `FixtureKind{Strip,Panel,Group}`, `Wiring`,
   `PanelOrigin`, `ColorOrder`, `Patch`, `Placement`, `FixtureContent`, `RigFixtureId`),

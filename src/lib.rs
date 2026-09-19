@@ -17,6 +17,8 @@ pub mod monitors;
 /// 005-T1.2 — SVG path geometry extraction and arc-length parameterization.
 pub mod path_geom;
 pub mod project;
+/// 007-T0.3 — Rig data model: LED strip/panel fixtures (pure data, no GPU).
+pub mod rig;
 pub mod scene_pack;
 /// P6.12.1 — Timecode sync decoders (MTC; LTC planned).
 pub mod sync;

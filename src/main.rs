@@ -21,6 +21,8 @@ mod monitors;
 mod path_geom;
 mod project;
 mod render;
+/// 007-T0.3 — Rig data model: LED strip/panel fixtures (pure data, no GPU).
+mod rig;
 /// P7.10.1 — Scene pack export/import (.rmap-scene-pack.zip).
 mod scene_pack;
 mod show_day;

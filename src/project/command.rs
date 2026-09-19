@@ -3594,6 +3594,7 @@ mod tests {
             use crate::render::fx_presets::RIPPLE_WASH_PRESET_ID;
             p.layers.push(crate::project::schema::LayerConfig {
                 id: "test_fx_layer".to_string(),
+                name: None,
                 kind: crate::project::schema::LayerKind::FxLayer {
                     preset_id: RIPPLE_WASH_PRESET_ID.to_string(),
                     params: std::collections::HashMap::new(),

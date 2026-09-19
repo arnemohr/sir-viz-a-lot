@@ -1177,6 +1177,7 @@ mod tests {
         use crate::project::schema::{LayerConfig, LayerKind};
         LayerConfig {
             id: "test-layer".to_string(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: std::path::PathBuf::from("test.svg"),
             },

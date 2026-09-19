@@ -450,6 +450,7 @@ mod tests {
         original.primary_output_target_mut().fallback_index = 2;
         original.layers.push(LayerConfig {
             id: "layer_a".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("/tmp/fixture.svg"),
             },
@@ -493,6 +494,7 @@ mod tests {
         let mut p = Project::default();
         p.layers.push(LayerConfig {
             id: "a".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("fixtures/x.svg"),
             },
@@ -546,6 +548,7 @@ mod tests {
         use crate::effects::EffectNode;
         p.layers.push(LayerConfig {
             id: "a".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("/tmp/x.svg"),
             },
@@ -598,6 +601,7 @@ mod tests {
         use crate::effects::EffectNode;
         p.layers.push(LayerConfig {
             id: "a".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("/tmp/x.svg"),
             },
@@ -661,6 +665,7 @@ mod tests {
         let mut p = Project::default();
         p.layers.push(LayerConfig {
             id: "a".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("/tmp/x.svg"),
             },
@@ -722,6 +727,7 @@ mod tests {
         let mut p = Project::default();
         p.layers.push(LayerConfig {
             id: "a".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("/tmp/x.svg"),
             },
@@ -769,6 +775,7 @@ mod tests {
         let mut p = Project::default();
         p.layers.push(LayerConfig {
             id: "lyr_1".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("/tmp/a.svg"),
             },
@@ -789,6 +796,7 @@ mod tests {
         // Add a 2nd layer AFTER the cue.
         p.layers.push(LayerConfig {
             id: "lyr_2".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("/tmp/b.svg"),
             },
@@ -835,6 +843,7 @@ mod tests {
         let mut p = Project::default();
         p.layers.push(LayerConfig {
             id: "a".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("/tmp/x.svg"),
             },
@@ -998,6 +1007,7 @@ mod tests {
         let mut project = Project::default();
         project.layers.push(LayerConfig {
             id: "img".into(),
+            name: None,
             kind: LayerKind::Image {
                 path: canon_asset,
                 fit: crate::project::schema::FitMode::Cover,
@@ -1074,6 +1084,7 @@ mod tests {
         let mut project = Project::default();
         project.layers.push(LayerConfig {
             id: "svg".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: canon_elsewhere.clone(),
             },
@@ -1287,6 +1298,7 @@ mod tests {
         // Pure-relative layers → no absolute paths.
         p.layers.push(LayerConfig {
             id: "rel".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("media/x.svg"),
             },
@@ -1306,6 +1318,7 @@ mod tests {
         // Mixed — adding an absolute layer trips the flag.
         p.layers.push(LayerConfig {
             id: "abs".into(),
+            name: None,
             kind: LayerKind::Image {
                 path: PathBuf::from("/var/tmp/abs.jpg"),
                 fit: crate::project::schema::FitMode::Cover,
@@ -1334,6 +1347,7 @@ mod tests {
         let mut p = Project::default();
         p.layers.push(LayerConfig {
             id: "svg_test".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("x.svg"),
             },
@@ -1362,6 +1376,7 @@ mod tests {
         let mut p2 = Project::default();
         p2.layers.push(LayerConfig {
             id: "img_test".into(),
+            name: None,
             kind: LayerKind::Image {
                 path: PathBuf::from("x.png"),
                 fit: crate::project::schema::FitMode::Cover,
@@ -1396,6 +1411,7 @@ mod tests {
         let mut p = Project::default();
         p.layers.push(LayerConfig {
             id: "test".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("x.svg"),
             },
@@ -1443,6 +1459,7 @@ mod tests {
         let mut p = Project::default();
         p.layers.push(LayerConfig {
             id: "svg_test".into(),
+            name: None,
             kind: LayerKind::Svg {
                 svg_path: PathBuf::from("x.svg"),
             },

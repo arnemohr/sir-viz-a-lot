@@ -45,7 +45,7 @@ pub fn migrate(mut value: Value) -> Result<(Value, MigrationOutcome), ProjectErr
         // layer's new `warp` field. `Project.warps` is preserved during
         // T3.0a so the renderer + audit + mutations keep compiling; T3.0b
         // deletes it once the render graph reads per-layer warps.
-        0..=12 => {
+        0..=13 => {
             if version <= 2 {
                 migrate_v2_to_v3_layers(&mut value);
             }
@@ -134,6 +134,15 @@ pub fn migrate(mut value: Value) -> Result<(Value, MigrationOutcome), ProjectErr
             //     `LightTrail` effect node are fully compatible with v13.
             if version <= 12 {
                 migrate_v12_to_v13_noop(&mut value);
+            }
+            // v13 → v14 (007-T0.3):
+            //   • Adds `Project.rig: Rig { universes: [], fixtures: [] }` when
+            //     absent — the new LED-rig data model (spec §2, §5). Purely
+            //     additive: `LayerConfig.name: Option<String>` also lands at
+            //     this version but needs no migration step (missing key
+            //     deserialises to `None` via `#[serde(default)]`).
+            if version <= 13 {
+                migrate_v13_to_v14_rig(&mut value);
             }
             value["schema_version"] = serde_json::json!(CURRENT_SCHEMA_VERSION);
             Ok((value, outcome))
@@ -826,6 +835,21 @@ fn migrate_v12_to_v13_noop(_value: &mut Value) {
     // caller (`migrate()`) after all step functions return.
 }
 
+/// 007-T0.3 — v13 → v14: adds `Project.rig` when absent.
+///
+/// Additive only: inserts `"rig": {"universes": [], "fixtures": []}` if the
+/// key is missing (it always is, for any pre-v14 save). `LayerConfig.name`
+/// needs no equivalent step here — it's `#[serde(default)]` on the typed
+/// struct, so a missing `name` key on any layer object simply deserialises
+/// to `None`, and `serde_json::Value` doesn't need to know about it.
+fn migrate_v13_to_v14_rig(value: &mut Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    obj.entry("rig")
+        .or_insert_with(|| serde_json::json!({"universes": [], "fixtures": []}));
+}
+
 #[cfg(test)]
 mod tests {
     use super::migrate;
@@ -1437,12 +1461,12 @@ mod tests {
 
     // --- P3.2.2 schema migration v7 → v8 tests ---
 
-    /// 005-T2.1 — `CURRENT_SCHEMA_VERSION == 13` (bumped from 12 by 005-T2.1).
+    /// 007-T0.3 — `CURRENT_SCHEMA_VERSION == 14` (bumped from 13 by 007-T0.3).
     #[test]
-    fn current_schema_version_is_13() {
+    fn current_schema_version_is_14() {
         assert_eq!(
-            CURRENT_SCHEMA_VERSION, 13,
-            "CURRENT_SCHEMA_VERSION must be 13 after 005-T2.1"
+            CURRENT_SCHEMA_VERSION, 14,
+            "CURRENT_SCHEMA_VERSION must be 14 after 007-T0.3"
         );
     }
 
@@ -2058,7 +2082,7 @@ mod tests {
         assert_eq!(
             migrated["schema_version"],
             serde_json::json!(CURRENT_SCHEMA_VERSION),
-            "schema_version must be bumped to CURRENT_SCHEMA_VERSION (13)"
+            "schema_version must be bumped to CURRENT_SCHEMA_VERSION (14)"
         );
 
         // Layer data must be semantically unchanged.
@@ -2080,17 +2104,17 @@ mod tests {
         assert_eq!(project.layers.len(), 1);
     }
 
-    /// 005-T2.1 — Saving a default project produces `schema_version: 13`.
+    /// 007-T0.3 — Saving a default project produces `schema_version: 14`.
     #[test]
-    fn new_project_saves_with_schema_version_13() {
+    fn new_project_saves_with_schema_version_14() {
         use crate::project::Project;
 
         let project = Project::default();
         let json_value = serde_json::to_value(&project).expect("serialize project");
         assert_eq!(
             json_value["schema_version"],
-            serde_json::json!(13u32),
-            "a freshly created project must serialize with schema_version 13"
+            serde_json::json!(14u32),
+            "a freshly created project must serialize with schema_version 14"
         );
     }
 
@@ -2130,6 +2154,82 @@ mod tests {
             treatment["overlay_path"].as_str().unwrap(),
             nonexistent,
             "overlay_path must be preserved byte-for-byte"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // 007-T0.3 — v13 → v14 migration tests
+    // ---------------------------------------------------------------------------
+
+    /// 007-T0.3 — a v13 project (no `rig` key, no layer `name` key) migrates to
+    /// v14 with an empty `rig` and `layers[0].name == None`; every other byte
+    /// of layer data is unchanged.
+    #[test]
+    fn migrate_v13_to_v14_adds_empty_rig() {
+        let v13 = serde_json::json!({
+            "schema_version": 13,
+            "layers": [{
+                "id": "a",
+                "kind": { "Svg": { "svg_path": "/tmp/a.svg" } },
+                "enabled": true,
+                "transform": { "translate": [0.0, 0.0], "rotate_deg": 0.0, "scale": [1.0, 1.0], "anchor": [0.0, 0.0] },
+                "blend_mode": "Normal",
+                "opacity": 1.0,
+                "effects": [
+                    { "enabled": true, "effect": { "Color": { "hue": { "Static": 0.0 }, "saturation": { "Static": 1.0 }, "brightness": { "Static": 0.0 }, "contrast": { "Static": 1.0 } } } }
+                ]
+            }]
+        });
+
+        let (migrated, _) = migrate(v13).expect("migrate v13 → v14");
+        assert_eq!(
+            migrated["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION),
+            "schema_version must be bumped to CURRENT_SCHEMA_VERSION (14)"
+        );
+        assert_eq!(
+            migrated["rig"],
+            serde_json::json!({"universes": [], "fixtures": []}),
+            "v13 → v14 must insert an empty rig"
+        );
+        // No `name` key was injected on the layer — the typed struct's
+        // `#[serde(default)]` handles that, not the JSON migration step.
+        assert!(
+            migrated["layers"][0].get("name").is_none(),
+            "migration must not inject a layer name key"
+        );
+
+        // Layer data is otherwise byte-for-byte unchanged.
+        let layer = &migrated["layers"][0];
+        assert_eq!(layer["id"], "a");
+        assert_eq!(layer["blend_mode"], "Normal");
+        let effects = layer["effects"].as_array().expect("effects is array");
+        assert_eq!(effects.len(), 1, "effects unchanged by rig migration");
+
+        // Full typed round-trip: layers[0].name is None, rig is empty.
+        let project: crate::project::Project =
+            serde_json::from_value(migrated).expect("deserialize migrated v13 project");
+        assert_eq!(project.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(project.layers[0].name, None);
+        assert_eq!(project.rig, crate::rig::schema::Rig::default());
+    }
+
+    /// 007-T0.3 — the migration is idempotent: feeding a v14 value (already
+    /// carrying a non-empty `rig`) through `migrate` leaves it untouched.
+    #[test]
+    fn migrate_v13_to_v14_idempotent_on_v14() {
+        let v14 = serde_json::json!({
+            "schema_version": 14,
+            "layers": [],
+            "rig": {
+                "universes": [{"id": 0, "label": "u0", "artnet_dest": null, "rate_hz": 44}],
+                "fixtures": []
+            }
+        });
+        let (migrated, _) = migrate(v14.clone()).expect("migrate v14 (no-op)");
+        assert_eq!(
+            migrated["rig"], v14["rig"],
+            "an already-v14 project's rig must be left untouched"
         );
     }
 }

@@ -908,6 +908,7 @@ mod tests {
         let asset = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         p.layers.push(crate::project::schema::LayerConfig {
             id: "healthy".into(),
+            name: None,
             kind: crate::project::schema::LayerKind::Svg { svg_path: asset },
             enabled: true,
             transform: crate::project::schema::Transform2D::default(),
@@ -963,6 +964,7 @@ mod tests {
         let mut p = fresh_project();
         p.layers.push(crate::project::schema::LayerConfig {
             id: "zero".into(),
+            name: None,
             kind: crate::project::schema::LayerKind::Svg {
                 svg_path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
             },
