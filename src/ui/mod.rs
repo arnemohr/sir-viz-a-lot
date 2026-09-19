@@ -36,7 +36,7 @@
 //! # Regions (spec §3.2)
 //!
 //! ```text
-//! ┌ TOP BAR ── toolbar::show ─────────────────────────────────────────────┐
+//! ┌ TOP BAR ── topbar::show ──────────────────────────────────────────────┐
 //! ├ BROWSER ─┬─ STAGE ───────────────────────────────┬─ INSPECTOR ────────┤
 //! │ registry │  letterboxed output frame + overlays  │ registry, filtered │
 //! │ 200–280  │  fit_rect(avail, output, zoom, pan)   │ by Selection       │
@@ -67,6 +67,7 @@ pub mod primitives;
 pub mod selection;
 pub mod shell;
 pub mod stage;
+pub mod topbar;
 
 pub use action::UiAction;
 pub use inspector::SectionCx;

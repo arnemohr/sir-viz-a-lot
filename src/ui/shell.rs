@@ -79,9 +79,7 @@ pub fn show(
     egui::TopBottomPanel::top("rmap_top_bar")
         .resizable(false)
         .show_inside(ui, |ui| {
-            if let Some(a) =
-                crate::windows::toolbar::show(ui, project, panel, ui_state, scene, inputs)
-            {
+            if let Some(a) = crate::ui::topbar::show(ui, project, panel, ui_state, scene, inputs) {
                 actions.push(a);
             }
         });

@@ -33,5 +33,4 @@ pub mod scene_io;
 pub mod show_day_strip;
 pub mod theme;
 pub mod toast;
-pub mod toolbar;
 pub mod wizard;

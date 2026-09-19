@@ -51,7 +51,7 @@ No task leaves the workspace compile-broken (pre-commit runs `cargo check`).
 
 ## Wave 1 — Build workspace (T1.1–T1.3 sequential; T1.4–T1.10 may run in parallel after T1.3)
 
-- [ ] **007-T1.1 (S)** Top bar per spec §3.2: fixed groups `file · undo/redo ┃ mode pills
+- [x] **007-T1.1 (S)** Top bar per spec §3.2: fixed groups `file · undo/redo ┃ mode pills
   V/W/M/R ┃ BPM · Tap · Quantize · Cue n/N ┃ output chips ┃ Perform ▶`; no panel toggles;
   never wraps (transport group collapses to a menu below 1100 pt). Mode pills write
   `EditMode`. Accept: driven capture at 1280 and 1800 pt shows one row.

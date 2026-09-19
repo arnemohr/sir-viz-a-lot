@@ -8,7 +8,7 @@ If you are adding a widget to `shell.rs`, you are almost certainly in the wrong 
 `shell.rs` claims panel edges in this order, and the order is load-bearing —
 egui claims outermost-first, so the bottom bars span **under** the side panels:
 
-1. top bar (`windows::toolbar`) → 2. bottom strips (show-day, audio, cue strip,
+1. top bar (`ui::topbar`) → 2. bottom strips (show-day, audio, cue strip,
 cue detail) → 3. browser (left, 200–280) + inspector (right, 340–440, or a
 36 px rail) → 4. stage (central).
 
