@@ -212,6 +212,13 @@ pub struct ControlPanelInputs {
     /// `"Untitled show"` when no file path is set. Derived at the call site
     /// in `app.rs` so it doesn't need to be stored on `EditingState`.
     pub project_name: String,
+    /// 007-T4.5b — the project file's parent directory, or `None` for a show
+    /// that has never been saved. Every UI surface that has to turn a
+    /// *stored* (project-relative) asset path into a filesystem path needs
+    /// this, because `project::resolve_asset_path` resolves against the
+    /// project dir, not the process CWD. Derived at the `app.rs` call site
+    /// from `project_file_path`, like `project_name` above.
+    pub project_dir: Option<std::path::PathBuf>,
     /// 003-T4.9: `true` when the project has unsaved mutations. The toolbar
     /// shows a "• " prefix on the project name when this is set (T4.10).
     pub dirty: bool,

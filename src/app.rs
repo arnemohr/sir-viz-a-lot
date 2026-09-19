@@ -4026,8 +4026,18 @@ fn resize_m5_gpu(state: &mut EditingState) {
         // at decoder resolution; the warp pass scales it to output size.
         // Phase 1 follow-up: if the asset dims change at runtime, the drain
         // can reallocate; for v0.4 the size is fixed at init.
-        // P0.1.2 placeholder: only raster-shaped layers (Svg/Image/Video)
-        // need a raster-job re-send on resize. FxLayer / Ndi are skipped.
+        // 007-T4.5b — only **SVG** layers get a raster-job re-send. The job
+        // queue is the SVG rasteriser's (`svg_layer::worker`, resvg): it
+        // `read_to_string`s the path and parses it as XML. Re-sending an
+        // Image or Video layer's asset (which the P0.1.2 comment here used
+        // to call for) hands it a JPEG, which fails as an I/O error — once
+        // per raster-shaped layer per resize, and a resize is exactly what
+        // Go-live does. Those layers upload through `image_layer` /
+        // `video_layer` and never needed this path; the only thing the
+        // re-send bought them was a WARN line mid-show.
+        if !matches!(state.project.layers[i].kind, schema::LayerKind::Svg { .. }) {
+            continue;
+        }
         let Some(stored) = state.project.layers[i]
             .kind
             .asset_path()
@@ -5351,6 +5361,14 @@ fn handle_editing_window_event(
                         .and_then(|s| s.to_str())
                         .unwrap_or("Untitled show")
                         .to_string(),
+                    // 007-T4.5b — the base the Source section resolves stored
+                    // asset paths against. Same `parent()` the loaders use
+                    // (`Project::resolve_asset`), not the process CWD.
+                    project_dir: state
+                        .project_file_path
+                        .as_deref()
+                        .and_then(|p| p.parent())
+                        .map(std::path::Path::to_path_buf),
                     dirty: state.dirty,
                     // 003-T4.4: crossfade progress for the cue strip indicator.
                     // Compute progress from the in-flight fade; `None` when idle.

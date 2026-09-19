@@ -82,6 +82,23 @@ pub fn kind_label(kind: &LayerKind) -> &'static str {
     }
 }
 
+/// 007-T4.5b — turn a *stored* asset path into the filesystem path the
+/// loaders actually open, using the same bases they use
+/// (`project::resolve_asset_path`: asset root, else project dir, else CWD).
+///
+/// Anything in the UI that asks the filesystem about a layer's asset —
+/// "does it exist", "reveal it in Finder" — must go through here. Asking
+/// about the stored path instead tests it against the process CWD, which is
+/// what made every project-relative demo asset report "Missing on disk"
+/// while rendering perfectly.
+fn resolve_for_ui(cx: &SectionCx, stored: &std::path::Path) -> std::path::PathBuf {
+    crate::project::resolve_asset_path(
+        cx.inputs.project_dir.as_deref(),
+        cx.project.asset_root.as_deref(),
+        stored,
+    )
+}
+
 fn identity_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
     let kind_text = kind_label(&cx.project.layers[idx].kind).to_string();
     let path = cx.project.layers[idx]
@@ -99,12 +116,19 @@ fn identity_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
 
     match &path {
         Some(p) => {
-            let full = p.display().to_string();
+            // 007-T4.5b — the stored path is what the *project file* says
+            // ("window-glow/photo.jpg"); the loaders resolve it against the
+            // project dir before touching the filesystem. Testing the stored
+            // path with `exists()` tests it against the process CWD, which is
+            // why every demo's image read "Missing on disk" while rendering
+            // perfectly. Resolve first, then ask.
+            let resolved = resolve_for_ui(cx, p);
+            let full = resolved.display().to_string();
             let short = p
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| full.clone());
-            let exists = p.exists();
+            let exists = resolved.exists();
             ui.horizontal(|ui| {
                 ui.set_min_height(theme::ROW_H);
                 ui.label(egui::RichText::new("File").color(theme::TEXT_SECONDARY));
@@ -129,7 +153,9 @@ fn identity_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
                     .on_hover_text("Show this file in Finder")
                     .clicked()
                 {
-                    reveal_in_finder(p);
+                    // The resolved path, not the stored one — Finder has no
+                    // idea what the project dir is (007-T4.5b).
+                    reveal_in_finder(&resolved);
                 }
                 if ui
                     .small_button("Replace\u{2026}")
@@ -574,6 +600,47 @@ fn video_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 007-T4.5b — the Source section's "Missing on disk" verdict.
+    // `resolve_for_ui` needs a `SectionCx` (and so an egui-free `Project`
+    // plus `ControlPanelInputs`), so the test exercises the resolution rule
+    // it delegates to directly: a project-relative path that exists under
+    // the project dir must not be reported missing, even though the same
+    // path relative to the process CWD does not exist.
+    #[test]
+    fn project_relative_asset_under_the_project_dir_is_not_missing() {
+        use crate::project::resolve_asset_path;
+        use std::path::Path;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rmap_t45b_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        let asset = dir.join("media").join("photo.jpg");
+        std::fs::write(&asset, b"not really a jpeg").unwrap();
+
+        let stored = Path::new("media/photo.jpg");
+        assert!(
+            !stored.exists(),
+            "precondition: the stored path must not resolve against the CWD, \
+             otherwise this test cannot tell the two bases apart",
+        );
+
+        let resolved = resolve_asset_path(Some(&dir), None, stored);
+        assert_eq!(resolved, asset);
+        assert!(
+            resolved.exists(),
+            "a relative path that resolves under the project dir is present, \
+             so the Source section must not flag it as missing",
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn kind_labels_are_operator_facing() {
