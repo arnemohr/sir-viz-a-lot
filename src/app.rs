@@ -6832,6 +6832,20 @@ impl ApplicationHandler for App {
                             // window show the Perform space.
                             editing.ui_state.workspace =
                                 crate::ui::perform::workspace_after_golive(true);
+                            // 007-T4.5a — and raise it. The projector window
+                            // was just brought to the front of its display by
+                            // the fullscreen call; on a single-display rig
+                            // that is the *same* display the operator drives
+                            // from, so without this the Perform space the
+                            // line above just switched to is behind the
+                            // output. (On a two-display rig the two windows
+                            // do not overlap and this is a no-op the operator
+                            // never notices.) Safe only because the projector
+                            // is in *simple* fullscreen, not a macOS Space —
+                            // see `windows::output`'s module docs.
+                            if let Some(c) = editing.control.as_ref() {
+                                c.window.focus_window();
+                            }
                             self.state = AppState::GoLive(editing);
                         } else {
                             // Roll back only the outputs that successfully

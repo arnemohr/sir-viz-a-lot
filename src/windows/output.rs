@@ -1,15 +1,73 @@
 //! Output surface: borderless fullscreen by default, or a decorated window on
 //! the chosen monitor when windowed. Owns blackout/freeze state and recreates
 //! its surface on panic or on `SurfaceError::Lost`/`SurfaceError::Outdated`.
+//!
+//! ## Fullscreen on macOS is *simple* fullscreen, never a Space (007-T4.5a)
+//!
+//! `winit::window::Fullscreen::Borderless` maps to AppKit's **native**
+//! fullscreen (`toggleFullScreen:`), which moves the window into a fullscreen
+//! Space of its own. That is wrong for a projector in two ways:
+//!
+//! 1. The control window lives in the *previous* Space, so the instant the
+//!    operator hits `Perform ▶` the Perform layout they are supposed to drive
+//!    the show from vanishes behind a Space switch — on a single-display rig
+//!    it is simply gone. This is the 007-T4.3 "control window collapses"
+//!    report: the control window never collapsed, it was on another Space
+//!    (the 1800×39 window AX reports is AppKit's fullscreen menu-bar overlay).
+//! 2. The Space transition animates for ~1 s. On a projector, that is a
+//!    visible swoosh in front of an audience.
+//!
+//! `WindowExtMacOS::set_simple_fullscreen` is the pre-Lion behaviour: hide the
+//! title bar, set the frame to the screen frame, auto-hide dock + menu bar. No
+//! Space, no animation, and the control window can be raised above it — which
+//! is what makes rehearsing Perform on one display work at all.
+//!
+//! [`fullscreen_plan`] is the decision table; it is pure so the "what do we do
+//! when the window is already in *native* fullscreen" cases are testable
+//! without a window.
 
 use std::sync::Arc;
 
 use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
+#[cfg(target_os = "macos")]
+use winit::platform::macos::WindowExtMacOS;
 use winit::window::{Fullscreen, Window, WindowAttributes};
 
 use crate::render::RenderError;
+
+/// What [`OutputWindow::set_fullscreen`] must actually do, given what the
+/// window is in *now*. See the module docs for why simple fullscreen is the
+/// target state on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenPlan {
+    /// Already in the requested state — do nothing.
+    Nothing,
+    /// Enter (`true`) or leave (`false`) winit's *simple* fullscreen.
+    Simple(bool),
+    /// Leave AppKit **native** fullscreen. Reachable when the operator
+    /// green-buttoned the projector window themselves; `set_simple_fullscreen`
+    /// refuses to act while native fullscreen is on, so the exit has to go
+    /// back out the way it came in.
+    LeaveNative,
+}
+
+/// Pure decision table behind [`OutputWindow::set_fullscreen`] on macOS.
+///
+/// `native_active` is `window.fullscreen().is_some()`, `simple_active` is
+/// `window.simple_fullscreen()`. The two are mutually exclusive in AppKit.
+pub fn fullscreen_plan(want: bool, native_active: bool, simple_active: bool) -> FullscreenPlan {
+    match (want, native_active, simple_active) {
+        // Already covering the screen one way or the other.
+        (true, true, _) | (true, _, true) => FullscreenPlan::Nothing,
+        (true, false, false) => FullscreenPlan::Simple(true),
+        // Native wins the exit: `set_simple_fullscreen` is a no-op while it is on.
+        (false, true, _) => FullscreenPlan::LeaveNative,
+        (false, false, true) => FullscreenPlan::Simple(false),
+        (false, false, false) => FullscreenPlan::Nothing,
+    }
+}
 
 /// 003-T4.16a — "Preview as projector" pre-show window. A thin stub that opens
 /// a plain windowed output on the laptop so the operator can dry-run the show
@@ -361,6 +419,16 @@ impl OutputWindow {
         windowed: bool,
     ) -> Result<Self, RenderError> {
         let attrs = WindowAttributes::default().with_title("rmap");
+        // 007-T4.5a — on macOS the window is *created* as a plain window even
+        // when fullscreen is wanted, positioned on the target monitor, and
+        // only then simple-fullscreened. `with_fullscreen` would hand us
+        // AppKit native fullscreen (a Space); see the module docs.
+        #[cfg(target_os = "macos")]
+        let attrs = attrs.with_inner_size(LogicalSize::new(
+            WINDOWED_DEFAULT_WIDTH,
+            WINDOWED_DEFAULT_HEIGHT,
+        ));
+        #[cfg(not(target_os = "macos"))]
         let attrs = if windowed {
             attrs.with_inner_size(LogicalSize::new(
                 WINDOWED_DEFAULT_WIDTH,
@@ -380,6 +448,22 @@ impl OutputWindow {
             }
             window.set_cursor_visible(true);
         } else {
+            // Park the window on the target monitor first: simple fullscreen
+            // takes the frame of the screen the window is *currently* on, so
+            // the position is what picks the projector.
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(ref mh) = monitor {
+                    window.set_outer_position(mh.position());
+                }
+                if !window.set_simple_fullscreen(true) {
+                    tracing::warn!(
+                        "set_simple_fullscreen(true) refused at window creation; \
+                         falling back to native borderless fullscreen"
+                    );
+                    window.set_fullscreen(Some(Fullscreen::Borderless(monitor.clone())));
+                }
+            }
             window.set_cursor_visible(false);
         }
 
@@ -470,12 +554,43 @@ impl OutputWindow {
     ) -> Result<(), RenderError> {
         // The winit call may panic on driver / compositor bugs. Capture it.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let fs = if fullscreen {
-                Some(Fullscreen::Borderless(monitor))
-            } else {
-                None
-            };
-            self.window.set_fullscreen(fs);
+            #[cfg(target_os = "macos")]
+            {
+                // 007-T4.5a — simple fullscreen, never a Space. See module docs.
+                let plan = fullscreen_plan(
+                    fullscreen,
+                    self.window.fullscreen().is_some(),
+                    self.window.simple_fullscreen(),
+                );
+                match plan {
+                    FullscreenPlan::Nothing => {}
+                    FullscreenPlan::Simple(on) => {
+                        if on {
+                            // Re-park on the target monitor: simple fullscreen
+                            // takes the frame of the screen the window sits on.
+                            if let Some(ref mh) = monitor {
+                                self.window.set_outer_position(mh.position());
+                            }
+                        }
+                        if !self.window.set_simple_fullscreen(on) {
+                            tracing::warn!(
+                                on,
+                                "set_simple_fullscreen refused; window state unchanged"
+                            );
+                        }
+                    }
+                    FullscreenPlan::LeaveNative => self.window.set_fullscreen(None),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let fs = if fullscreen {
+                    Some(Fullscreen::Borderless(monitor))
+                } else {
+                    None
+                };
+                self.window.set_fullscreen(fs);
+            }
         }));
         match result {
             Ok(()) => Ok(()),
@@ -490,5 +605,59 @@ impl OutputWindow {
                 Err(RenderError::Surface(msg))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FullscreenPlan, fullscreen_plan};
+
+    // 007-T4.5a — the whole point of the table: a projector that is not yet
+    // covering the screen enters *simple* fullscreen, never a macOS Space.
+    #[test]
+    fn entering_from_windowed_uses_simple_fullscreen() {
+        assert_eq!(
+            fullscreen_plan(true, false, false),
+            FullscreenPlan::Simple(true)
+        );
+    }
+
+    #[test]
+    fn entering_when_already_simple_is_a_no_op() {
+        assert_eq!(fullscreen_plan(true, false, true), FullscreenPlan::Nothing);
+    }
+
+    // A window the operator green-buttoned is already covering its display;
+    // `set_simple_fullscreen` would be refused, so we must not call it.
+    #[test]
+    fn entering_when_already_native_is_a_no_op() {
+        assert_eq!(fullscreen_plan(true, true, false), FullscreenPlan::Nothing);
+    }
+
+    #[test]
+    fn leaving_simple_fullscreen_leaves_simple() {
+        assert_eq!(
+            fullscreen_plan(false, false, true),
+            FullscreenPlan::Simple(false)
+        );
+    }
+
+    // Native wins the exit — `set_simple_fullscreen(false)` is a no-op while
+    // native fullscreen is on, so ExitGoLive would silently leave the
+    // projector covering the screen.
+    #[test]
+    fn leaving_native_fullscreen_goes_back_out_the_way_it_came_in() {
+        assert_eq!(
+            fullscreen_plan(false, true, false),
+            FullscreenPlan::LeaveNative
+        );
+    }
+
+    #[test]
+    fn leaving_when_already_windowed_is_a_no_op() {
+        assert_eq!(
+            fullscreen_plan(false, false, false),
+            FullscreenPlan::Nothing
+        );
     }
 }
