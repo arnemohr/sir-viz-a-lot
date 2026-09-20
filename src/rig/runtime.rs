@@ -48,17 +48,41 @@
 //! before `tick`, which runs after that frame's `apply_command` drain —
 //! see the call-site comment there for why this is preferred over pushing a
 //! `LightSubscriber` (every blackout path, not just the `Command` one, is
-//! covered and no second owner of the runtime is needed).
+//! covered and no second owner of the runtime is needed). It also zeroes
+//! each `CanvasSample` fixture's smoothing state, so releasing blackout
+//! ramps back up from black at the fixture's `τ` instead of snapping to
+//! the colour the strip held when the operator hit `B`.
+//!
+//! ## Canvas sampling (008-T1.5)
+//!
+//! A `FixtureContent::CanvasSample` fixture takes its colours from the GPU
+//! canvas tap instead of [`render_content`]: [`RigRuntime::tick`]'s colour
+//! branch is three-way — blackout, then `CanvasSample` *with* a tap
+//! ([`sample_fixture`]), then everything else. The grey pulse in
+//! `render_content`'s `CanvasSample` arm is therefore the **no-tap**
+//! fallback only (`tap: None`, i.e. before the first rendered frame).
+//!
+//! Smoothing is per pixel and lives here rather than in the sampler, which
+//! is pure: `smoothing: HashMap<RigFixtureId, Vec<[f32; 3]>>` holds the
+//! un-quantised f32 state, sized on first use / on pixel-count change
+//! (the only allocation in the path) and evicted alongside the positions
+//! cache. `last_t_secs` gives the frame `dt` the exponential needs;
+//! it is clamped to `0.25 s` so a stalled frame (a long modal, a project
+//! load) doesn't turn a slow fade into a jump.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::rig::color::Rgb;
-use crate::rig::effects::{EffectInput, render_content};
-use crate::rig::mapper::{PackReport, PixelPos, build_rig_frames, pixel_positions};
-use crate::rig::schema::{FixtureKind, Rig, RigFixture, RigFixtureId};
-use crate::rig::tap::CanvasTap;
+use crate::rig::effects::{EffectInput, Params, render_content};
+use crate::rig::mapper::{
+    PackReport, PixelPos, build_rig_frames, inward_direction, pixel_positions,
+};
+use crate::rig::schema::{FixtureContent, FixtureKind, Rig, RigFixture, RigFixtureId};
+use crate::rig::tap::{
+    CanvasTap, PARAM_SMOOTHING, STAGE_CENTRE, SampleParams, sample_fixture, smoothing_alpha,
+};
 
 // ---------------------------------------------------------------------------
 // Frame types
@@ -103,6 +127,12 @@ pub struct RigFrame {
     pub t_secs: f32,
     pub fixtures: Vec<FixturePixels>,
     pub report: PackReport,
+    /// Dimensions of the [`CanvasTap`] this frame sampled, or `None` when
+    /// no tap was available (before the first rendered frame). Drives the
+    /// inspector's `tap live · W×H` status chip (008-T1.7); it is *not* a
+    /// per-fixture statement — a fixture only samples if its content is
+    /// `CanvasSample`.
+    pub tap_dims: Option<[u32; 2]>,
 }
 
 impl Default for RigFrame {
@@ -115,6 +145,7 @@ impl Default for RigFrame {
                 conflicts: Vec::new(),
                 truncated: Vec::new(),
             },
+            tap_dims: None,
         }
     }
 }
@@ -129,6 +160,13 @@ impl Default for RigFrame {
 struct CachedPositions {
     fingerprint: u64,
     positions: Vec<PixelPos>,
+    /// Unit vector the `inset` param shifts sample points along
+    /// ([`inward_direction`]). Cached *with* the positions: it is pure
+    /// geometry (kind + placement), so the strip-normal trig runs only when
+    /// the fingerprint changes, never on a content edit.
+    inward: [f32; 2],
+    /// The fixture's `placement.pos` — the pivot `scale` works about.
+    centre: [f32; 2],
 }
 
 /// Hash of everything [`pixel_positions`] reads: the fixture's `kind` and
@@ -186,6 +224,14 @@ pub struct RigRuntime {
     /// Reused `(id, colours)` staging buffer for `build_rig_frames`. Holds
     /// nothing between ticks; only its outer capacity is carried over.
     scratch: Vec<(RigFixtureId, Vec<Rgb>)>,
+    /// Per-pixel exponential smoothing state for `CanvasSample` fixtures,
+    /// un-quantised so a slow fade doesn't stall on rounding. Allocated on
+    /// first use / pixel-count change only; zeroed on blackout; evicted
+    /// alongside [`Self::cache`].
+    smoothing: HashMap<RigFixtureId, Vec<[f32; 3]>>,
+    /// `input.t_secs` of the previous tick, for the smoothing `dt`. `None`
+    /// before the first tick (`dt = 0`, and the first frame snaps anyway).
+    last_t_secs: Option<f32>,
     /// Test hook: how many times [`pixel_positions`] has actually run.
     positions_recomputed: u64,
 }
@@ -224,6 +270,14 @@ impl RigRuntime {
         self.positions_recomputed
     }
 
+    /// How many fixtures currently hold canvas-sampling smoothing state.
+    /// Test hook for the eviction rules (gone / disabled / no longer a
+    /// `CanvasSample`).
+    #[cfg(test)]
+    pub fn smoothing_len(&self) -> usize {
+        self.smoothing.len()
+    }
+
     /// Simulate one frame: render every enabled fixture's content, zero it
     /// if blacked out, pack the result into DMX universes, and store the
     /// frame.
@@ -231,12 +285,15 @@ impl RigRuntime {
     /// `input.seed` is ignored — each fixture is seeded with its own id so
     /// two Sparkle strips with identical params don't twinkle in lockstep.
     ///
-    /// `tap` is the latest GPU canvas sample (`None` before the first
-    /// rendered frame). 008-T1.1 threads it through as a pass-through;
-    /// 008-T1.5 adds the branch that actually samples it for
-    /// `FixtureContent::CanvasSample` fixtures.
+    /// **Producer contract for `tap`** (spec 008 §Architecture): the
+    /// caller hands in the newest canvas sample every frame. `None` means
+    /// *no frame has been rendered yet* — not "nothing changed" and not
+    /// "the tap is busy": a `None` after the first frame would flash the
+    /// grey-pulse fallback on every `CanvasSample` fixture. The consumer
+    /// never caches a tap across ticks; the borrow ends with this call, so
+    /// what is sampled is always this frame's bytes (one frame old by
+    /// construction — `tick_rig` runs before the render that refills it).
     pub fn tick(&mut self, rig: &Rig, input: &EffectInput, tap: Option<&CanvasTap>) -> &RigFrame {
-        let _ = tap; // 008-T1.5 consumes this
         // Recycle the previous frame's buffers when the UI has let go of
         // its clone (the normal case); otherwise start fresh rather than
         // deep-cloning a frame we are about to overwrite anyway.
@@ -250,6 +307,20 @@ impl RigRuntime {
         let frame = Arc::get_mut(&mut arc).expect("frame is uniquely owned here");
 
         frame.t_secs = input.t_secs;
+        frame.tap_dims = tap.map(|t| [t.width, t.height]);
+
+        // Frame delta for the smoothing exponential. Clamped so a stalled
+        // frame (modal, project load, debugger break) advances a slow fade
+        // by at most a quarter second instead of snapping it.
+        let dt = match self.last_t_secs {
+            Some(last) => (input.t_secs - last).clamp(0.0, 0.25),
+            None => 0.0,
+        };
+        self.last_t_secs = Some(input.t_secs);
+        // How many fixtures actually sampled the tap this frame; the
+        // smoothing map can hold no more than that, so a larger map is the
+        // cheap signal that an eviction scan is worth running.
+        let mut sampled = 0usize;
 
         let enabled = rig.fixtures.iter().filter(|fx| fx.enabled).count();
         frame.fixtures.resize_with(enabled, FixturePixels::default);
@@ -270,17 +341,67 @@ impl RigRuntime {
                 .or_insert_with(CachedPositions::empty);
             if entry.fingerprint != fingerprint || entry.positions.len() != n {
                 entry.positions = pixel_positions(fixture);
+                entry.inward = inward_direction(fixture, STAGE_CENTRE);
+                entry.centre = fixture.placement.pos;
                 entry.fingerprint = fingerprint;
                 self.positions_recomputed += 1;
             }
+            // Copy the two geometry scalars out so the `self.cache` borrow
+            // ends here: the sampling branch below needs `self.smoothing`
+            // (a disjoint field) at the same time as `slot`'s buffers.
+            let (centre, inward) = (entry.centre, entry.inward);
             slot.positions.clear();
             slot.positions.extend_from_slice(&entry.positions);
 
-            // --- colours ---
+            // --- colours: blackout, then tap sampling, then content ---
             if self.blackout {
                 slot.colors.clear();
                 slot.colors.resize(n, Rgb(0, 0, 0));
+                // Zero the smoothing state too, so releasing blackout ramps
+                // up from black at tau rather than snapping back to the
+                // pre-blackout colour.
+                if let Some(state) = self.smoothing.get_mut(&fixture.id) {
+                    state.fill([0.0; 3]);
+                }
+            } else if let (FixtureContent::CanvasSample { params }, Some(tap)) =
+                (&fixture.content, tap)
+            {
+                let p = Params::new(params);
+                let sp = SampleParams::from_params(&p);
+                let state = self.smoothing.entry(fixture.id).or_default();
+                // The one allocation in this path, and only on growth /
+                // first use; a steady rig re-uses the same buffer forever.
+                let snap = state.len() != n;
+                if snap {
+                    state.resize(n, [0.0; 3]);
+                }
+                // A state buffer that did not exist a moment ago holds no
+                // history to fade from, so the first frame (and a pixel-count
+                // change) snaps regardless of the smoothing param.
+                let alpha = if snap {
+                    1.0
+                } else {
+                    smoothing_alpha(p.get(&PARAM_SMOOTHING), dt)
+                };
+                slot.colors.clear();
+                slot.colors.resize(n, Rgb::default());
+                // `slot.positions` (read) and `slot.colors` (written) are
+                // disjoint fields of the same slot; `state` comes from a
+                // disjoint field of `self`.
+                sample_fixture(
+                    tap,
+                    &slot.positions,
+                    centre,
+                    inward,
+                    &sp,
+                    alpha,
+                    state,
+                    &mut slot.colors,
+                );
+                sampled += 1;
             } else {
+                // Includes `CanvasSample` with no tap — `render_content`'s
+                // grey pulse is exactly that fallback.
                 let mut per_fixture = *input;
                 per_fixture.seed = fixture.id.0;
                 render_content(&fixture.content, n, &per_fixture, &mut slot.colors);
@@ -293,6 +414,19 @@ impl RigRuntime {
         if self.cache.len() > frame.fixtures.len() {
             let cache = &mut self.cache;
             cache.retain(|id, _| rig.fixtures.iter().any(|fx| fx.enabled && fx.id == *id));
+        }
+        // Same idea for the smoothing state, with the stricter predicate: a
+        // fixture that stopped being a `CanvasSample` must not keep a stale
+        // fade around to resume from if it becomes one again.
+        if self.smoothing.len() > sampled {
+            let smoothing = &mut self.smoothing;
+            smoothing.retain(|id, _| {
+                rig.fixtures.iter().any(|fx| {
+                    fx.enabled
+                        && fx.id == *id
+                        && matches!(fx.content, FixtureContent::CanvasSample { .. })
+                })
+            });
         }
 
         // --- pack: lend the colour buffers to the mapper, take them back ---
@@ -318,6 +452,8 @@ impl CachedPositions {
         Self {
             fingerprint: u64::MAX,
             positions: Vec::new(),
+            inward: [0.0, 0.0],
+            centre: STAGE_CENTRE,
         }
     }
 }
@@ -546,6 +682,18 @@ mod tests {
         }
     }
 
+    /// A `CanvasSample` strip. `params` are raw `(key, value)` pairs, as
+    /// the schema stores them.
+    fn canvas_strip(id: u64, count: u16, params: &[(&str, f32)]) -> RigFixture {
+        let mut fx = strip(id, count, 1);
+        fx.content = FixtureContent::CanvasSample {
+            params: params.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+        };
+        fx
+    }
+
+    const RED: Rgb = Rgb(255, 0, 0);
+
     fn rig_with(fixtures: Vec<RigFixture>) -> Rig {
         Rig {
             universes: vec![UniverseConfig {
@@ -695,6 +843,205 @@ mod tests {
         assert!(rt.cache.contains_key(&RigFixtureId(2)));
     }
 
+    // -- 008-T1.5: canvas sampling ---------------------------------------
+
+    #[test]
+    fn solid_tap_paints_every_pixel() {
+        // Strip parked well outside the frame: with the default `Extend`
+        // edge mode every sample clamps to an edge texel, so a solid tap
+        // still paints the whole strip.
+        let mut fx = canvas_strip(1, 12, &[]);
+        fx.placement.pos = [1.2, 0.5];
+        let rig = rig_with(vec![fx]);
+        let tap = CanvasTap::solid(16, 16, RED);
+
+        let mut rt = RigRuntime::new();
+        let frame = rt.tick(&rig, &input(0.0), Some(&tap));
+        assert_eq!(frame.fixtures[0].colors.len(), 12);
+        assert!(
+            frame.fixtures[0].colors.iter().all(|c| *c == RED),
+            "solid tap must paint every pixel: {:?}",
+            frame.fixtures[0].colors
+        );
+        // ... and that colour reaches the wire in the same frame.
+        assert_eq!(&frame.report.frames[0].data[0..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn no_tap_falls_back_to_grey_pulse() {
+        let rig = rig_with(vec![canvas_strip(1, 6, &[])]);
+        let mut rt = RigRuntime::new();
+        let frame = rt.tick(&rig, &input(0.0), None);
+        for c in &frame.fixtures[0].colors {
+            // Same claim as `effects::tests::render_content_canvas_sample_
+            // is_pending_grey`: mid grey, never black, never coloured.
+            assert!(c.0 > 0 && c.0 < 100, "expected the grey pulse, got {c:?}");
+            assert_eq!(c.0, c.1);
+            assert_eq!(c.1, c.2);
+        }
+        // No tap was sampled, so nothing was cached to smooth.
+        assert_eq!(rt.smoothing_len(), 0);
+    }
+
+    #[test]
+    fn tap_dims_reported_on_frame() {
+        let rig = rig_with(vec![canvas_strip(1, 4, &[])]);
+        let tap = CanvasTap::solid(CanvasTap::WIDTH, CanvasTap::HEIGHT, RED);
+        let mut rt = RigRuntime::new();
+
+        let frame = rt.tick(&rig, &input(0.0), Some(&tap));
+        assert_eq!(frame.tap_dims, Some([192, 108]));
+        // The field tracks the tap, not a sticky "we once had one".
+        let frame = rt.tick(&rig, &input(0.1), None);
+        assert_eq!(frame.tap_dims, None);
+        assert_eq!(RigFrame::default().tap_dims, None);
+    }
+
+    #[test]
+    fn smoothing_snaps_on_first_frame() {
+        // tau = 2 s at smoothing 1.0 — without the first-frame snap this
+        // strip would still be black after one 60 Hz tick.
+        let rig = rig_with(vec![canvas_strip(1, 4, &[("smoothing", 1.0)])]);
+        let tap = CanvasTap::solid(8, 8, RED);
+        let mut rt = RigRuntime::new();
+        let frame = rt.tick(&rig, &input(0.0), Some(&tap));
+        assert!(
+            frame.fixtures[0].colors.iter().all(|c| *c == RED),
+            "a fresh smoothing buffer has no history to fade from"
+        );
+    }
+
+    #[test]
+    fn smoothing_converges() {
+        // s = 0.5 -> tau = 2*s*s = 0.5 s. 180 ticks at 1/60 s is 3 s = 6
+        // tau, so the residual is 255*e^-6 ~= 0.6 counts.
+        let rig = rig_with(vec![canvas_strip(1, 4, &[("smoothing", 0.5)])]);
+        let black = CanvasTap::new_black(8, 8);
+        let red = CanvasTap::solid(8, 8, RED);
+        let mut rt = RigRuntime::new();
+
+        // Frame 0 snaps to black, so the ramp below starts from zero.
+        let frame = rt.tick(&rig, &input(0.0), Some(&black));
+        assert_eq!(frame.fixtures[0].colors[0], Rgb(0, 0, 0));
+
+        let mut last = Rgb(0, 0, 0);
+        for i in 1..=180 {
+            last = rt.tick(&rig, &input(i as f32 / 60.0), Some(&red)).fixtures[0].colors[0];
+        }
+        assert!(
+            last.0 >= 254,
+            "after 6 tau the strip should be within a count of the target, got {last:?}"
+        );
+        assert_eq!((last.1, last.2), (0, 0));
+    }
+
+    #[test]
+    fn blackout_resets_smoothing_state() {
+        let rig = rig_with(vec![canvas_strip(1, 4, &[("smoothing", 0.5)])]);
+        let tap = CanvasTap::solid(8, 8, RED);
+        let mut rt = RigRuntime::new();
+
+        // Frame 0 snaps to full red.
+        assert_eq!(
+            rt.tick(&rig, &input(0.0), Some(&tap)).fixtures[0].colors[0],
+            RED
+        );
+
+        rt.set_blackout(true);
+        let frame = rt.tick(&rig, &input(1.0 / 60.0), Some(&tap));
+        assert!(frame.fixtures[0].colors.iter().all(|c| *c == Rgb(0, 0, 0)));
+
+        rt.set_blackout(false);
+        let frame = rt.tick(&rig, &input(2.0 / 60.0), Some(&tap));
+        let c = frame.fixtures[0].colors[0];
+        // One 60 Hz tick at tau = 0.5 s is alpha ~= 0.033: a ramp up from
+        // black, not the pre-blackout red resuming where it left off.
+        assert!(
+            c.0 < 30,
+            "release must ramp from black (alpha ~= 0.03), got {c:?}"
+        );
+        assert!(c.0 > 0, "the ramp should have started, got {c:?}");
+    }
+
+    #[test]
+    fn dt_clamped_after_long_pause() {
+        let rig = rig_with(vec![canvas_strip(1, 4, &[("smoothing", 0.5)])]);
+        let black = CanvasTap::new_black(8, 8);
+        let red = CanvasTap::solid(8, 8, RED);
+        let mut rt = RigRuntime::new();
+        rt.tick(&rig, &input(0.0), Some(&black));
+
+        // 100 s of wall clock (a modal, a project load) must advance the
+        // fade by the 0.25 s clamp, not complete it:
+        // alpha = 1 - e^(-0.25/0.5) = 0.393 -> ~100 counts.
+        let c = rt.tick(&rig, &input(100.0), Some(&red)).fixtures[0].colors[0];
+        assert!(
+            (80..=120).contains(&c.0),
+            "dt must clamp to 0.25 s (expected ~100), got {c:?}"
+        );
+    }
+
+    #[test]
+    fn smoothing_state_evicted_when_content_changes_or_fixture_removed() {
+        let mut rig = rig_with(vec![canvas_strip(1, 4, &[]), canvas_strip(2, 4, &[])]);
+        rig.fixtures[1].patch.start_channel = 100;
+        let tap = CanvasTap::solid(8, 8, RED);
+        let mut rt = RigRuntime::new();
+
+        rt.tick(&rig, &input(0.0), Some(&tap));
+        assert_eq!(rt.smoothing_len(), 2);
+
+        // No longer a CanvasSample: its fade must not survive to be
+        // resumed if the operator switches back.
+        rig.fixtures[0].content = FixtureContent::Solid { rgb: [1, 2, 3] };
+        rt.tick(&rig, &input(0.1), Some(&tap));
+        assert_eq!(rt.smoothing_len(), 1);
+
+        // Disabled counts as gone (it is not in `frame.fixtures` either).
+        rig.fixtures[1].enabled = false;
+        rt.tick(&rig, &input(0.2), Some(&tap));
+        assert_eq!(rt.smoothing_len(), 0);
+
+        // And a removed fixture.
+        rig.fixtures[1].enabled = true;
+        rt.tick(&rig, &input(0.3), Some(&tap));
+        assert_eq!(rt.smoothing_len(), 1);
+        rig.fixtures.remove(1);
+        rt.tick(&rig, &input(0.4), Some(&tap));
+        assert_eq!(rt.smoothing_len(), 0);
+    }
+
+    #[test]
+    fn inward_cached_with_positions() {
+        // `inward` is geometry, so it rides the positions fingerprint: a
+        // content edit (the every-frame case while a slider is dragged)
+        // must not re-run the strip-normal trig.
+        let mut rig = rig_with(vec![canvas_strip(1, 8, &[])]);
+        let tap = CanvasTap::solid(8, 8, RED);
+        let mut rt = RigRuntime::new();
+
+        rt.tick(&rig, &input(0.0), Some(&tap));
+        assert_eq!(rt.positions_recomputed(), 1);
+
+        for (i, inset) in [0.1_f32, 0.2, 0.3].iter().enumerate() {
+            rig.fixtures[0].content = FixtureContent::CanvasSample {
+                params: [("inset".to_string(), *inset)].into_iter().collect(),
+            };
+            rt.tick(&rig, &input(0.1 * (i + 1) as f32), Some(&tap));
+        }
+        assert_eq!(
+            rt.positions_recomputed(),
+            1,
+            "param edits must not recompute positions or inward"
+        );
+
+        // Rotation *is* geometry — inward flips with it, so the cache must
+        // invalidate.
+        rig.fixtures[0].placement.rotation_deg = 180.0;
+        rt.tick(&rig, &input(1.0), Some(&tap));
+        assert_eq!(rt.positions_recomputed(), 2);
+    }
+
     /// 007-T2.4 acceptance: "frame cost < 1 ms for 1000 px in release".
     ///
     /// `#[ignore]`d because a debug build misses the budget by an order of
@@ -705,8 +1052,10 @@ mod tests {
     /// cargo test --release --lib rig_tick_1000px_under_1ms -- --ignored --nocapture
     /// ```
     ///
-    /// Measured on the dev machine (M-series, release): ~100 µs, an order
-    /// of magnitude under the 1 ms budget.
+    /// Two phases: the 007 baseline (registry effects) and the 008
+    /// `CanvasSample` path at `spread: 3` — a 7×7 box per pixel, the worst
+    /// case the param allows — against a full-size 192×108 tap. Both must
+    /// fit the same 1 ms budget.
     #[test]
     #[ignore = "perf: meaningful only in --release"]
     fn rig_tick_1000px_under_1ms() {
@@ -752,16 +1101,47 @@ mod tests {
         for i in 0..ITERS {
             rt.tick(&rig, &input(i as f32 * 0.016), None);
         }
-        let per_tick = start.elapsed() / ITERS;
-        println!("rig tick (1000 px): {per_tick:?}");
+        let baseline = start.elapsed() / ITERS;
+        println!("rig tick (1000 px, effects):      {baseline:?}");
         assert!(
-            per_tick < std::time::Duration::from_millis(1),
-            "rig tick for 1000 px took {per_tick:?}, budget is 1 ms"
+            baseline < std::time::Duration::from_millis(1),
+            "rig tick for 1000 px took {baseline:?}, budget is 1 ms"
         );
         assert_eq!(
             rt.positions_recomputed(),
             3,
             "geometry is static; positions must be computed exactly once per fixture"
+        );
+
+        // --- phase 2: the same 1000 px sampling the canvas tap ---------
+        let mut canvas_rig = rig.clone();
+        for fx in &mut canvas_rig.fixtures {
+            fx.content = FixtureContent::CanvasSample {
+                params: [("spread".to_string(), 3.0), ("smoothing".to_string(), 0.3)]
+                    .into_iter()
+                    .collect(),
+            };
+        }
+        let tap = CanvasTap::solid(CanvasTap::WIDTH, CanvasTap::HEIGHT, Rgb(90, 140, 200));
+
+        // Warm the smoothing buffers (the only allocation in the path).
+        for i in 0..10 {
+            rt.tick(&canvas_rig, &input(3.2 + i as f32 * 0.016), Some(&tap));
+        }
+        let start = std::time::Instant::now();
+        for i in 0..ITERS {
+            rt.tick(&canvas_rig, &input(3.4 + i as f32 * 0.016), Some(&tap));
+        }
+        let sampled = start.elapsed() / ITERS;
+        println!("rig tick (1000 px, canvas spread 3): {sampled:?}");
+        assert!(
+            sampled < std::time::Duration::from_millis(1),
+            "canvas-sampling rig tick for 1000 px took {sampled:?}, budget is 1 ms"
+        );
+        assert_eq!(
+            rt.positions_recomputed(),
+            3,
+            "a content swap must not invalidate the positions cache"
         );
     }
 }

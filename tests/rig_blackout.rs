@@ -21,6 +21,7 @@ use rmap::rig::schema::{
     ColorOrder, FixtureContent, FixtureKind, Patch, Placement, Rig, RigFixture, RigFixtureId,
     UniverseConfig,
 };
+use rmap::rig::tap::CanvasTap;
 
 /// A rig with one universe and one 24-pixel solid-white strip on it.
 /// `artnet_dest` is filled in by the wire test; `None` here.
@@ -94,6 +95,57 @@ fn rig_blackout_zeroes_packed_frames() {
     rt.set_blackout(false);
     let frame = rt.tick(&rig, &input(0.2), None);
     assert_eq!(&frame.report.frames[0].data[0..3], &[255, 255, 255]);
+}
+
+/// 008-T1.5 — blackout reaches canvas-sampled pixels too. The sampler
+/// writes `slot.colors` from the tap instead of `render_content`, so the
+/// blackout branch has to sit *ahead* of it, not inside the content match;
+/// a tap that keeps arriving during blackout must not light the rig.
+#[test]
+fn rig_blackout_zeroes_canvas_sampled_pixels() {
+    let mut rig = white_strip_rig(None, 44);
+    rig.fixtures[0].content = FixtureContent::CanvasSample {
+        params: Default::default(),
+    };
+    // A tap that stays lit for the whole test — the GPU half keeps its
+    // `latest` across a blackout frame by design (spec 008: "the rig zeroes
+    // itself on blackout").
+    let tap = CanvasTap::solid(64, 64, Rgb(255, 255, 255));
+    let mut rt = RigRuntime::new();
+
+    let frame = rt.tick(&rig, &input(0.0), Some(&tap));
+    assert_eq!(frame.tap_dims, Some([64, 64]));
+    assert!(
+        frame.fixtures[0]
+            .colors
+            .iter()
+            .all(|c| *c == Rgb(255, 255, 255)),
+        "the tap should paint the strip white before blackout"
+    );
+    assert_eq!(&frame.report.frames[0].data[0..3], &[255, 255, 255]);
+
+    rt.set_blackout(true);
+    let frame = rt.tick(&rig, &input(0.1), Some(&tap));
+    assert!(
+        frame.fixtures[0].colors.iter().all(|c| *c == Rgb(0, 0, 0)),
+        "blackout must zero canvas-sampled pixels on the stage"
+    );
+    assert!(
+        frame
+            .report
+            .frames
+            .iter()
+            .all(|u| u.data.iter().all(|b| *b == 0)),
+        "blackout must zero every packed DMX byte, tap or no tap"
+    );
+
+    rt.set_blackout(false);
+    let frame = rt.tick(&rig, &input(0.2), Some(&tap));
+    assert_eq!(
+        &frame.report.frames[0].data[0..3],
+        &[255, 255, 255],
+        "release restores the sampled colour (smoothing defaults to 0)"
+    );
 }
 
 #[cfg(feature = "lighting")]
