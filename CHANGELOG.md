@@ -27,15 +27,34 @@ now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
 - **`CanvasSample` live: the GPU lighting tap (spec 008)** — a
   `FixtureContent::CanvasSample` rig fixture now takes its colour from the
   projected canvas under its stage position, not a placeholder grey pulse:
-  `CanvasTapPass` (`src/render/canvas_tap.rs`) renders a 192×108
-  box-filtered, master-tone-mapped downsample of the shared canvas each
-  frame and reads it back asynchronously through a 3-slot ring;
-  `RigRuntime::tick` samples it per fixture (`src/rig/tap.rs`) with
-  per-fixture params — `inset`, `edge` (Extend/Black), `offset_x/y`,
-  `scale`, `spread`, `saturation`, `gain`, `gamma`, `smoothing` — rendered
-  by the Content section's new Canvas sample rows with a live `tap live ·
-  192×108` status chip. One frame of latency; `B` blacks out LEDs in the
-  same frame as the projector. (008-T1.1 – 008-T1.7)
+  `CanvasTapPass` (`src/render/canvas_tap.rs`) reduces the shared canvas to
+  a 192×108 master-tone-mapped tap each frame and reads it back
+  asynchronously through a 3-slot ring; `RigRuntime::tick` samples it per
+  fixture (`src/rig/tap.rs`) with per-fixture params — `inset`, `edge`
+  (Extend/Black), `offset_x/y`, `scale`, `spread`, `saturation`, `gain`,
+  `gamma`, `smoothing` — rendered by the Content section's new Canvas
+  sample rows with a live `tap live · 192×108` status chip. One frame of
+  latency; `B` blacks out LEDs in the same frame as the projector.
+  (008-T1.1 – 008-T1.7)
+- **The canvas tap is a multi-pass reduce chain** — `plan_chain`
+  (`src/render/canvas_tap.rs`) walks the canvas down to 192×108 in ~2×
+  steps (1920×1080 → 960×540 → 480×270 → 192×108; 1280×720 → 640×360 →
+  192×108), each step four compile-time bilinear taps into a linear
+  `Rgba16Float` intermediate, with the master tone curve applied in the
+  final step only. It replaces the original single pass, whose 192×108
+  target ran a 49–64-sample dependent loop over ~20 k fragments and was
+  latency-bound at p50 ≈ 1010 µs. Measured p50 on an Apple M4 Max (600
+  frames): **74 µs at 720p** (was 1010 µs) and **107 µs at 1080p** (was
+  1276 µs), both inside the 150 µs budget; goldens unchanged. No reduce
+  step may drop below 2× — a bilinear tap straddles two source texels, so
+  a sub-2× step smears the hard edges the golden pins. (008-T1.11)
+- **Canvas-tap perf gate** — `perf_canvas_tap_overhead` /
+  `..._strict` in `tests/perf_frame_budget.rs` measure the pass with
+  `TIMESTAMP_QUERY` GPU timestamps over 600 frames at 1280×720 (wall-clock
+  fallback plus a printed skip line where the feature is missing) and
+  assert the spec's 150 µs p50 budget, with `perf_canvas_tap_scaling_table`
+  (`#[ignore]`d, reporting only) sweeping 192×108 … 1920×1080.
+  (008-T1.8, 008-T1.11)
 - **Strip effect engine** (`src/rig/effects/`) — `StripEffect` trait, 8
   curated palettes, and 7 effects (Solid, Gradient, Rainbow, Chase,
   Breathe, EnergyGradient, Sparkle), each a pure deterministic function of
@@ -258,7 +277,8 @@ now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
 - **The canvas-sample seam** (spec 008) is split at `src/rig/tap.rs`
   (pure, GPU-free: `CanvasTap`, `EdgeMode`, params, `sample_fixture`) and
   `src/render/canvas_tap.rs` + `canvas_tap.wgsl` (the GPU half:
-  `CanvasTapPass`, box-filter + master-tone shader, ring readback). The
+  `CanvasTapPass`, the reduce chain + master-tone shader, ring readback).
+  The
   ring is a small `Free → InFlight → Mapped|Failed → Free` state machine
   per slot, tracked by a shared `Arc<AtomicU8>` the `map_buffer_on_submit`
   callback writes into — `collect()` only ever polls
