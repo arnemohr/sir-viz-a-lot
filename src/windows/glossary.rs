@@ -250,12 +250,21 @@ pub enum GlossaryTerm {
     ColorStrategy,
     /// P5.1.1 — the low-resolution (64×36) texture blit that downsamples the
     /// composited canvas once per frame so the lighting thread can sample any
-    /// fixture region without stalling the render thread.
+    /// fixture region without stalling the render thread. Superseded in part
+    /// by [`GlossaryTerm::CanvasSample`]'s 192×108 render-thread tap (spec
+    /// 008); this term stays for the `FixtureGroup` / Phase-7 lighting-thread
+    /// world it describes.
     LightingTap,
     /// P5.1.1 — the per-fixture-group choice of how canvas colour maps to DMX
     /// values: RGB Direct copies pixel bytes; HSV Intensity Gate dims the
     /// fixture by the pixel's brightness; more strategies land in Phase 7.
     OutputStrategy,
+    /// 008-T1.9 — a Rig fixture (strip or panel) that takes its colour from
+    /// the projected canvas under its stage position, sampled from a
+    /// master-tone-mapped GPU tap (`src/render/canvas_tap.rs`) with one
+    /// frame of latency. The Resolume/Lumiverse idiom: place the fixture,
+    /// put a masked layer under it, let pixels drive the light.
+    CanvasSample,
     // -----------------------------------------------------------------------
     // P6.1.1 — Phase 6 show-control and timecode domain terms.
     // -----------------------------------------------------------------------
@@ -1122,6 +1131,17 @@ pub fn entry(t: GlossaryTerm) -> GlossaryEntry {
                    reproduction, HSV Intensity Gate for brightness-following \
                    wash behaviour.  Additional strategies are planned for Phase 7.",
         },
+        GlossaryTerm::CanvasSample => GlossaryEntry {
+            headline: "Canvas sample",
+            body: "Samples the composited canvas — with master tone applied — \
+                   under each pixel of a Rig strip or panel, so the LEDs glow \
+                   with the projection beside or behind them.  Place the \
+                   fixture, then mask the projected layer underneath it rather \
+                   than the fixture itself — the idiom operators know from \
+                   Resolume or Lumiverse.  When a sample point falls outside \
+                   the frame, Extend clamps to the nearest edge pixel and \
+                   Black goes dark instead.",
+        },
         // -------------------------------------------------------------------
         // P6.1.1 — Phase 6 show-control and timecode domain terms.
         // -------------------------------------------------------------------
@@ -1618,6 +1638,7 @@ pub fn all_terms() -> &'static [GlossaryTerm] {
         GlossaryTerm::ColorStrategy,
         GlossaryTerm::LightingTap,
         GlossaryTerm::OutputStrategy,
+        GlossaryTerm::CanvasSample,
         // P6.1.1 — Phase 6 show-control and timecode domain terms.
         GlossaryTerm::Cue,
         GlossaryTerm::Cuelist,
@@ -1768,7 +1789,7 @@ mod tests {
     #[test]
     fn all_terms_covers_every_variant() {
         // Bump this when you add a new GlossaryTerm variant.
-        const EXPECTED_VARIANT_COUNT: usize = 147;
+        const EXPECTED_VARIANT_COUNT: usize = 148;
         assert_eq!(
             super::all_terms().len(),
             EXPECTED_VARIANT_COUNT,

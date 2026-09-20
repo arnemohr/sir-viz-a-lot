@@ -1,7 +1,8 @@
 //! 007-T2.6 — **Content**: what a fixture's pixels show (spec §5.2).
 //!
 //! Solid colour, a CPU [`crate::rig::effects::StripEffect`] plus palette, or
-//! a pending GPU canvas tap. Every edit replaces the whole
+//! the live GPU canvas tap (spec 008 — [`crate::rig::tap::CanvasTap`]).
+//! Every edit replaces the whole
 //! `FixtureContent` enum via `SetFixtureContent` (whole-enum Reverse, rule 1
 //! in `src/project/CLAUDE.md`) — there is no narrower setter, because the
 //! enum's variants don't share fields.
@@ -22,6 +23,7 @@ use crate::rig::schema::{FixtureContent, RigFixtureId};
 use crate::rig::tap::{CANVAS_SAMPLE_PARAMS, EdgeMode, PARAM_EDGE};
 use crate::ui::primitives;
 use crate::ui::{SectionCx, Selection};
+use crate::windows::glossary::{self, GlossaryTerm};
 use crate::windows::theme;
 
 use super::InspectorSection;
@@ -112,15 +114,13 @@ fn source_combo(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, current: &Fix
                     {
                         staged = Some(FixtureContent::default());
                     }
-                    let canvas_resp = ui
-                        .selectable_label(
+                    let canvas_resp = glossary::glossary_hover(
+                        ui.selectable_label(
                             matches!(current, FixtureContent::CanvasSample { .. }),
                             "Canvas sample",
-                        )
-                        .on_hover_text(
-                            "Samples the composited canvas (master tone applied) under \
-                             each pixel",
-                        );
+                        ),
+                        Some(GlossaryTerm::CanvasSample),
+                    );
                     if canvas_resp.clicked() {
                         staged = Some(FixtureContent::CanvasSample {
                             params: HashMap::new(),

@@ -33,6 +33,7 @@ Per `EditingState`, every frame:
    **`identity_fit_uniform` invariant:** `svg_pipeline` owns layer fit (Cover/Contain/Stretch + focal point) and writes the fitted source into the ping-pong buffer. Chain effects (including `Effect::Treatment`) always receive an identity fit uniform — they operate on the already-fitted pixels and must not re-apply Cover/Contain, which would double-apply the fit transform.
 3. `Compositor` blends layers in order with their `BlendMode` and `opacity`.
 4. One or more `WarpRenderer`s render into the shared `warp_rt`. **First uses `LoadOp::Clear`; subsequent use `LoadOp::Load`** so multiple non-overlapping `source_rect` regions co-exist on one projector. (Roadmap defers true multi-output until single-surface UX is mature.)
+4b. `CanvasTapPass` (spec 008, `src/render/canvas_tap.rs`) — tone-mapped 192×108 box-filtered downsample of `warp_rt` into an sRGB-matched tap texture + `copy_texture_to_buffer` into a 3-slot async readback ring (`map_buffer_on_submit`); consumed by `tick_rig` via `collect()` (`device.poll(PollType::Poll)`, never `Wait`); never `unmap` a slot that isn't `Mapped`; `rebind` on `warp_rt` resize.
 5. `GammaPipeline` master pass.
 6. Optional `OverlayPipeline` editor chrome (`O` toggles).
 
@@ -44,7 +45,9 @@ Effects are an **enum** (`Effect::{Color, Tint, Blur, Transform, External, Treat
 
 ## `warp_rt_view` as the egui thumbnail surface (V31.8.1)
 
-After pass 4 above, `warp_rt_view` is pixel-equivalent to projector output. `register_scene_preview` (in `src/app.rs`) registers this view with the control window's egui renderer (`FilterMode::Linear`) so egui can draw it at any size. This is **the single source of truth** for both the Scene tab and the V31.8.2 top-chrome thumbnail — no extra blit or downsampled texture is needed; egui's sampler handles downsampling at draw time. The registration is re-run after every `resize_m5_gpu` (the texture is recreated on resize). See `EditingState::scene_texture_id` for the full consumer contract.
+After pass 4 above, `warp_rt_view` is pixel-equivalent to projector output. `register_scene_preview` (in `src/app.rs`) registers this view with the control window's egui renderer (`FilterMode::Linear`) so egui can draw it at any size. This is **the single source of truth** for both the Scene tab and the V31.8.2 top-chrome thumbnail — no extra blit or downsampled texture is needed; egui's sampler handles downsampling at draw time. The registration is re-run after every `resize_m5_gpu` (the texture is recreated on resize).
+
+Unlike `warp_rt` itself (pre-gamma), the `CanvasTapPass` tap (4b, above) holds *master-tone-applied* bytes — it runs the project's gamma/brightness/contrast cascade before writing its texture, so a `CanvasSample` rig fixture sees the same colours the projector will show, not the linear pre-gamma canvas. See `EditingState::scene_texture_id` for the full consumer contract.
 
 ## Build-time WGSL validation
 

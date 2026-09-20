@@ -361,10 +361,9 @@ screen whether or not real hardware is connected.
    `⌥`-drag to rotate; arrow keys nudge. Fixtures snap to each other's
    edges.
 3. Select a fixture and open the inspector's **Content** section to give
-   it a **Solid** colour or one of seven **Effects** (Solid, Gradient,
+   it a **Solid** colour, one of seven **Effects** (Solid, Gradient,
    Rainbow, Chase, Breathe, EnergyGradient, Sparkle) from a curated
-   8-palette set, or leave it on `CanvasSample` — currently a placeholder
-   slow grey pulse until the projection-to-pixel GPU tap lands.
+   8-palette set, or **Canvas sample** — see below.
 4. Open the **Fixture** section to set patch details: which **universe**,
    the starting DMX **channel**, and **colour order** (RGB / GRB / BRG /
    RGBW). A strip is a line of pixels; a panel is a grid with a chosen
@@ -376,6 +375,25 @@ screen whether or not real hardware is connected.
    default is subnet broadcast (`255.255.255.255:6454`).
 6. Click **Identify** on a fixture to flash it white for a second and
    confirm wiring order against the physical rig.
+
+### Canvas sample — the LED-driving layer
+
+Pick **Canvas sample** as a fixture's Content and each LED takes its
+colour from the projected image under its stage position — the
+Resolume/Lumiverse idiom operators already know: place your fixtures,
+put a (masked) layer underneath them, and let the pixels drive the
+light, rather than masking the fixture itself. Per-fixture params tune
+the sample: **inset** shifts every sample point inward off the fixture's
+edge; **edge** picks what happens when a shifted sample point falls
+outside the frame — `Extend` clamps to the nearest edge pixel, `Black`
+goes dark; **offset**/**scale** translate and scale the whole sampling
+region without moving the fixture; **spread** switches from a single
+bilinear sample to an `N×N` box average, useful for a jittery source;
+**saturation**, **gain**, and **gamma** are a small per-fixture colour
+curve applied after sampling; **smoothing** exponentially fades pixel-to-
+pixel changes to de-flicker a fast cue crossfade. The sample is one
+frame old (it reads the previous frame's composited canvas), and `B`
+blacks out the LEDs in the same frame as the projector.
 
 Everything the stage draws for a fixture — pixel positions, colours, DMX
 packing — is the same computation that goes out over the wire, so what

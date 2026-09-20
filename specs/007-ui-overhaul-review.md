@@ -88,8 +88,6 @@ compiles; `cargo build --profile release-show` → **13 MB** stripped binary.
 - **Per-output test pattern** — one global `CycleTestPattern`;
   `OutputState.test_pattern` is a single value (T4.3a replaced the fake
   per-output menu with one honest entry).
-- **`FixtureContent::CanvasSample`** — the P5.4.x GPU lighting tap is not
-  built; renders a slow grey pulse (`ui/inspector/content.rs`).
 - **`MaskNode::LumaKey` / `ChromaKey`** — evaluate as "no mask"
   (`render/sdf.rs`); the `+` buttons are hidden and existing nodes carry a
   `not rendered yet` chip.
@@ -122,8 +120,10 @@ compiles; `cargo build --profile release-show` → **13 MB** stripped binary.
    channel, a square-ish default placement per kind, and a default name.
    Closes open #2, #3, #8; one file (`ui/browser/rig.rs`) plus a pure
    `next_free_channel` helper with tests.
-3. **`008-T?.3` — the GPU lighting tap (P5.4.x).** It is the last
-   documented no-op with a product promise attached (spec §2's
-   `CanvasSample`: "driven by the projection itself"), and it also unblocks
-   the Luma/Chroma key nodes and a blackout-correct Perform thumbnail, since
-   all three want the rendered frame rather than geometry.
+3. **`008-T?.3` — the GPU lighting tap (P5.4.x).** ~~It is the last~~
+   **Landed (spec 008, 2026-09-20).** `CanvasTapPass`
+   (`src/render/canvas_tap.rs`) plus `src/rig/tap.rs` ship the projection
+   → LED tap: `FixtureContent::CanvasSample` fixtures sample the composited
+   canvas with master tone applied, live. This also unblocks the
+   Luma/Chroma key nodes and a blackout-correct Perform thumbnail — both
+   still open, now only needing the wiring, not the GPU tap itself.

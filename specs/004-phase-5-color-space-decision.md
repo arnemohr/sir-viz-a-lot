@@ -3,6 +3,30 @@
 **Status:** decision record. The conversion API and GPU readback
 strategy are fixed here; W4 tasks implement them.
 
+> **Superseded in part (2026-09-20, spec 008).** The GPU readback
+> strategy below (S3, "Lighting-tap specification") shipped instead as
+> `src/render/canvas_tap.rs`'s `CanvasTapPass`, driving
+> `FixtureContent::CanvasSample` (spec 008), not the `FixtureGroup` /
+> lighting-thread world this doc assumes. Three changes:
+> - **64×36 → 192×108** — denser, still cheap (`taps_for` bounds the
+>   box-filter reads to ≤64/texel).
+> - **Lighting-thread `Maintain::Wait` → render-thread `Poll`** — no
+>   lighting thread reads this tap; `CanvasTapPass::collect` polls
+>   (`PollType::Poll`, never `Wait`) on the render thread every frame via
+>   a 3-slot async ring, so the frame loop never stalls waiting on the
+>   GPU.
+> - **`Rgba8Unorm` blit → surface-matched sRGB target with master tone
+>   and an N×N box filter** — the tap format now mirrors the surface
+>   (`tap_format_for`), and the pass applies the project's master tone
+>   (gamma/brightness/contrast) plus a box-filtered downsample, not a
+>   plain blit.
+>
+> The **sRGB-bytes-as-emitted rule below is kept**: the tap holds the
+> sRGB bytes that will actually reach the display, unconverted, exactly
+> as "RGB direct" describes it. See `specs/008-canvas-sample.md` and
+> `specs/004-phase-5-tasks.md`'s P5.4.1/P5.4.2/P5.4.5 for the full
+> supersession notes.
+
 ## Context
 
 Phase 5 ships "color-from-pixel fixture mapping" — the engine probes

@@ -24,6 +24,18 @@ now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
   `SetFixtureContent`, `AddUniverse`, `SetUniverse`, `RemoveUniverse`
   mutations with `ReverseStorage` + proptest round-trips. (007-T0.3,
   007-T2.1)
+- **`CanvasSample` live: the GPU lighting tap (spec 008)** — a
+  `FixtureContent::CanvasSample` rig fixture now takes its colour from the
+  projected canvas under its stage position, not a placeholder grey pulse:
+  `CanvasTapPass` (`src/render/canvas_tap.rs`) renders a 192×108
+  box-filtered, master-tone-mapped downsample of the shared canvas each
+  frame and reads it back asynchronously through a 3-slot ring;
+  `RigRuntime::tick` samples it per fixture (`src/rig/tap.rs`) with
+  per-fixture params — `inset`, `edge` (Extend/Black), `offset_x/y`,
+  `scale`, `spread`, `saturation`, `gain`, `gamma`, `smoothing` — rendered
+  by the Content section's new Canvas sample rows with a live `tap live ·
+  192×108` status chip. One frame of latency; `B` blacks out LEDs in the
+  same frame as the projector. (008-T1.1 – 008-T1.7)
 - **Strip effect engine** (`src/rig/effects/`) — `StripEffect` trait, 8
   curated palettes, and 7 effects (Solid, Gradient, Rainbow, Chase,
   Breathe, EnergyGradient, Sparkle), each a pure deterministic function of
@@ -86,6 +98,13 @@ now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
 
 ### Changed
 
+- **Schema v14 → v15: `CanvasSample { params }`** — the fixture-content
+  variant gains a `#[serde(default)]` params map; migration rewrites both
+  live `rig.fixtures[*]` and every `cues[*].snapshot.rig.fixtures[*]`
+  (cue snapshots skip the normal `migrate()` path on recall, so they need
+  their own walk). `RigRuntime::tick` takes a third argument,
+  `tap: Option<&CanvasTap>`, threaded through every call site.
+  (008-T1.1, 008-T1.2)
 - **`lighting` and `audio` cargo features are default-on** — the Rig
   (Art-Net fixtures, strips, panels) is a first-class surface and
   audio-reactive LED content is table stakes, so both ship in the default
@@ -236,6 +255,22 @@ now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
 - **Schema v13 → v14**: `LayerConfig.name: Option<String>`,
   `Project.rig: Rig`. Migration is additive; existing projects load
   byte-identical in behaviour. (007-T0.3)
+- **The canvas-sample seam** (spec 008) is split at `src/rig/tap.rs`
+  (pure, GPU-free: `CanvasTap`, `EdgeMode`, params, `sample_fixture`) and
+  `src/render/canvas_tap.rs` + `canvas_tap.wgsl` (the GPU half:
+  `CanvasTapPass`, box-filter + master-tone shader, ring readback). The
+  ring is a small `Free → InFlight → Mapped|Failed → Free` state machine
+  per slot, tracked by a shared `Arc<AtomicU8>` the `map_buffer_on_submit`
+  callback writes into — `collect()` only ever polls
+  (`PollType::Poll`, never `Wait`) and only ever unmaps a slot it has
+  observed `Mapped`, so a slot pending an async GPU map is never reused
+  underneath itself. `CanvasSample`'s v14→v15 migration walks
+  `cues[*].snapshot.rig.fixtures[*]` as well as the live rig, because
+  `restore_scene` deserialises cue snapshots without going through
+  `migrate()`. Superseded in part: `specs/004-phase-5-tasks.md` P5.4.1/
+  P5.4.2/P5.4.5 (the lighting-thread `LightingTapPass` design) and
+  `specs/004-phase-5-color-space-decision.md`'s readback strategy — see
+  the addendum at the top of that decision doc.
 
 ---
 
