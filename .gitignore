@@ -35,3 +35,7 @@ vendor/frameworks/Syphon.framework/
 # in the tree, so the broad *.rmap.json ignore stays.
 !/assets/demos/*.rmap.json
 
+
+# Claude Code agent worktrees (nested checkouts, never commit)
+.claude/worktrees/
+profile.json.gz

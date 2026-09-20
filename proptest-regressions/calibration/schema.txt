@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9c38b51fb8a71579b1ff600ad0aa36eae41d94398342b9469b50c609d81a4316 # shrinks to venue_name = "&\u{4fe76}*%.Ⱥ\u{4a57e}\u{b}\".\u{202e}P'\u{b3cff}\\𤴉\u{6d40a}<*\r\u{feff}H4\u{4}»f\\*Ⱥ\u{2}3\u{4644d}\u{feff}.W{$𖺫r/*\r'\t:\r'`\u{d89bb}\u{f913d}s</$?\u{d1bc7}\u{f108c}\u{1e3fb}\u{feff}�mE", surface_count = 1

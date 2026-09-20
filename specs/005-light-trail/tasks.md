@@ -45,7 +45,6 @@ Ship `Effect::LightTrail` — a glowing rainbow comet that follows the geometry 
 | ⏳ T2.3 | `Effect::render` dispatch arm (no-op stub) | RUST | S | T2.2 |
 | ⏳ T2.4 | Proptest: `SetLayerEffects` round-trip with new variant | RUST | S | T2.2 |
 | ⏳ T3.1 | Decision: SDF vs multi-pass dash render approach | RUST | S | T1.3 |
-| ⏳ T3.2 | `LightTrailPipeline` skeleton + bind group layout | RUST | M | T2.3, T3.1 |
 | ⏳ T3.3 | WGSL shader: head + trail core | RUST | M | T3.2 |
 | ⏳ T3.4 | WGSL shader: glow halo + palette + opacity fade | RUST | M | T3.3 |
 | ⏳ T3.5 | `start` / `end` clipping + `align` tangent rotation | RUST | S | T3.4 |

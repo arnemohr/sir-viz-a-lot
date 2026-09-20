@@ -8,6 +8,22 @@ below is sized for a single PR.
 - [x] P5.0.1 — DMX transport decision (`004-phase-5-dmx-transport-decision.md`)
 - [x] P5.0.2 — Fixture personality format decision (`004-phase-5-fixture-personality-decision.md`)
 - [x] P5.0.3 — Colour-space + readback decision (`004-phase-5-color-space-decision.md`)
+- [x] P5.0.4 — Pixel-strip transport + geometry decision (`004-phase-5-pixel-strip-transport-decision.md`)
+- [x] P5.0.5 — Strip effect engine + audio pipeline decision (`004-phase-5-strip-effect-audio-decision.md`)
+
+### W12 — Pixel-strip native audioreactive effect — Art-Net to WLED (new)
+- [ ] P5.12.1 — "Prove the wire": hardcoded moving pattern → Art-Net → real WLED controller (manual smoke)
+- [ ] P5.12.2 — Use the configured Art-Net dest (project setting) on Go-live instead of hardcoded broadcast
+- [ ] P5.12.3 — `PixelStrip` + `PixelStripId` + `ColorOrder` + `StripContent` data model + schema field
+- [ ] P5.12.4 — `Mutation::{Add,Remove,SetParams}PixelStrip` + reverses
+- [ ] P5.12.5 — `build_strip_frames`: multi-universe packer with rollover + colour order (CPU)
+- [ ] P5.12.6 — Audio AGC + silence gate in the provider (per-band running normalisation; squelch floor)
+- [ ] P5.12.7 — Asymmetric attack/release envelope follower (activate the reserved `Modulator::Audio.smoothing`)
+- [ ] P5.12.8 — `Palette` + curated gradient palettes
+- [ ] P5.12.9 — Strip effect engine + `EnergyGradient` & `Breathe` effects + slow-LFO silence idle
+- [ ] P5.12.10 — Live integration: render strips on the lighting thread + send each frame (CPU; **unblocked**)
+- [ ] P5.12.11 — Output panel: strip editor (universe/channel, count, colour order, effect, palette, band, gate floor)
+- [ ] P5.12.12 — `PixelStrip` registers as a `LightSubscriber` (blackout zeros the strip in-frame)
 
 ### W1 — Setup + housekeeping (complete)
 - [x] P5.1.1 e5fe4f4 — glossary entries for 9 Phase 5 lighting domain terms
@@ -30,11 +46,11 @@ below is sized for a single PR.
 - [x] P5.3.6 2585ba7 — DMX-frame builder (`build_universe_frame`)
 
 ### W4 — Colour-from-pixel sampling (partial)
-- [ ] P5.4.1 — Lighting-tap texture + downsample render pass (64×36 `LightingTapPass`) — SUPERSEDED (2026-09-20, spec 008): `src/render/canvas_tap.rs`'s `CanvasTapPass` ships this instead — 192×108, master-tone-mapped, render-thread; see the tasks doc `specs/008-canvas-sample-tasks.md`
-- [ ] P5.4.2 — Staging buffer + readback in lighting thread — SUPERSEDED (2026-09-20, spec 008): no lighting thread involved — `CanvasTapPass::collect` polls on the render thread (`PollType::Poll`, never `Wait`) via a 3-slot async ring
-- [x] P5.4.3 ce57cb0 — `LightingTapBuffer` + `sample_and_convert` (pure CPU; wired when tap lands) — the tap it was waiting for never lands: `LightingTapBuffer` in `src/lighting/color.rs` is dead code behind `feature = "lighting"`, superseded by `src/rig/tap.rs`'s `sample_fixture`
+- [ ] P5.4.1 — Lighting-tap texture + downsample render pass (64×36 `LightingTapPass`) — DEFERRED: requires GPU render graph wiring (W4.1 spec); no GPU in CI
+- [ ] P5.4.2 — Staging buffer + readback in lighting thread — DEFERRED: depends on P5.4.1
+- [x] P5.4.3 ce57cb0 — `LightingTapBuffer` + `sample_and_convert` (pure CPU; wired when tap lands)
 - [x] P5.4.4 ce57cb0 — Per-fixture sample budget enforcement (max 256)
-- [ ] P5.4.5 — Lighting thread sampling + DMX-frame send loop — SUPERSEDED (2026-09-20, spec 008): `RigRuntime::tick(.., tap)` samples `CanvasSample` fixtures directly on the render thread each tick; no lighting-thread send loop exists for this path
+- [ ] P5.4.5 — Lighting thread sampling + DMX-frame send loop — BLOCKED on P5.4.1/P5.4.2
 
 ### W5 — Subscriber list for Blackout / Go-live fan-out (complete)
 - [x] P5.5.1 4a989b5 — `LightSubscriber` trait + `SubscriberList` in `EditingState`
@@ -77,16 +93,9 @@ below is sized for a single PR.
 - P5.4.1 — GPU render graph (`LightingTapPass`): requires wgpu device + render graph
   integration in a dev environment with GPU hardware. No GPU available in CI; deferred
   to a follow-up when GPU tests can run. The CPU sampling path (P5.4.3/P5.4.4) is
-  ready and will connect when P5.4.1 lands. **Superseded (2026-09-20, spec 008)** —
-  `src/render/canvas_tap.rs`'s `CanvasTapPass`: 192×108 (not 64×36), tone-mapped,
-  render-thread async ring (no lighting thread), see `specs/008-canvas-sample.md`.
-- P5.4.2 — Staging buffer + async readback: blocked on P5.4.1. **Superseded** —
-  same `CanvasTapPass`; readback is a render-thread `Poll` (never `Wait`), not a
-  lighting-thread `Maintain::Wait`.
+  ready and will connect when P5.4.1 lands.
+- P5.4.2 — Staging buffer + async readback: blocked on P5.4.1.
 - P5.4.5 — Full lighting thread sampling loop: blocked on P5.4.1/P5.4.2.
-  **Superseded** — `RigRuntime::tick(.., tap)` samples `CanvasSample` fixtures
-  directly; `LightingTapBuffer` in `src/lighting/color.rs` (P5.4.3) is dead code
-  behind `feature = "lighting"`, never wired to this path.
 
 ---
 
@@ -147,6 +156,7 @@ IDs are flat-numbered within eleven workstreams:
 - W9 — Diagnostics (DMX activity LED; packet-rate badge)
 - W10 — Snapshot / proptest / packet-capture acceptance test
 - W11 — Release housekeeping + 5-minute acceptance smoke
+- W12 — Pixel-strip native audioreactive effect (Art-Net → WLED; new, post-ship)
 
 ---
 
@@ -428,11 +438,6 @@ before touching the render graph.
 `tests/golden/lighting_tap_*`; `UPDATE_GOLDEN=1` records the baseline;
 `--features gpu-tests` passes; `make ci` passes.
 
-**Superseded (2026-09-20, spec 008):** `src/render/canvas_tap.rs`'s
-`CanvasTapPass` — 192×108, box-filtered, master-tone-mapped, on the render
-thread, no lighting-thread involvement. Not ticked done here; see
-`specs/008-canvas-sample.md` and `specs/008-canvas-sample-tasks.md`.
-
 ### P5.4.2 — Staging buffer + readback in lighting thread
 **Source:** `004-phase-5-color-space-decision.md` (W4.2 note: poll on
 lighting thread, not render thread)
@@ -450,11 +455,6 @@ buffer, extracts `[u8; 9216]`, then unmaps. Render thread never calls
 **Acceptance:** Integration test: render a solid-red frame; verify
 readback buffer contains non-zero R values in the expected positions;
 lighting thread receives and maps cleanly; `make ci` passes.
-
-**Superseded (2026-09-20, spec 008):** no lighting thread involved —
-`CanvasTapPass::collect` polls on the render thread
-(`device.poll(PollType::Poll)`, never `Maintain::Wait`) via a 3-slot
-async readback ring. Not ticked done here.
 
 ### P5.4.3 — `LightingTapBuffer` + `sample_and_convert`
 **Source:** `004-phase-5-color-space-decision.md` (Conversion API)
@@ -504,13 +504,6 @@ and sent on the channel (not locked behind a mutex on the render thread).
 **Acceptance:** Integration test with `NullTransport` and a known-colour
 tap buffer: verify correct DMX bytes in the captured output; `make ci`
 passes.
-
-**Superseded (2026-09-20, spec 008):** `RigRuntime::tick(.., tap)`
-samples `CanvasSample` fixtures directly on the render thread each tick
-(`src/rig/tap.rs::sample_fixture`) — no lighting-thread send loop for
-this path. `LightingTapBuffer` (P5.4.3, `src/lighting/color.rs`) is dead
-code behind `feature = "lighting"`: nothing calls `sample_and_convert`
-against it any more. Not ticked done here.
 
 ---
 
@@ -867,3 +860,155 @@ Art-Net destination reachable; confirm DMX activity LED is green during
 Go-live; verify Blackout kills both surfaces; note the 16-universe cap.
 Mirror P2.10.4 format.
 **Acceptance:** Section present; `make ci` passes.
+
+---
+
+## W12 — Pixel-strip (line) LED output — Art-Net → WLED
+
+Source: `004-phase-5-pixel-strip-transport-decision.md` (P5.0.4) and
+`004-phase-5.md` (output strategy #4: "Pixel-mapped LED strips"). Implements
+a single continuous LED strip sampling colour from a **line** across the
+canvas, driving a WLED controller in **Art-Net** mode at < 1000 LEDs.
+
+**Reuse, don't fork.** W12 builds on the tested W2 transport
+(`ArtNetTransport`, `LightingThread`, `DmxUniverse`, `UniverseFrame`) and the
+W3/W4 sampling primitives (`SampledColor`, `LightingTapBuffer`,
+`sample_and_convert`). It adds a **sibling** `PixelStrip` entity — it does
+**not** modify `FixtureGroup` or `build_universe_frame` (per decision P5.0.4:
+the existing model is one-colour-per-group, `u8` count, single-universe, and
+drops channels ≥ 512 — all wrong for a strip).
+
+**What's shippable now vs blocked.** P5.12.5/.6 are pure CPU against a
+synthetic `LightingTapBuffer` and land today. Only P5.12.7 (live canvas →
+GPU tap → readback → thread) is gated behind un-deferring P5.4.1/4.2/4.5.
+
+### P5.12.1 — "Prove the wire" smoke (hardcoded pattern → real WLED)
+**Source:** P5.0.4 (WLED-side config + unicast); advisor recommendation
+**Type:** manual smoke + throwaway harness
+**Depends on:** P5.2.1, P5.2.3 (both complete)
+**Files:** `docs/phase-5-pixel-strip-smoke.md`; a `#[cfg(feature = "lighting")]`
+example or `#[ignore]` test emitting a moving pattern.
+**What:** Feed a hardcoded moving colour pattern (e.g. a single white pixel
+chasing along N LEDs) over `ArtNetTransport` to a real WLED controller at its
+unicast IP. Document the WLED setup: Sync → Realtime → Art-Net, start
+universe + start channel, LED count. This validates the things most likely to
+be wrong before any canvas-sampling work: WLED Art-Net mode enabled, universe
+mapping, unicast vs broadcast, network reachability.
+**Acceptance:** A real strip visibly animates from rmap; WLED returns to its
+local effect when frames stop; setup steps captured in the smoke doc. (No CI
+coverage — hardware-only; mark the harness `#[ignore]`.)
+
+### P5.12.2 — Use the configured Art-Net dest on Go-live
+**Source:** P5.0.4 (Destination: unicast); `src/app.rs` ~L6604
+**Type:** integration fix
+**Depends on:** P5.8.1 (dest field, complete)
+**Files:** `src/app.rs`
+**What:** The Go-live path hardcodes `255.255.255.255:6454`. Read the Art-Net
+destination from project settings (the field added in P5.8.1) and pass it to
+`ArtNetTransport::new`, falling back to broadcast only when unset. Broadcast
+sprays every LAN node; a strip wants its controller's IP.
+**Acceptance:** With a configured dest, packets go unicast (verify on
+loopback / packet capture); unset falls back to broadcast; `make ci` passes.
+
+### P5.12.3 — `PixelStrip` data model + schema
+**Source:** P5.0.4 (Decision 2)
+**Type:** data model + schema
+**Depends on:** P5.2.2 (`UniverseId`); P5.0.4
+**Files:** `src/lighting/strip.rs`, `src/project/schema.rs`
+**What:** Define `PixelStripId(u64)` (mirror `FixtureGroupId::new_unique`),
+`ColorOrder { Rgb, Grb }` (`#[non_exhaustive]`, serde snake_case),
+`StripSource::Line { uv_start: (f32,f32), uv_end: (f32,f32) }`
+(`#[non_exhaustive]` for Phase 7 polyline/matrix), and `PixelStrip { id,
+label, start_universe: UniverseId, start_channel: u16, pixel_count: u16,
+color_order, source }`. All `Debug + Clone + Serialize + Deserialize`. Add
+`Project.pixel_strips: Vec<PixelStrip>` with `#[serde(default)]`.
+**Acceptance:** Serde roundtrip test; existing projects load without the
+field; `make ci` passes under `--features lighting`;
+`cargo build --no-default-features` succeeds.
+
+### P5.12.4 — `PixelStrip` Mutations + reverses
+**Source:** `src/project/CLAUDE.md` (Mutation Reverse-storage rules)
+**Type:** Mutation
+**Depends on:** P5.12.3
+**Files:** `src/project/command.rs`
+**What:** `Mutation::AddPixelStrip { strip }` (reverse `RemovePixelStrip {
+id }`), `RemovePixelStrip { id }` (reverse stores the full removed strip,
+re-inserts at original index), `SetPixelStripParams { id, params }` where
+`PixelStripParams` is a flat struct of all mutable fields (reverse stores old
+params). Whole-enum Reverse-storage rule. Read `src/project/CLAUDE.md` first.
+**Acceptance:** Proptest roundtrips (add→undo, remove→undo at same index,
+set→undo original) at 1000 cases each; `make ci` passes.
+
+### P5.12.5 — `sample_strip`: per-LED colour along the line
+**Source:** P5.0.4 (Decision 3 — CPU path shippable now)
+**Type:** logic
+**Depends on:** P5.12.3, P5.4.3 (`sample_and_convert`, complete)
+**Files:** `src/lighting/strip.rs`
+**What:** `sample_strip(tap: &LightingTapBuffer, strip: &PixelStrip,
+strategy: ColorStrategy) -> Vec<SampledColor>` of length `pixel_count`. For
+LED `i`, lerp `t = i / (pixel_count - 1)` from `uv_start` to `uv_end`, call
+the existing `sample_and_convert(tap, uv, strategy)`. Handles
+`pixel_count == 1` (sample `uv_start`). No GPU — runs against a synthetic
+`LightingTapBuffer`.
+**Acceptance:** Unit tests against a known-colour synthetic buffer: a strip
+along a red→blue gradient line yields a red→blue `SampledColor` sequence;
+endpoints hit exactly; `pixel_count == 1` works; `make ci` passes.
+
+### P5.12.6 — `build_strip_frames`: multi-universe packer + colour order
+**Source:** P5.0.4 (Decision 2 — universe rollover; colour order)
+**Type:** logic
+**Depends on:** P5.12.5, P5.2.2 (`DmxUniverse`)
+**Files:** `src/lighting/strip.rs`
+**What:** `build_strip_frames(strip: &PixelStrip, colors: &[SampledColor]) ->
+HashMap<UniverseId, DmxUniverse>`. Walk LEDs writing 3 bytes each from
+`start_universe`/`start_channel`, **rolling into the next universe** when the
+channel cursor passes 512 (170 RGB px per universe). Apply `ColorOrder`
+(`Grb` swaps R/G). Use `u16` cursors internally (counts exceed `u8`). Mirror
+the no-clobber discipline of `build_universe_frame` but per-LED, not
+per-group.
+**Acceptance:** Unit tests: a 200-px strip spans 2 universes with the
+boundary LED split correctly across the rollover; `Grb` swaps red/green vs
+`Rgb`; `start_channel != 0` offsets correctly; `make ci` passes.
+
+### P5.12.7 — Live integration: strips through the lighting thread
+**Source:** P5.0.4 (Decision 3); `004-phase-5.md` (engine implications)
+**Type:** integration
+**Depends on:** P5.12.6, P5.4.5 — **BLOCKED on P5.4.1/4.2/4.5 (GPU tap)**
+**Files:** `src/lighting/thread.rs`, `src/app.rs`
+**What:** Once the GPU lighting-tap readback lands, extend the thread loop:
+after readback, for each `PixelStrip` in the state snapshot call
+`sample_strip` → `build_strip_frames` → `try_send` each `UniverseFrame`.
+Strips and fixture groups coexist on the same universes (accumulate, don't
+clobber). Snapshot must be cheaply cloneable and sent on the channel.
+**Acceptance:** Integration test with `NullTransport` + a known-colour tap:
+correct DMX bytes captured for a multi-universe strip; the five-minute
+operator story (P5.11.1) extends to "see the strip follow the canvas";
+`make ci` passes.
+
+### P5.12.8 — Output panel: strip editor
+**Source:** `004-phase-5.md` (Recommendation K follow-on)
+**Type:** UI
+**Depends on:** P5.12.4
+**Files:** `src/ui/output_panel.rs`
+**What:** A "Pixel strips" sub-section in the Lighting panel: per-strip row
+with label, start-universe spinner, start-channel spinner, pixel-count
+spinner, colour-order dropdown (RGB/GRB), and line endpoints (two UV pairs,
+shown as % with a "Draw line…" canvas affordance). Add/delete dispatch the
+P5.12.4 Mutations through the undo stack. Behind `#[cfg(feature =
+"lighting")]`; docks right-side per Recommendation D.
+**Acceptance:** Add a strip → appears; undo → disappears; colour-order change
+round-trips through project JSON; `make ci` passes.
+
+### P5.12.9 — Strip blackout fan-out
+**Source:** `004-phase-5.md` (Blackout fan-out); `src/lighting/subscriber.rs`
+**Type:** integration
+**Depends on:** P5.12.3, P5.5.1 (complete)
+**Files:** `src/lighting/subscriber.rs`, `src/app.rs`
+**What:** Ensure pressing `B` zeros the strip in the same frame as the
+projector. Either extend `LightingThreadSubscriber` to track strip universes
+or register a strip-aware subscriber. Note the broader pre-existing gap:
+`light_subscribers` is constructed but never populated at Go-live
+(`app.rs:6630` calls `go_live()` on an empty list) — fixing that registration
+is part of this task.
+**Acceptance:** Unit/integration test: blackout emits all-zero universes for
+the strip's universe range; `make ci` passes.
