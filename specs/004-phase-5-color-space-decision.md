@@ -8,18 +8,21 @@ strategy are fixed here; W4 tasks implement them.
 > `src/render/canvas_tap.rs`'s `CanvasTapPass`, driving
 > `FixtureContent::CanvasSample` (spec 008), not the `FixtureGroup` /
 > lighting-thread world this doc assumes. Three changes:
-> - **64×36 → 192×108** — denser, still cheap (`taps_for` bounds the
->   box-filter reads to ≤64/texel).
+> - **64×36 → 192×108** — denser, still cheap: the downsample is a chain
+>   of ~2× reduce steps (`plan_chain`, 008-T1.11), four bilinear taps per
+>   fragment per step, measured p50 74 µs at 720p / 107 µs at 1080p.
 > - **Lighting-thread `Maintain::Wait` → render-thread `Poll`** — no
 >   lighting thread reads this tap; `CanvasTapPass::collect` polls
 >   (`PollType::Poll`, never `Wait`) on the render thread every frame via
 >   a 3-slot async ring, so the frame loop never stalls waiting on the
 >   GPU.
 > - **`Rgba8Unorm` blit → surface-matched sRGB target with master tone
->   and an N×N box filter** — the tap format now mirrors the surface
->   (`tap_format_for`), and the pass applies the project's master tone
->   (gamma/brightness/contrast) plus a box-filtered downsample, not a
->   plain blit.
+>   and a multi-pass reduce chain** — the tap format now mirrors the
+>   surface (`tap_format_for`), and the chain applies the project's master
+>   tone (gamma/brightness/contrast) in its final step on top of the
+>   downsample, not a plain blit. (The first design here was a single
+>   N×N-tap pass; it was latency-bound at ~1010 µs and was replaced in
+>   008-T1.11 — `taps_for` no longer exists.)
 >
 > The **sRGB-bytes-as-emitted rule below is kept**: the tap holds the
 > sRGB bytes that will actually reach the display, unconverted, exactly
