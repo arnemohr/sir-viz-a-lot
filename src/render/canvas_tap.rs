@@ -1,5 +1,5 @@
-//! 008-T1.3/T1.4 — the GPU half of the canvas-sample seam (spec 008 "GPU
-//! half"): a box-filtered, master-tone-mapped downsample of the shared
+//! 008-T1.3/T1.4/T1.11 — the GPU half of the canvas-sample seam (spec 008
+//! "GPU half"): a box-filtered, master-tone-mapped downsample of the shared
 //! post-warp, pre-gamma canvas (`warp_rt`) to the fixed 192×108 LED-tap
 //! thumbnail, read back to the CPU for [`crate::rig::tap::CanvasTap`].
 //!
@@ -12,6 +12,55 @@
 //! full-width 100-px strip) that per-fixture sampling in `src/rig/tap.rs`
 //! looks smooth. Also reusable later for the cue thumbnail and the Perform
 //! output feed (spec 008 follow-ups).
+//!
+//! ## The reduce chain (T1.11 — why this is not one pass)
+//!
+//! The original T1.3/T1.4 design was a single full-screen pass into the
+//! 192×108 target whose fragment shader ran an `N×N` loop of
+//! `textureSampleLevel` calls, `N = ceil(max(src_w/192, src_h/108))`. It is
+//! *correct* and it is *slow*: a 192×108 target is only ~20 k fragments, and
+//! each one issued 49–64 **dependent** texture fetches, so there were far
+//! too few threads in flight to hide texture latency. T1.8 measured it at
+//! p50 ≈ 1010 µs at 1280×720 and ≈ 1276 µs at 1920×1080, against a 150 µs
+//! budget. The pass was latency-bound, not throughput-bound; more taps per
+//! fragment was exactly the wrong shape.
+//!
+//! [`plan_chain`] replaces it with a chain of ~2× reduce steps, each with
+//! four *compile-time* bilinear taps ([`tap_offset`]) and no runtime loop
+//! bound:
+//!
+//! ```text
+//!   1920×1080 → 960×540 → 480×270 → 192×108   (2×, 2×, 2.5×)
+//!   1280×720  → 640×360 → 192×108             (2×, 3.33×)
+//!   192×108   → 192×108                       (single final pass)
+//! ```
+//!
+//! Every step but the last has hundreds of thousands of fragments — full
+//! occupancy — and the last one issues four fetches instead of sixty-four.
+//! Measured on an Apple M4 Max (`perf_canvas_tap_scaling_table`, p50 over
+//! 600 frames): 1280×720 1010 µs → **74 µs**, 1920×1080 1276 µs →
+//! **107 µs**, both inside the 150 µs budget.
+//!
+//! **Why the chain stops while the intermediate is still ≥ 2× the tap**
+//! (rather than halving all the way down to 240×135 and finishing with a
+//! 1.25× step): a bilinear tap always straddles two source texels, so a
+//! final step with a ratio below 2 pulls in a texel that belongs to the
+//! *neighbouring* destination texel, and a 240×135 intermediate is itself
+//! already misaligned with the source (1080/135 = 8, and the golden's
+//! feature edges sit at multiples of 20 source pixels → row 500 lands on
+//! intermediate row 62.5, straddling). Either one smears the hard colour
+//! edges `tests/golden/canvas_tap.png` pins. Keeping every reduce step at
+//! exactly 2× and leaving the final step a ratio in `[2, 4)` keeps every
+//! tap's two-texel footprint inside its destination texel's footprint, so
+//! the goldens come out byte-identical.
+//!
+//! Intermediates are linear [`INTERMEDIATE_FORMAT`] (`Rgba16Float`): an
+//! sRGB intermediate would decode/re-encode (and requantise) between every
+//! step. The master tone curve runs **only in the final step** — it is not
+//! distributive over an average, so applying it earlier would change the
+//! result. The chain is rebuilt from `src_size` in [`CanvasTapPass::new`]
+//! and [`CanvasTapPass::rebind`]; the tap texture and the readback ring
+//! survive a rebuild untouched.
 //!
 //! ## Producer contract
 //!
@@ -101,11 +150,9 @@ pub struct ToneParams {
 }
 
 impl ToneParams {
-    /// No-op tone: `pow(c, 1/1) * 1 + 0 == c`.
-    // 008-T1.6: genuinely test-only, like `RingState::{state, len}` — the
-    // unit tests, the headless goldens and T1.8's perf harness build it; the
-    // binary always renders with `master_of(project)`.
-    #[allow(dead_code)]
+    /// No-op tone: `pow(c, 1/1) * 1 + 0 == c`. Also what every *reduce*
+    /// step of the chain packs into its uniform — only the final step's
+    /// tone lanes are ever read (`fs_reduce` ignores them).
     pub const IDENTITY: Self = Self {
         gamma: 1.0,
         brightness: 0.0,
@@ -127,17 +174,22 @@ impl ToneParams {
 
     /// Packs the 32-byte `TapUniforms` layout used by `canvas_tap.wgsl`:
     /// `tone vec4(gamma, brightness, contrast, 0)` followed by
-    /// `dims vec4(TAP_WIDTH, TAP_HEIGHT, taps, 0)`, little-endian f32.
-    pub fn uniform_bytes(&self, taps: u32) -> [u8; 32] {
+    /// `off vec4(off_x, off_y, 0, 0)` — half the spacing between the shader's
+    /// four bilinear taps, in UV (see [`tap_offset`]). Little-endian f32.
+    pub fn uniform_bytes(&self, off: [f32; 2]) -> [u8; 32] {
         let mut b = [0u8; 32];
-        let tone = [self.gamma, self.brightness, self.contrast, 0.0f32];
-        for (i, f) in tone.iter().enumerate() {
+        let lanes = [
+            self.gamma,
+            self.brightness,
+            self.contrast,
+            0.0f32,
+            off[0],
+            off[1],
+            0.0f32,
+            0.0f32,
+        ];
+        for (i, f) in lanes.iter().enumerate() {
             b[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
-        }
-        let dims = [TAP_WIDTH as f32, TAP_HEIGHT as f32, taps as f32, 0.0f32];
-        for (i, f) in dims.iter().enumerate() {
-            let off = 16 + i * 4;
-            b[off..off + 4].copy_from_slice(&f.to_le_bytes());
         }
         b
     }
@@ -147,18 +199,88 @@ impl ToneParams {
 // Sizing / format helpers
 // ---------------------------------------------------------------------------
 
-/// How many taps-per-side the box filter should sample for a source of size
-/// `src` (width, height): `clamp(ceil(max(src_w/192, src_h/108)), 1, 8)`.
-/// `(0, 0)` (no surface yet) is treated as `1` rather than dividing by zero.
-pub fn taps_for(src: (u32, u32)) -> u32 {
-    let (w, h) = src;
-    if w == 0 || h == 0 {
-        return 1;
+/// Hard cap on the length of the reduce chain, final step included. Five
+/// halvings ahead of the final step covers 192×108 → 6144×3456 and then
+/// some; beyond that the chain simply stops halving and the final step
+/// takes a larger ratio (softer filtering, never a failure).
+pub const MAX_CHAIN_PASSES: usize = 6;
+
+/// Format of the chain's intermediate render targets: linear half-float, so
+/// nothing is sRGB-encoded (or requantised) between steps. Only the final
+/// step writes the sRGB-matched [`tap_format_for`] texture.
+pub const INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// The destination size of every step of the reduce chain for a source of
+/// size `src`, last entry always the 192×108 tap itself.
+///
+/// Each axis halves while the halved size would still be at least **twice**
+/// the tap's — never further. That leaves the final step a ratio in
+/// `[2, 4)`, which is what keeps the shader's bilinear taps (whose footprint
+/// is always two source texels wide) inside the destination texel they
+/// belong to; see the module doc for why a sub-2× final step smears hard
+/// edges. Axes are halved independently, so a very wide, short canvas still
+/// reduces on the axis that has room.
+///
+/// ```text
+/// (1920, 1080) → [(960, 540), (480, 270), (192, 108)]
+/// (1280,  720) → [(640, 360), (192, 108)]
+/// ( 192,  108) → [(192, 108)]
+/// (3840, 2160) → [(1920, 1080), (960, 540), (480, 270), (192, 108)]
+/// ```
+///
+/// `(0, 0)` (no surface yet) yields the single final step rather than
+/// dividing by zero.
+pub fn plan_chain(src: (u32, u32)) -> Vec<(u32, u32)> {
+    let (sw, sh) = src;
+    let mut plan = Vec::with_capacity(MAX_CHAIN_PASSES);
+    if sw == 0 || sh == 0 {
+        plan.push((TAP_WIDTH, TAP_HEIGHT));
+        return plan;
     }
-    let rx = w as f32 / TAP_WIDTH as f32;
-    let ry = h as f32 / TAP_HEIGHT as f32;
-    let n = rx.max(ry).ceil() as u32;
-    n.clamp(1, 8)
+
+    let mut cur = (sw.max(TAP_WIDTH), sh.max(TAP_HEIGHT));
+    while plan.len() + 1 < MAX_CHAIN_PASSES {
+        let next = (
+            if cur.0 / 2 >= 2 * TAP_WIDTH {
+                cur.0 / 2
+            } else {
+                cur.0
+            },
+            if cur.1 / 2 >= 2 * TAP_HEIGHT {
+                cur.1 / 2
+            } else {
+                cur.1
+            },
+        );
+        if next == cur {
+            break;
+        }
+        cur = next;
+        plan.push(cur);
+    }
+    plan.push((TAP_WIDTH, TAP_HEIGHT));
+    plan
+}
+
+/// Half the spacing between `canvas_tap.wgsl`'s four bilinear taps, in UV,
+/// for one reduce step `src` → `dst`.
+///
+/// `0.25 / dst` puts the four taps at source offsets `R/4` and `3R/4` inside
+/// the destination texel's `R = src/dst` pixel footprint: exactly on source
+/// texel centres at `R = 2` (an exact 2×2 box), exactly between them at
+/// `R = 4` (an exact 4×4 box), and contained to within half a texel in
+/// between. Below `R = 2` two distinct taps cannot both stay inside the
+/// footprint, so the offset collapses to `0` and the four fetches degenerate
+/// into one bilinear tap at the texel centre.
+pub fn tap_offset(src: (u32, u32), dst: (u32, u32)) -> [f32; 2] {
+    fn axis(s: u32, d: u32) -> f32 {
+        if d == 0 || s < 2 * d {
+            0.0
+        } else {
+            0.25 / d as f32
+        }
+    }
+    [axis(src.0, dst.0), axis(src.1, dst.1)]
 }
 
 /// The tap texture format tracks whether the surface is sRGB, so the bytes
@@ -376,6 +498,19 @@ impl RingState {
 /// them means the map callbacks have stopped arriving.
 const SKIP_WARN_FRAMES: u64 = 60;
 
+/// One link of the reduce chain: what to bind, and the 32-byte uniform that
+/// carries this step's tap offset (plus, for the final step, the tone).
+struct ChainStep {
+    bind_group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    /// Last bytes written to `uniform`; `None` until the first `record`, so
+    /// an all-zero packing is still written once rather than assumed stale.
+    last_uniform: Option<[u8; 32]>,
+    /// Half the tap spacing in UV for this step ([`tap_offset`]). Fixed for
+    /// the life of the chain — it depends only on the sizes.
+    off: [f32; 2],
+}
+
 /// The GPU half of the canvas tap: a `canvas_tap.wgsl` pass that renders
 /// the shared canvas into a [`TAP_WIDTH`]×[`TAP_HEIGHT`] box-filtered,
 /// master-tone-mapped texture, plus the [`SLOTS`]-deep asynchronous
@@ -397,20 +532,28 @@ const SKIP_WARN_FRAMES: u64 = 60;
 /// this frame if nothing is ready. Never panics: every failure path warns
 /// once and keeps handing out the previous tap.
 pub struct CanvasTapPass {
-    pipeline: wgpu::RenderPipeline,
+    /// `fs_reduce` into [`INTERMEDIATE_FORMAT`] — every step but the last.
+    reduce_pipeline: wgpu::RenderPipeline,
+    /// `fs_final` into the tap format — the last step, tone applied.
+    final_pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// 32-byte `TapUniforms`; rewritten only when the packed bytes change.
-    uniform: wgpu::Buffer,
-    last_uniform: [u8; 32],
     // 008-T1.6: read only by `format()` below — a `gpu-tests` consumer, so
     // the default-feature binary build sees no caller.
     #[allow(dead_code)]
     tap_format: wgpu::TextureFormat,
     tap_tex: wgpu::Texture,
     tap_view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
     src_size: (u32, u32),
+    /// [`plan_chain`] of `src_size`: the destination size of every step.
+    /// `plan.last()` is always `(TAP_WIDTH, TAP_HEIGHT)`.
+    plan: Vec<(u32, u32)>,
+    /// One `Rgba16Float` view per non-final step. A `wgpu::TextureView` owns
+    /// an `Arc<Texture>` (wgpu-core `TextureView::parent`), so the textures
+    /// stay alive without a second handle here.
+    intermediates: Vec<wgpu::TextureView>,
+    /// One per `plan` entry, in order.
+    steps: Vec<ChainStep>,
     /// [`SLOTS`] × [`TAP_BYTES`] `MAP_READ | COPY_DST` buffers, allocated
     /// once in [`new`](Self::new) and never resized (the tap resolution is
     /// fixed).
@@ -424,10 +567,10 @@ pub struct CanvasTapPass {
 }
 
 impl CanvasTapPass {
-    /// Builds the pipeline, the tap render target (format derived from
-    /// `surface_format` via [`tap_format_for`]) and the readback ring.
-    /// `src_view` is the shared canvas view (`warp_rt_view`); `src_size`
-    /// its pixel size, which only feeds [`taps_for`].
+    /// Builds the two pipelines, the tap render target (format derived from
+    /// `surface_format` via [`tap_format_for`]), the reduce chain and the
+    /// readback ring. `src_view` is the shared canvas view (`warp_rt_view`);
+    /// `src_size` its pixel size, which drives [`plan_chain`].
     pub fn new(
         device: &wgpu::Device,
         surface_format: wgpu::TextureFormat,
@@ -479,34 +622,42 @@ impl CanvasTapPass {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("canvas tap pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: tap_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipeline = |label: &str, entry: &str, format: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let reduce_pipeline = make_pipeline(
+            "canvas tap reduce pipeline",
+            "fs_reduce",
+            INTERMEDIATE_FORMAT,
+        );
+        let final_pipeline = make_pipeline("canvas tap final pipeline", "fs_final", tap_format);
 
-        // Linear + ClampToEdge: the box filter takes N×N *bilinear* taps
-        // inside each destination texel, and edge texels must not wrap.
+        // Linear + ClampToEdge: every step takes four *bilinear* taps inside
+        // each destination texel, and edge texels must not wrap.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("canvas tap sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -516,13 +667,6 @@ impl CanvasTapPass {
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
-        });
-
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("canvas tap uniforms"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
 
         let tap_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -543,8 +687,6 @@ impl CanvasTapPass {
         });
         let tap_view = tap_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let bind_group = Self::make_bind_group(device, &bgl, src_view, &sampler, &uniform);
-
         let buffers = (0..SLOTS)
             .map(|i| {
                 device.create_buffer(&wgpu::BufferDescriptor {
@@ -556,20 +698,18 @@ impl CanvasTapPass {
             })
             .collect();
 
-        Self {
-            pipeline,
+        let mut this = Self {
+            reduce_pipeline,
+            final_pipeline,
             bgl,
             sampler,
-            uniform,
-            // Sentinel: an all-zero packing is unreachable (`dims.x` is
-            // always `TAP_WIDTH as f32`), so the first `record` always
-            // writes the uniform.
-            last_uniform: [0u8; 32],
             tap_format,
             tap_tex,
             tap_view,
-            bind_group,
             src_size,
+            plan: Vec::new(),
+            intermediates: Vec::new(),
+            steps: Vec::new(),
             buffers,
             ring: RingState::new(SLOTS),
             latest: None,
@@ -577,7 +717,81 @@ impl CanvasTapPass {
             warned_map_failed: false,
             warned_poll_failed: false,
             skipped_frames: 0,
+        };
+        this.build_chain(device, src_size, src_view);
+        this
+    }
+
+    /// (Re)builds `plan`, `intermediates` and `steps` from `src_size`. The
+    /// tap texture, the readback buffers and the ring are *not* touched —
+    /// a resize mid-flight still completes and `seq` keeps advancing.
+    fn build_chain(
+        &mut self,
+        device: &wgpu::Device,
+        src_size: (u32, u32),
+        src_view: &wgpu::TextureView,
+    ) {
+        let plan = plan_chain(src_size);
+        debug_assert_eq!(plan.last().copied(), Some((TAP_WIDTH, TAP_HEIGHT)));
+
+        let intermediates: Vec<wgpu::TextureView> = plan[..plan.len() - 1]
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| {
+                device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some(&format!("canvas tap reduce {i} ({w}×{h})")),
+                        size: wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: INTERMEDIATE_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            })
+            .collect();
+
+        let mut steps = Vec::with_capacity(plan.len());
+        for (i, &dst) in plan.iter().enumerate() {
+            let step_src = if i == 0 { src_size } else { plan[i - 1] };
+            let input = if i == 0 {
+                src_view
+            } else {
+                &intermediates[i - 1]
+            };
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("canvas tap uniforms {i}")),
+                size: 32,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group =
+                Self::make_bind_group(device, &self.bgl, input, &self.sampler, &uniform);
+            steps.push(ChainStep {
+                bind_group,
+                uniform,
+                last_uniform: None,
+                off: tap_offset(step_src, dst),
+            });
         }
+
+        tracing::debug!(
+            src = ?src_size,
+            ?plan,
+            "canvas tap: reduce chain rebuilt"
+        );
+
+        self.src_size = src_size;
+        self.plan = plan;
+        self.intermediates = intermediates;
+        self.steps = steps;
     }
 
     fn make_bind_group(
@@ -608,19 +822,27 @@ impl CanvasTapPass {
     }
 
     /// Re-point the pass at a replaced canvas view (`resize_m5_gpu`, after
-    /// `warp_rt_view` is recreated). Rebuilds only the bind group and the
-    /// recorded source size — the tap texture, the ring and any in-flight
-    /// readback slots are deliberately left alone, so a resize mid-flight
-    /// still completes and `seq` keeps advancing.
+    /// `warp_rt_view` is recreated). Re-plans the reduce chain for the new
+    /// source size and rebuilds its intermediates and bind groups — the tap
+    /// texture, the ring and any in-flight readback slots are deliberately
+    /// left alone, so a resize mid-flight still completes and `seq` keeps
+    /// advancing.
     pub fn rebind(
         &mut self,
         device: &wgpu::Device,
         src_size: (u32, u32),
         src_view: &wgpu::TextureView,
     ) {
-        self.src_size = src_size;
-        self.bind_group =
-            Self::make_bind_group(device, &self.bgl, src_view, &self.sampler, &self.uniform);
+        self.build_chain(device, src_size, src_view);
+    }
+
+    /// The reduce chain's step sizes, last entry the tap itself
+    /// ([`plan_chain`] of the current source size).
+    // 008-T1.11: read by the headless/perf tests; the binary only reports it
+    // through the `build_chain` trace line.
+    #[allow(dead_code)]
+    pub fn chain(&self) -> &[(u32, u32)] {
+        &self.plan
     }
 
     /// Records the tap pass + the GPU→CPU copy into a free ring slot on
@@ -640,6 +862,10 @@ impl CanvasTapPass {
 
     /// [`record`](Self::record) with a timestamp-write attachment, for the
     /// `TIMESTAMP_QUERY`-gated perf harness (T1.8).
+    ///
+    /// The pair brackets the **whole** reduce chain: the beginning index goes
+    /// on the first step, the end index on the final one, so the measurement
+    /// stays comparable with the single-pass numbers T1.8 recorded.
     pub fn record_with_timestamps(
         &mut self,
         queue: &wgpu::Queue,
@@ -662,31 +888,80 @@ impl CanvasTapPass {
         };
         self.skipped_frames = 0;
 
-        let bytes = tone.uniform_bytes(taps_for(self.src_size));
-        if bytes != self.last_uniform {
-            queue.write_buffer(&self.uniform, 0, &bytes);
-            self.last_uniform = bytes;
+        // Only the final step reads the tone lanes; the reduce steps pack
+        // `IDENTITY` so their uniform is written once and then never again.
+        let last = self.steps.len() - 1;
+        for (i, step) in self.steps.iter_mut().enumerate() {
+            let step_tone = if i == last {
+                tone
+            } else {
+                ToneParams::IDENTITY
+            };
+            let bytes = step_tone.uniform_bytes(step.off);
+            if step.last_uniform != Some(bytes) {
+                queue.write_buffer(&step.uniform, 0, &bytes);
+                step.last_uniform = Some(bytes);
+            }
         }
 
-        {
+        let (ts_query_set, ts_begin, ts_end) = match &ts {
+            Some(t) => (
+                Some(t.query_set),
+                t.beginning_of_pass_write_index,
+                t.end_of_pass_write_index,
+            ),
+            None => (None, None, None),
+        };
+
+        for (i, step) in self.steps.iter().enumerate() {
+            let is_final = i == last;
+            let target = if is_final {
+                &self.tap_view
+            } else {
+                &self.intermediates[i]
+            };
+            // First step opens the bracket, final step closes it; a middle
+            // step gets no `timestamp_writes` at all (wgpu rejects a pair
+            // with both indices unset).
+            let begin = if i == 0 { ts_begin } else { None };
+            let end = if is_final { ts_end } else { None };
+            let step_ts = ts_query_set
+                .filter(|_| begin.is_some() || end.is_some())
+                .map(|query_set| wgpu::RenderPassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: begin,
+                    end_of_pass_write_index: end,
+                });
+
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("canvas tap pass"),
+                label: Some(if is_final {
+                    "canvas tap final pass"
+                } else {
+                    "canvas tap reduce pass"
+                }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.tap_view,
+                    view: target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
+                        // The quad covers the whole target, so `Clear` is
+                        // never a correctness requirement — it is simply
+                        // cheaper than `Load` on a tile-based GPU.
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: ts,
+                timestamp_writes: step_ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_pipeline(if is_final {
+                &self.final_pipeline
+            } else {
+                &self.reduce_pipeline
+            });
+            pass.set_bind_group(0, &step.bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
 
@@ -932,15 +1207,116 @@ mod tests {
         assert_eq!(ring.in_flight(), 1);
     }
 
-    // -- taps_for -----------------------------------------------------------
+    // -- plan_chain ---------------------------------------------------------
 
     #[test]
-    fn taps_for_ratio() {
-        assert_eq!(taps_for((1920, 1080)), 8);
-        assert_eq!(taps_for((1280, 720)), 7);
-        assert_eq!(taps_for((192, 108)), 1);
-        assert_eq!(taps_for((3840, 2160)), 8);
-        assert_eq!(taps_for((0, 0)), 1);
+    fn plan_chain_worked_examples() {
+        assert_eq!(
+            plan_chain((1920, 1080)),
+            vec![(960, 540), (480, 270), (192, 108)]
+        );
+        assert_eq!(plan_chain((1280, 720)), vec![(640, 360), (192, 108)]);
+        // A source already at tap size is a single final pass (ratio 1 →
+        // `tap_offset` collapses the four fetches to one bilinear tap).
+        assert_eq!(plan_chain((192, 108)), vec![(192, 108)]);
+        assert_eq!(tap_offset((192, 108), (192, 108)), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn plan_chain_4k_within_cap() {
+        let plan = plan_chain((3840, 2160));
+        assert_eq!(plan, vec![(1920, 1080), (960, 540), (480, 270), (192, 108)]);
+        assert!(plan.len() <= MAX_CHAIN_PASSES);
+        // Even an absurd source stays inside the cap.
+        assert!(plan_chain((16384, 16384)).len() <= MAX_CHAIN_PASSES);
+    }
+
+    #[test]
+    fn plan_chain_always_ends_at_the_tap_and_shrinks() {
+        for src in [
+            (0, 0),
+            (1, 1),
+            (192, 108),
+            (640, 360),
+            (1280, 720),
+            (1366, 768),
+            (1920, 1080),
+            (1920, 200),
+            (2560, 1440),
+            (3840, 2160),
+            (7680, 4320),
+        ] {
+            let plan = plan_chain(src);
+            assert_eq!(
+                plan.last().copied(),
+                Some((TAP_WIDTH, TAP_HEIGHT)),
+                "{src:?}: chain must end at the tap"
+            );
+            assert!(
+                !plan.is_empty() && plan.len() <= MAX_CHAIN_PASSES,
+                "{src:?}"
+            );
+            let mut prev = (src.0.max(TAP_WIDTH), src.1.max(TAP_HEIGHT));
+            for (i, &step) in plan.iter().enumerate() {
+                assert!(
+                    step.0 <= prev.0 && step.1 <= prev.1,
+                    "{src:?} step {i}: {step:?} must not grow from {prev:?}"
+                );
+                prev = step;
+            }
+        }
+    }
+
+    /// The invariant the golden depends on: every *reduce* step is an exact
+    /// 2× (so it stays aligned with the source grid), and the final step's
+    /// ratio never drops below 2 — below that a bilinear tap's two-texel
+    /// footprint reaches into the neighbouring destination texel and smears
+    /// hard edges. See the module doc.
+    #[test]
+    fn plan_chain_ratios_stay_at_or_above_two() {
+        for src in [
+            (640, 360),
+            (1280, 720),
+            (1366, 768),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ] {
+            let plan = plan_chain(src);
+            let mut prev = src;
+            for (i, &step) in plan.iter().enumerate() {
+                let (rx, ry) = (prev.0 as f32 / step.0 as f32, prev.1 as f32 / step.1 as f32);
+                assert!(rx >= 2.0 && ry >= 2.0, "{src:?} step {i}: ratio {rx}×{ry}");
+                if i + 1 < plan.len() {
+                    assert!(
+                        (rx - 2.0).abs() < 0.01 && (ry - 2.0).abs() < 0.01,
+                        "{src:?} reduce step {i} must be an exact 2×, got {rx}×{ry}"
+                    );
+                }
+                prev = step;
+            }
+        }
+    }
+
+    // -- tap_offset ---------------------------------------------------------
+
+    #[test]
+    fn tap_offset_quarter_texel_above_ratio_two() {
+        // R = 2: taps land exactly on source texel centres.
+        assert_eq!(
+            tap_offset((384, 216), (192, 108)),
+            [0.25 / 192.0, 0.25 / 108.0]
+        );
+        // R = 4: exactly between them.
+        assert_eq!(
+            tap_offset((768, 432), (192, 108)),
+            [0.25 / 192.0, 0.25 / 108.0]
+        );
+        // R < 2 on either axis collapses that axis to a single bilinear tap.
+        assert_eq!(tap_offset((240, 216), (192, 108)), [0.0, 0.25 / 108.0]);
+        assert_eq!(tap_offset((240, 135), (192, 108)), [0.0, 0.0]);
+        // Degenerate destination never divides by zero.
+        assert_eq!(tap_offset((1920, 1080), (0, 0)), [0.0, 0.0]);
     }
 
     // -- bytes_per_row --------------------------------------------------
@@ -993,16 +1369,16 @@ mod tests {
             brightness: 0.1,
             contrast: 1.5,
         };
-        let bytes = tone.uniform_bytes(4);
+        let bytes = tone.uniform_bytes([0.125, 0.25]);
 
         assert_eq!(&bytes[0..4], &2.2f32.to_le_bytes());
         assert_eq!(&bytes[4..8], &0.1f32.to_le_bytes());
         assert_eq!(&bytes[8..12], &1.5f32.to_le_bytes());
         assert_eq!(&bytes[12..16], &0.0f32.to_le_bytes());
 
-        assert_eq!(&bytes[16..20], &(TAP_WIDTH as f32).to_le_bytes());
-        assert_eq!(&bytes[20..24], &(TAP_HEIGHT as f32).to_le_bytes());
-        assert_eq!(&bytes[24..28], &4.0f32.to_le_bytes());
+        assert_eq!(&bytes[16..20], &0.125f32.to_le_bytes());
+        assert_eq!(&bytes[20..24], &0.25f32.to_le_bytes());
+        assert_eq!(&bytes[24..28], &0.0f32.to_le_bytes());
         assert_eq!(&bytes[28..32], &0.0f32.to_le_bytes());
     }
 

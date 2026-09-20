@@ -2674,38 +2674,39 @@ fn perf_syphon_publish_overhead_within_budget() {
 // 008-T1.8 — canvas tap GPU overhead (timestamp-query perf gate)
 // ---------------------------------------------------------------------------
 //
-// ## 008-T1.11 — measured shortfall against the spec's 150 µs budget
+// ## 008-T1.8 → T1.11 — the measurement, and what it bought
 //
 // The spec's back-of-envelope estimate ("N×N grid of textureSampleLevel...
-// ~1.3M reads at 1080p ≈ 20–40 µs") does not hold up against real hardware
-// measurement. With the query-set fix below (each frame gets its own pair
-// of timestamp slots) the numbers are clean, tight, and reproducible across
-// both debug and `--release` builds — this is not test noise. Scaling the
-// source resolution (which drives `taps_for`'s N×N box-filter loop count)
-// on an Apple M4 Max:
+// ~1.3M reads at 1080p ≈ 20–40 µs") did not hold up against real hardware.
+// With the query-set fix below (each frame gets its own pair of timestamp
+// slots) the numbers are clean, tight, and reproducible across both debug
+// and `--release` builds — this is not test noise. T1.8 measured the
+// original single-pass `N×N` shader (`N = taps_for(src)`) on an Apple M4
+// Max, and T1.11 re-measured the reduce chain that replaced it:
 //
-// | source (w×h) | N (taps/side) | measured p50 |
-// |---|---|---|
-// | 192×108  | 1 | ~32 µs   |
-// | 640×360  | 4 | ~173 µs  |
-// | 1280×720 | 7 | ~1010 µs |
-// | 1920×1080 (spec's own worked example) | 8 | ~1276 µs |
+// | source (w×h) | T1.8 single pass | T1.11 reduce chain | chain |
+// |---|---|---|---|
+// | 192×108  | ~32 µs   | ~35 µs  | 192×108 |
+// | 640×360  | ~173 µs  | ~43 µs  | 192×108 |
+// | 1280×720 | ~1010 µs | ~74 µs  | 640×360 → 192×108 |
+// | 1920×1080| ~1276 µs | ~107 µs | 960×540 → 480×270 → 192×108 |
 //
-// At N=8 the measured cost is ~32–64× the spec's estimate, and the jump
-// from N=4 to N=7/8 is super-linear in N² too — consistent with
-// `canvas_tap.wgsl`'s `fs_main` box-filter loop bound (`u.dims.z`) being a
-// runtime uniform rather than a compile-time constant, which prevents the
-// Metal shader compiler from unrolling/scheduling the N×N texture fetches.
-// Fixing that shader is out of scope here (it belongs to whoever owns
-// `canvas_tap.wgsl`/`canvas_tap.rs`) — tracked as follow-up **008-T1.11**
-// (multi-pass downsample, e.g. mip-chain or separable passes, to replace
-// the brute-force single-pass N×N loop).
+// The single-pass version was *latency*-bound, not throughput-bound: a
+// 192×108 target is only ~20 k fragments and each one issued 49–64
+// dependent texture fetches, so there were nowhere near enough threads in
+// flight to hide the fetch latency (and the runtime loop bound `u.dims.z`
+// blocked unrolling on top of that). `plan_chain` in
+// `src/render/canvas_tap.rs` replaces it with ~2× reduce steps of four
+// compile-time taps each — 13× faster at 720p, 12× at 1080p, both inside
+// the 150 µs budget. p99 at 1080p sits higher (~270 µs) because the chain's
+// first step shares the queue with whatever else the frame submitted; the
+// spec's gate is p50.
 //
-// Until T1.11 lands, `perf_canvas_tap_overhead` asserts only a loose sanity
-// ceiling (`CANVAS_TAP_P50_SANITY_CEILING_US`) so the gate still catches a
-// gross regression (e.g. a broken ring, an infinite loop, a 100× blowup)
-// while printing the real p50/p99 every run; `perf_canvas_tap_overhead_strict`
-// carries the spec's actual 150 µs target and is `#[ignore]`d until T1.11.
+// `perf_canvas_tap_overhead` keeps asserting the loose
+// `CANVAS_TAP_P50_SANITY_CEILING_US` so a gross regression still fails on a
+// slower adapter than this one; `perf_canvas_tap_overhead_strict` asserts
+// the spec's real 150 µs target; `perf_canvas_tap_scaling_table` (ignored,
+// reporting only) reprints the right-hand columns above.
 
 /// Frames driven through the tap for the GPU-timestamp distribution (spec
 /// 008 §Verification "perf": "600 frames at 1280×720").
@@ -2716,14 +2717,14 @@ const CANVAS_TAP_FRAME_COUNT: usize = 600;
 const CANVAS_TAP_FALLBACK_FRAME_COUNT: usize = 200;
 
 /// Spec 008's actual acceptance target: p50 GPU time for the canvas tap
-/// pass, in microseconds. Asserted by `perf_canvas_tap_overhead_strict`
-/// (currently `#[ignore]`d — see the 008-T1.11 note above).
+/// chain, in microseconds. Asserted by `perf_canvas_tap_overhead_strict`.
 const CANVAS_TAP_P50_BUDGET_US: f64 = 150.0;
 
-/// Loose sanity ceiling asserted by `perf_canvas_tap_overhead` until
-/// 008-T1.11 lands: ~4× the worst measurement recorded above (1920×1080,
-/// ~1276 µs), so the gate still catches a gross regression without
-/// re-failing on the already-known, already-tracked shortfall.
+/// Loose sanity ceiling asserted by `perf_canvas_tap_overhead`: deliberately
+/// far above the 150 µs budget so the gate catches a gross regression (a
+/// wedged ring, a chain that stopped reducing, a 100× blowup) without
+/// failing on a slower adapter than the M4 Max the budget was calibrated
+/// on. `perf_canvas_tap_overhead_strict` is the real gate.
 const CANVAS_TAP_P50_SANITY_CEILING_US: f64 = 5000.0;
 
 /// Horizontal RGB gradient source for the tap (mirrors
@@ -2845,14 +2846,16 @@ fn canvas_tap_wallclock_fallback(
 }
 
 /// Drives `CanvasTapPass::record_with_timestamps` for `CANVAS_TAP_FRAME_COUNT`
-/// frames at 1280×720 and returns the sorted per-frame GPU µs samples (spec
-/// 008 §Verification "perf"). `None` when there's no usable GPU adapter, or
-/// when `TIMESTAMP_QUERY` is unsupported — in the latter case this prints
-/// the required skip line and runs the informational wall-clock fallback
-/// itself, so both `perf_canvas_tap_overhead*` tests share one skip path.
-/// `test_name` only labels the skip/print lines so output stays readable
-/// when either caller fires.
-fn measure_canvas_tap_gpu_us(test_name: &str) -> Option<Vec<f64>> {
+/// frames over a `src`-sized canvas and returns the sorted per-frame GPU µs
+/// samples (spec 008 §Verification "perf" pins `(OUT_W, OUT_H)` = 1280×720;
+/// 008-T1.11's `perf_canvas_tap_scaling_table` sweeps the rest). `None` when
+/// there's no usable GPU adapter, or when `TIMESTAMP_QUERY` is unsupported —
+/// in the latter case this prints the required skip line and runs the
+/// informational wall-clock fallback itself, so both
+/// `perf_canvas_tap_overhead*` tests share one skip path. `test_name` only
+/// labels the skip/print lines so output stays readable when either caller
+/// fires.
+fn measure_canvas_tap_gpu_us(test_name: &str, src: (u32, u32)) -> Option<Vec<f64>> {
     use rmap::render::canvas_tap::{CanvasTapPass, ToneParams};
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -2893,10 +2896,15 @@ fn measure_canvas_tap_gpu_us(test_name: &str) -> Option<Vec<f64>> {
             }
         };
 
-    let src_data = make_canvas_tap_gradient(OUT_W, OUT_H);
+    let (src_w, src_h) = src;
+    let src_data = make_canvas_tap_gradient(src_w, src_h);
     let (_src_tex, src_view) =
-        upload_canvas_tap_source(&device, &queue, OUT_W, OUT_H, FORMAT, &src_data);
-    let mut pass = CanvasTapPass::new(&device, FORMAT, (OUT_W, OUT_H), &src_view);
+        upload_canvas_tap_source(&device, &queue, src_w, src_h, FORMAT, &src_data);
+    let mut pass = CanvasTapPass::new(&device, FORMAT, src, &src_view);
+    println!(
+        "canvas tap source {src_w}×{src_h} → reduce chain {:?}",
+        pass.chain()
+    );
 
     if !has_timestamps {
         println!("skipped: TIMESTAMP_QUERY unsupported on this adapter");
@@ -3021,7 +3029,8 @@ fn measure_canvas_tap_gpu_us(test_name: &str) -> Option<Vec<f64>> {
     let cpu_p50 = percentile(&record_collect_us, 50.0);
 
     println!(
-        "canvas tap GPU: p50 {p50:.1} µs, p99 {p99:.1} µs, frames {CANVAS_TAP_FRAME_COUNT}, taps {}",
+        "canvas tap GPU ({src_w}×{src_h}): p50 {p50:.1} µs, p99 {p99:.1} µs, \
+         frames {CANVAS_TAP_FRAME_COUNT}, taps {}",
         gpu_us.len()
     );
     println!(
@@ -3032,16 +3041,16 @@ fn measure_canvas_tap_gpu_us(test_name: &str) -> Option<Vec<f64>> {
 }
 
 /// 008-T1.8 — GPU-side overhead of `CanvasTapPass::record`, gated on
-/// `TIMESTAMP_QUERY` support. Asserts only a loose sanity ceiling
-/// (`CANVAS_TAP_P50_SANITY_CEILING_US`) pending **008-T1.11** (a multi-pass
-/// downsample to replace the brute-force single-pass N×N box filter) — see
-/// the doc comment above this section for the measured shortfall against
-/// the spec's real 150 µs target, which `perf_canvas_tap_overhead_strict`
-/// asserts once that lands. The real p50/p99 print every run regardless.
+/// `TIMESTAMP_QUERY` support. Asserts the loose sanity ceiling
+/// (`CANVAS_TAP_P50_SANITY_CEILING_US`) so a gross regression — a wedged
+/// ring, a chain that stopped reducing, a 100× blowup — still fails even on
+/// a slower adapter than the one the budget was calibrated on.
+/// `perf_canvas_tap_overhead_strict` carries the spec's real 150 µs target.
+/// The real p50/p99 print every run regardless.
 #[cfg(feature = "gpu-tests")]
 #[test]
 fn perf_canvas_tap_overhead() {
-    let Some(gpu_us) = measure_canvas_tap_gpu_us("perf_canvas_tap_overhead") else {
+    let Some(gpu_us) = measure_canvas_tap_gpu_us("perf_canvas_tap_overhead", (OUT_W, OUT_H)) else {
         return;
     };
     let p50 = percentile(&gpu_us, 50.0);
@@ -3053,14 +3062,14 @@ fn perf_canvas_tap_overhead() {
 }
 
 /// 008-T1.8/T1.11 — same measurement as `perf_canvas_tap_overhead`, but
-/// asserts the spec's actual 150 µs budget. `#[ignore]`d because it
-/// currently fails by ~7× on measured hardware (see the doc comment above
-/// this section) — un-ignore once 008-T1.11 lands.
+/// asserts the spec's actual 150 µs budget. Un-ignored by 008-T1.11 (the
+/// multi-pass reduce chain); see the doc comment above this section for the
+/// before/after table.
 #[cfg(feature = "gpu-tests")]
 #[test]
-#[ignore = "un-ignore in 008-T1.11 (multi-pass downsample)"]
 fn perf_canvas_tap_overhead_strict() {
-    let Some(gpu_us) = measure_canvas_tap_gpu_us("perf_canvas_tap_overhead_strict") else {
+    let Some(gpu_us) = measure_canvas_tap_gpu_us("perf_canvas_tap_overhead_strict", (OUT_W, OUT_H))
+    else {
         return;
     };
     let p50 = percentile(&gpu_us, 50.0);
@@ -3068,6 +3077,48 @@ fn perf_canvas_tap_overhead_strict() {
         p50 < CANVAS_TAP_P50_BUDGET_US,
         "canvas tap GPU p50 = {p50:.1} µs ≥ {CANVAS_TAP_P50_BUDGET_US} µs budget"
     );
+}
+
+/// 008-T1.11 — the scaling table: reduce chain + p50/p99 for a spread of
+/// canvas sizes. Reporting only (it asserts nothing but "the ring yielded
+/// samples"), `#[ignore]`d so `make test-gpu` doesn't pay for four 600-frame
+/// sweeps; `perf_canvas_tap_overhead_strict` is the gate. Run with:
+///
+/// ```text
+/// cargo nextest run --features gpu-tests --run-ignored all \
+///   -E 'test(/perf_canvas_tap_scaling_table/)' -- --nocapture
+/// ```
+#[cfg(feature = "gpu-tests")]
+#[test]
+#[ignore = "reporting only — prints the 008-T1.11 scaling table"]
+fn perf_canvas_tap_scaling_table() {
+    let mut rows = Vec::new();
+    for src in [(192u32, 108u32), (640, 360), (1280, 720), (1920, 1080)] {
+        let chain = rmap::render::canvas_tap::plan_chain(src);
+        let Some(gpu_us) = measure_canvas_tap_gpu_us("perf_canvas_tap_scaling_table", src) else {
+            return;
+        };
+        rows.push((
+            src,
+            chain,
+            percentile(&gpu_us, 50.0),
+            percentile(&gpu_us, 99.0),
+        ));
+    }
+
+    println!("\n| source (w×h) | reduce chain | p50 | p99 |");
+    println!("|---|---|---|---|");
+    for (src, chain, p50, p99) in rows {
+        let chain = chain
+            .iter()
+            .map(|(w, h)| format!("{w}×{h}"))
+            .collect::<Vec<_>>()
+            .join(" → ");
+        println!(
+            "| {}×{} | {chain} | {p50:.0} µs | {p99:.0} µs |",
+            src.0, src.1
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
