@@ -30,11 +30,11 @@ below is sized for a single PR.
 - [x] P5.3.6 2585ba7 — DMX-frame builder (`build_universe_frame`)
 
 ### W4 — Colour-from-pixel sampling (partial)
-- [ ] P5.4.1 — Lighting-tap texture + downsample render pass (64×36 `LightingTapPass`) — DEFERRED: requires GPU render graph wiring (W4.1 spec); no GPU in CI
-- [ ] P5.4.2 — Staging buffer + readback in lighting thread — DEFERRED: depends on P5.4.1
-- [x] P5.4.3 ce57cb0 — `LightingTapBuffer` + `sample_and_convert` (pure CPU; wired when tap lands)
+- [ ] P5.4.1 — Lighting-tap texture + downsample render pass (64×36 `LightingTapPass`) — SUPERSEDED (2026-09-20, spec 008): `src/render/canvas_tap.rs`'s `CanvasTapPass` ships this instead — 192×108, master-tone-mapped, render-thread; see the tasks doc `specs/008-canvas-sample-tasks.md`
+- [ ] P5.4.2 — Staging buffer + readback in lighting thread — SUPERSEDED (2026-09-20, spec 008): no lighting thread involved — `CanvasTapPass::collect` polls on the render thread (`PollType::Poll`, never `Wait`) via a 3-slot async ring
+- [x] P5.4.3 ce57cb0 — `LightingTapBuffer` + `sample_and_convert` (pure CPU; wired when tap lands) — the tap it was waiting for never lands: `LightingTapBuffer` in `src/lighting/color.rs` is dead code behind `feature = "lighting"`, superseded by `src/rig/tap.rs`'s `sample_fixture`
 - [x] P5.4.4 ce57cb0 — Per-fixture sample budget enforcement (max 256)
-- [ ] P5.4.5 — Lighting thread sampling + DMX-frame send loop — BLOCKED on P5.4.1/P5.4.2
+- [ ] P5.4.5 — Lighting thread sampling + DMX-frame send loop — SUPERSEDED (2026-09-20, spec 008): `RigRuntime::tick(.., tap)` samples `CanvasSample` fixtures directly on the render thread each tick; no lighting-thread send loop exists for this path
 
 ### W5 — Subscriber list for Blackout / Go-live fan-out (complete)
 - [x] P5.5.1 4a989b5 — `LightSubscriber` trait + `SubscriberList` in `EditingState`
@@ -77,9 +77,16 @@ below is sized for a single PR.
 - P5.4.1 — GPU render graph (`LightingTapPass`): requires wgpu device + render graph
   integration in a dev environment with GPU hardware. No GPU available in CI; deferred
   to a follow-up when GPU tests can run. The CPU sampling path (P5.4.3/P5.4.4) is
-  ready and will connect when P5.4.1 lands.
-- P5.4.2 — Staging buffer + async readback: blocked on P5.4.1.
+  ready and will connect when P5.4.1 lands. **Superseded (2026-09-20, spec 008)** —
+  `src/render/canvas_tap.rs`'s `CanvasTapPass`: 192×108 (not 64×36), tone-mapped,
+  render-thread async ring (no lighting thread), see `specs/008-canvas-sample.md`.
+- P5.4.2 — Staging buffer + async readback: blocked on P5.4.1. **Superseded** —
+  same `CanvasTapPass`; readback is a render-thread `Poll` (never `Wait`), not a
+  lighting-thread `Maintain::Wait`.
 - P5.4.5 — Full lighting thread sampling loop: blocked on P5.4.1/P5.4.2.
+  **Superseded** — `RigRuntime::tick(.., tap)` samples `CanvasSample` fixtures
+  directly; `LightingTapBuffer` in `src/lighting/color.rs` (P5.4.3) is dead code
+  behind `feature = "lighting"`, never wired to this path.
 
 ---
 
@@ -421,6 +428,11 @@ before touching the render graph.
 `tests/golden/lighting_tap_*`; `UPDATE_GOLDEN=1` records the baseline;
 `--features gpu-tests` passes; `make ci` passes.
 
+**Superseded (2026-09-20, spec 008):** `src/render/canvas_tap.rs`'s
+`CanvasTapPass` — 192×108, box-filtered, master-tone-mapped, on the render
+thread, no lighting-thread involvement. Not ticked done here; see
+`specs/008-canvas-sample.md` and `specs/008-canvas-sample-tasks.md`.
+
 ### P5.4.2 — Staging buffer + readback in lighting thread
 **Source:** `004-phase-5-color-space-decision.md` (W4.2 note: poll on
 lighting thread, not render thread)
@@ -438,6 +450,11 @@ buffer, extracts `[u8; 9216]`, then unmaps. Render thread never calls
 **Acceptance:** Integration test: render a solid-red frame; verify
 readback buffer contains non-zero R values in the expected positions;
 lighting thread receives and maps cleanly; `make ci` passes.
+
+**Superseded (2026-09-20, spec 008):** no lighting thread involved —
+`CanvasTapPass::collect` polls on the render thread
+(`device.poll(PollType::Poll)`, never `Maintain::Wait`) via a 3-slot
+async readback ring. Not ticked done here.
 
 ### P5.4.3 — `LightingTapBuffer` + `sample_and_convert`
 **Source:** `004-phase-5-color-space-decision.md` (Conversion API)
@@ -487,6 +504,13 @@ and sent on the channel (not locked behind a mutex on the render thread).
 **Acceptance:** Integration test with `NullTransport` and a known-colour
 tap buffer: verify correct DMX bytes in the captured output; `make ci`
 passes.
+
+**Superseded (2026-09-20, spec 008):** `RigRuntime::tick(.., tap)`
+samples `CanvasSample` fixtures directly on the render thread each tick
+(`src/rig/tap.rs::sample_fixture`) — no lighting-thread send loop for
+this path. `LightingTapBuffer` (P5.4.3, `src/lighting/color.rs`) is dead
+code behind `feature = "lighting"`: nothing calls `sample_and_convert`
+against it any more. Not ticked done here.
 
 ---
 
