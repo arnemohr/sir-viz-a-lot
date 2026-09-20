@@ -2720,12 +2720,15 @@ const CANVAS_TAP_FALLBACK_FRAME_COUNT: usize = 200;
 /// chain, in microseconds. Asserted by `perf_canvas_tap_overhead_strict`.
 const CANVAS_TAP_P50_BUDGET_US: f64 = 150.0;
 
-/// Loose sanity ceiling asserted by `perf_canvas_tap_overhead`: deliberately
-/// far above the 150 µs budget so the gate catches a gross regression (a
-/// wedged ring, a chain that stopped reducing, a 100× blowup) without
-/// failing on a slower adapter than the M4 Max the budget was calibrated
-/// on. `perf_canvas_tap_overhead_strict` is the real gate.
-const CANVAS_TAP_P50_SANITY_CEILING_US: f64 = 5000.0;
+/// Loose sanity ceiling asserted by `perf_canvas_tap_overhead`: above the
+/// 150 µs budget so the gate catches a regression (a wedged ring, a chain
+/// that stopped reducing, a return to the single-pass N×N loop at ~1010 µs)
+/// without failing on a slower adapter than the M4 Max the budget was
+/// calibrated on. 008-T1.10 tightened it 5000 → 500 once T1.11 landed the
+/// reduce chain at 74 µs (≈ 6.7× headroom left, and still 2× under the
+/// slowest single-pass measurement). `perf_canvas_tap_overhead_strict` is
+/// the real gate.
+const CANVAS_TAP_P50_SANITY_CEILING_US: f64 = 500.0;
 
 /// Horizontal RGB gradient source for the tap (mirrors
 /// `tests/headless_gpu.rs::make_gradient`; duplicated here per this file's
