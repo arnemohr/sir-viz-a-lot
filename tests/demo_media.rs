@@ -131,3 +131,110 @@ fn resave_demos_at_current_schema() {
         );
     }
 }
+
+/// 008-T1.10 — the spec-008 §Verification migration bullet, end to end on a
+/// *real* project file rather than a hand-built minimal blob: "a v14 project
+/// containing a `"CanvasSample"` fixture **and** a cue saved with it loads,
+/// recalls the cue, and re-saves as v15".
+///
+/// The unit tests in `src/project/migrate.rs`
+/// (`migrate_v14_to_v15_rewrites_string_canvas_sample`,
+/// `..._walks_cue_snapshots`) pin the JSON rewrite and the `restore_scene`
+/// contract on synthetic values. This one takes the shipped `led-wall` demo,
+/// winds it back to the v14 wire form (Strip A's content demoted to the bare
+/// string `"CanvasSample"`, a cue added whose snapshot is that same project
+/// JSON), writes it to disk, and drives the whole operator path:
+/// `Project::load` → typed content → cue recall → `save` → reload at v15.
+/// Catches anything the synthetic fixtures leave out — an audit that rejects
+/// the migrated project, a `restore_scene` that trips over the demo's real
+/// layer set, a save that writes the old version number.
+#[test]
+fn v14_canvas_sample_project_with_a_cue_loads_recalls_and_resaves_at_v15() {
+    // ── build the v14 file from the shipped demo ────────────────────────
+    let source = demos_dir().join("led-wall.rmap.json");
+    let text = std::fs::read_to_string(&source).expect("read led-wall demo");
+    let mut value: serde_json::Value = serde_json::from_str(&text).expect("parse led-wall demo");
+
+    value["schema_version"] = serde_json::json!(14);
+    // Strip A (`id: 1`) goes back to the v14 bare-string form.
+    value["rig"]["fixtures"][0]["content"] = serde_json::json!("CanvasSample");
+    assert_eq!(
+        value["rig"]["fixtures"][0]["name"], "Strip A — bottom",
+        "fixture 0 is expected to be Strip A; the demo changed shape"
+    );
+
+    // A cue whose snapshot is the whole v14 project — the case that made the
+    // migration walk `cues[*].snapshot`, since `restore_scene` never calls
+    // `migrate()`.
+    let snapshot = value.clone();
+    value["cues"] = serde_json::json!([{ "name": "cue-1", "snapshot": snapshot }]);
+
+    let dir = std::env::temp_dir().join(format!("rmap_008_t1_10_migration_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("v14-canvas-sample.rmap.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&value).expect("serialize v14 fixture"),
+    )
+    .expect("write v14 fixture");
+
+    // ── 1. it loads ─────────────────────────────────────────────────────
+    let mut project = Project::load(&path).expect("v14 CanvasSample project must load");
+    assert_eq!(project.schema_version, CURRENT_SCHEMA_VERSION);
+
+    // ── 2. the fixture is the typed object form with empty params ───────
+    assert_eq!(
+        project.rig.fixtures[0].content,
+        rmap::rig::schema::FixtureContent::CanvasSample {
+            params: std::collections::HashMap::new()
+        },
+        "Strip A's bare-string content must migrate to CanvasSample {{ params: {{}} }}"
+    );
+
+    // ── 3. no critical audit findings (same bar as the bundled demos) ───
+    let env = AuditEnv {
+        monitor_count: 1,
+        live_monitor_uuids: Vec::new(),
+    };
+    let findings = ProjectAudit::run_with_path(&project, &env, Some(&path));
+    let critical: Vec<_> = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Critical)
+        .collect();
+    assert!(
+        critical.is_empty(),
+        "migrated v14 CanvasSample project has critical audit findings: {critical:#?}"
+    );
+
+    // ── 4. the cue recalls ──────────────────────────────────────────────
+    assert_eq!(project.cues.len(), 1, "the v14 cue must survive migration");
+    let snapshot = project.cues[0].snapshot.clone();
+    rmap::project::restore_scene(&mut project, &snapshot)
+        .expect("restore_scene on the migrated cue snapshot must succeed");
+    assert_eq!(
+        project.rig.fixtures[0].content,
+        rmap::rig::schema::FixtureContent::CanvasSample {
+            params: std::collections::HashMap::new()
+        },
+        "the recalled cue's nested fixture content must also be the object form"
+    );
+
+    // ── 5. re-save says v15 ─────────────────────────────────────────────
+    let out = dir.join("resaved.rmap.json");
+    project.save(&out).expect("re-save migrated project");
+    let resaved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).expect("read re-saved project"))
+            .expect("parse re-saved project");
+    assert_eq!(
+        resaved["schema_version"],
+        serde_json::json!(CURRENT_SCHEMA_VERSION),
+        "re-save must write the current schema version"
+    );
+    assert_eq!(
+        resaved["rig"]["fixtures"][0]["content"],
+        serde_json::json!({ "CanvasSample": { "params": {} } }),
+        "re-save must write the object form, not the v14 bare string"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

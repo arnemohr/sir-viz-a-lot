@@ -312,8 +312,9 @@ pub fn restore(project: &mut Project, snap: &serde_json::Value) -> Result<(), se
     Ok(())
 }
 
-/// Restore a *scene* snapshot — same as [`restore`] except `project.cues`
-/// and `project.crossfade_duration_s` are preserved.
+/// Restore a *scene* snapshot — same as [`restore`] except `project.cues`,
+/// `project.crossfade_duration_s` and `project.schema_version` are
+/// preserved.
 ///
 /// Why: [`snapshot`] captures the full Project including the scenes vec
 /// and the live crossfade-duration setting. A naïve `restore` therefore
@@ -327,12 +328,23 @@ pub fn restore(project: &mut Project, snap: &serde_json::Value) -> Result<(), se
 /// control (the operator's chosen fade time) rather than scene-level
 /// state — restoring it from a snapshot taken before the operator
 /// adjusted the slider would surprise them mid-show.
+///
+/// `schema_version` is preserved (008-T1.10) because it describes the
+/// *file*, not the scene. A cue snapshot is a whole-project JSON blob
+/// frozen at the version it was saved at, and `restore_scene` never runs
+/// it through [`migrate`](crate::project::migrate::migrate) (see
+/// `src/project/CLAUDE.md`). Without this, recalling a cue saved by an
+/// older build silently rewound `project.schema_version` to that build's
+/// number, and the operator's next save wrote a file stamped with the old
+/// version while holding current-shaped content — re-running migration
+/// steps that had already been applied on the next load.
 pub fn restore_scene(
     project: &mut Project,
     snap: &serde_json::Value,
 ) -> Result<(), serde_json::Error> {
     let saved_scenes = std::mem::take(&mut project.cues);
     let saved_crossfade = project.crossfade_duration_s;
+    let saved_schema_version = project.schema_version;
 
     // Operator UX rule: layers added AFTER a cue was saved persist across
     // recall of that cue. Otherwise the operator's mental model — cues are
@@ -362,6 +374,7 @@ pub fn restore_scene(
         Ok(()) => {
             project.cues = saved_scenes;
             project.crossfade_duration_s = saved_crossfade;
+            project.schema_version = saved_schema_version;
             // Append post-save additions at the end of the restored layer
             // order. Operator can reorder via the left-rail arrows if the
             // default position isn't right.
@@ -375,6 +388,7 @@ pub fn restore_scene(
             project.layers.extend(preserved_layers);
             project.cues = saved_scenes;
             project.crossfade_duration_s = saved_crossfade;
+            project.schema_version = saved_schema_version;
             Err(e)
         }
     }
@@ -1004,6 +1018,29 @@ mod tests {
         );
         assert_eq!(p.cues[0].name, "alpha");
         assert_eq!(p.cues[1].name, "beta");
+    }
+
+    /// 008-T1.10 — `restore_scene` must not let an old cue snapshot rewind
+    /// `schema_version`. A cue snapshot is a whole-project blob frozen at
+    /// whatever version it was saved at, and `restore_scene` never migrates
+    /// it; before this guard, recalling a cue from a migrated file reverted
+    /// the live project to the file's *old* version number, and the next
+    /// save stamped that number onto current-shaped content.
+    #[test]
+    fn restore_scene_preserves_schema_version() {
+        let mut p = Project::default();
+        // A snapshot that claims an older schema version — the shape a cue
+        // saved by a pre-migration build has on disk after `migrate` has
+        // rewritten its *contents* but not its version stamp.
+        let mut stale = snapshot(&p);
+        stale["schema_version"] = serde_json::json!(14);
+
+        restore_scene(&mut p, &stale).expect("restore_scene");
+        assert_eq!(
+            p.schema_version,
+            crate::project::schema::CURRENT_SCHEMA_VERSION,
+            "restore_scene rewound schema_version to the cue snapshot's stamp",
+        );
     }
 
     /// `restore_scene` should also leave the live crossfade-duration
