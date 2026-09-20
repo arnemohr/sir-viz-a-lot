@@ -34,6 +34,7 @@
 //! `pollster::block_on` is used internally so callers stay synchronous; the
 //! spec forbids tokio.
 
+pub mod canvas_tap;
 pub mod compositor;
 pub mod edge_blend;
 pub mod fx_compute;

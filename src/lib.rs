@@ -36,6 +36,7 @@ pub mod transport;
 /// loading the full `render/mod.rs`. Both module trees compile the
 /// same underlying `.rs` files; the binary just gets more of them.
 pub mod render {
+    pub mod canvas_tap;
     pub mod fx_compute;
     pub mod fx_fluid;
     pub mod fx_presets;
