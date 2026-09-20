@@ -156,6 +156,10 @@ mod wire {
     use artnet_protocol::ArtCommand;
     use rmap::rig::runtime::{RigArtNet, RigRuntime};
 
+    use rmap::rig::color::Rgb;
+    use rmap::rig::schema::FixtureContent;
+    use rmap::rig::tap::CanvasTap;
+
     use super::{input, white_strip_rig};
 
     /// Receive Art-Net packets until one satisfies `pred`, or `timeout`
@@ -239,6 +243,55 @@ mod wire {
         })
         .expect("expected an all-zero Art-Net frame after blackout");
         assert!(dark.iter().take(72).all(|b| *b == 0));
+    }
+
+    /// 008-T1.10 — spec 008 §Verification: "with a `127.0.0.1` dest the
+    /// Art-Net bytes follow". `rig_blackout_zeroes_canvas_sampled_pixels`
+    /// (above) proves the tap reaches the *packed* frame; this one proves
+    /// the packed frame reaches the wire when the content is
+    /// `CanvasSample` rather than a `StripEffect`. Distinguishing colour
+    /// (not white) so the assertion also pins the `Rgb` order the packer
+    /// emits, and the pixels are sampled from a solid tap, so every LED on
+    /// the strip carries it.
+    #[test]
+    fn rig_artnet_sends_canvas_sampled_colour() {
+        let listener = UdpSocket::bind("127.0.0.1:0").expect("bind listener");
+        listener
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("set_read_timeout");
+        let addr: SocketAddr = listener.local_addr().expect("local_addr");
+
+        let mut rig = white_strip_rig(Some(addr.to_string()), 200);
+        rig.fixtures[0].content = FixtureContent::CanvasSample {
+            params: Default::default(),
+        };
+        // A solid tap: every sample point, inside the frame or clamped to
+        // its edge, returns the same colour.
+        let tap = CanvasTap::solid(64, 64, Rgb(200, 40, 90));
+
+        let mut rt = RigRuntime::new();
+        let mut net = RigArtNet::new();
+        for i in 0..8 {
+            let frame = rt.tick(&rig, &input(i as f32 * 0.005), Some(&tap));
+            net.send(&rig, &frame.report.frames);
+            std::thread::sleep(Duration::from_millis(6));
+        }
+
+        let lit = recv_until(&listener, Duration::from_secs(2), |d| {
+            d[0..3] == [200, 40, 90]
+        })
+        .expect("expected the canvas-sampled colour on the wire");
+        // 24 px × 3 channels: the whole strip carries it, not just pixel 0.
+        assert!(
+            lit[0..72].chunks_exact(3).all(|px| px == [200u8, 40, 90]),
+            "every pixel of a CanvasSample strip over a solid tap must carry \
+             the tap colour; got {:?}",
+            &lit[0..12]
+        );
+        assert!(
+            net.active(),
+            "canvas-sampled rig traffic registers activity"
+        );
     }
 
     /// A universe with no `artnet_dest` never opens a socket — the rig is a
