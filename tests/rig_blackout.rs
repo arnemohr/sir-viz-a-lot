@@ -71,13 +71,13 @@ fn rig_blackout_zeroes_packed_frames() {
     let rig = white_strip_rig(None, 44);
     let mut rt = RigRuntime::new();
 
-    let frame = rt.tick(&rig, &input(0.0));
+    let frame = rt.tick(&rig, &input(0.0), None);
     assert_eq!(frame.report.frames.len(), 1);
     assert_eq!(&frame.report.frames[0].data[0..3], &[255, 255, 255]);
     assert!(frame.fixtures[0].colors.iter().all(|c| *c != Rgb(0, 0, 0)));
 
     rt.set_blackout(true);
-    let frame = rt.tick(&rig, &input(0.1));
+    let frame = rt.tick(&rig, &input(0.1), None);
     assert!(
         frame
             .report
@@ -92,7 +92,7 @@ fn rig_blackout_zeroes_packed_frames() {
     );
 
     rt.set_blackout(false);
-    let frame = rt.tick(&rig, &input(0.2));
+    let frame = rt.tick(&rig, &input(0.2), None);
     assert_eq!(&frame.report.frames[0].data[0..3], &[255, 255, 255]);
 }
 
@@ -148,7 +148,7 @@ mod wire {
 
         // Drive a few frames of white, as the render loop would.
         for i in 0..8 {
-            let frame = rt.tick(&rig, &input(i as f32 * 0.005));
+            let frame = rt.tick(&rig, &input(i as f32 * 0.005), None);
             net.send(&rig, &frame.report.frames);
             std::thread::sleep(Duration::from_millis(6));
         }
@@ -169,7 +169,7 @@ mod wire {
         // goes out.
         rt.set_blackout(true);
         for i in 0..8 {
-            let frame = rt.tick(&rig, &input(0.1 + i as f32 * 0.005));
+            let frame = rt.tick(&rig, &input(0.1 + i as f32 * 0.005), None);
             assert!(
                 frame
                     .report
@@ -197,7 +197,7 @@ mod wire {
         let mut rt = RigRuntime::new();
         let mut net = RigArtNet::new();
         for i in 0..4 {
-            let frame = rt.tick(&rig, &input(i as f32 * 0.01));
+            let frame = rt.tick(&rig, &input(i as f32 * 0.01), None);
             net.send(&rig, &frame.report.frames);
         }
         assert!(!net.active());

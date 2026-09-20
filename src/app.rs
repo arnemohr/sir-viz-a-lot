@@ -865,7 +865,7 @@ impl EditingState {
         };
 
         self.rig_runtime.set_blackout(self.output_state.blackout);
-        let frame = self.rig_runtime.tick(&self.project.rig, &input);
+        let frame = self.rig_runtime.tick(&self.project.rig, &input, None); // 008-T1.6 wires the real tap
         #[cfg(feature = "lighting")]
         self.rig_artnet
             .send(&self.project.rig, &frame.report.frames);

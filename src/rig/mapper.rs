@@ -234,6 +234,40 @@ pub fn pixel_positions(fixture: &RigFixture) -> Vec<PixelPos> {
     }
 }
 
+/// The unit vector a fixture's `inset` param (spec 008) shifts *along*,
+/// pointing toward `stage_centre`.
+///
+/// - **Strip**: the unit normal of the strip
+///   (`rotate_cw(0, -1, rotation_deg)`), flipped if it points away from
+///   `stage_centre` (`dot(normal, stage_centre - pos) < 0`) — so a strip
+///   rotated 180° still insets toward the stage rather than off it.
+/// - **Panel**: the unit vector from the panel's centre toward
+///   `stage_centre`; zero if the panel already sits at `stage_centre` (no
+///   direction is more "inward" than another).
+/// - **Group**: zero — no stage geometry (see [`pixel_positions`]).
+pub fn inward_direction(fixture: &RigFixture, stage_centre: [f32; 2]) -> [f32; 2] {
+    let pos = fixture.placement.pos;
+    match &fixture.kind {
+        FixtureKind::Strip { .. } => {
+            let (nx, ny) = rotate_cw(0.0, -1.0, fixture.placement.rotation_deg);
+            let to_centre = [stage_centre[0] - pos[0], stage_centre[1] - pos[1]];
+            let dot = nx * to_centre[0] + ny * to_centre[1];
+            if dot < 0.0 { [-nx, -ny] } else { [nx, ny] }
+        }
+        FixtureKind::Panel { .. } => {
+            let dx = stage_centre[0] - pos[0];
+            let dy = stage_centre[1] - pos[1];
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1e-6 {
+                [0.0, 0.0]
+            } else {
+                [dx / len, dy / len]
+            }
+        }
+        FixtureKind::Group { .. } => [0.0, 0.0],
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Packing: colours -> DMX universes
 // ---------------------------------------------------------------------------
@@ -640,6 +674,109 @@ mod tests {
             "BottomLeft origin: relative row 0 ({y_relative_row0}) should be physically \
              below (larger y, y is down) relative row 2 ({y_relative_row_last})"
         );
+    }
+
+    // -- Geometry: inward_direction --------------------------------------
+
+    #[test]
+    fn inward_direction_bottom_strip_points_up() {
+        let placement = Placement {
+            pos: [0.5, 0.9],
+            size: [0.6, 0.02],
+            rotation_deg: 0.0,
+        };
+        let fixture = strip_fixture(1, 10, false, placement);
+        let dir = inward_direction(&fixture, [0.5, 0.5]);
+        assert!((dir[0] - 0.0).abs() < 1e-5, "dir={dir:?}");
+        assert!((dir[1] - -1.0).abs() < 1e-5, "dir={dir:?}");
+    }
+
+    #[test]
+    fn inward_direction_left_strip_rot90_points_right() {
+        let placement = Placement {
+            pos: [0.1, 0.5],
+            size: [0.6, 0.02],
+            rotation_deg: 90.0,
+        };
+        let fixture = strip_fixture(1, 10, false, placement);
+        let dir = inward_direction(&fixture, [0.5, 0.5]);
+        assert!((dir[0] - 1.0).abs() < 1e-5, "dir={dir:?}");
+        assert!((dir[1] - 0.0).abs() < 1e-5, "dir={dir:?}");
+    }
+
+    #[test]
+    fn inward_direction_180_rotation_stays_inward() {
+        let placement = Placement {
+            pos: [0.5, 0.9],
+            size: [0.6, 0.02],
+            rotation_deg: 180.0,
+        };
+        let fixture = strip_fixture(1, 10, false, placement);
+        let dir = inward_direction(&fixture, [0.5, 0.5]);
+        assert!((dir[0] - 0.0).abs() < 1e-5, "dir={dir:?}");
+        assert!(
+            (dir[1] - -1.0).abs() < 1e-5,
+            "dir={dir:?}, should still point up (inward)"
+        );
+    }
+
+    #[test]
+    fn inward_direction_panel_toward_centre_normalised() {
+        let placement = Placement {
+            pos: [0.9, 0.5],
+            size: [0.4, 0.3],
+            rotation_deg: 0.0,
+        };
+        let fixture = panel_fixture(
+            1,
+            4,
+            3,
+            Wiring::default(),
+            PanelOrigin::default(),
+            placement,
+        );
+        let dir = inward_direction(&fixture, [0.5, 0.5]);
+        assert!((dir[0] - -1.0).abs() < 1e-5, "dir={dir:?}");
+        assert!((dir[1] - 0.0).abs() < 1e-5, "dir={dir:?}");
+        let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+        assert!((len - 1.0).abs() < 1e-5, "not unit length: {len}");
+    }
+
+    #[test]
+    fn inward_direction_centred_panel_is_zero() {
+        let placement = Placement {
+            pos: [0.5, 0.5],
+            size: [0.4, 0.3],
+            rotation_deg: 0.0,
+        };
+        let fixture = panel_fixture(
+            1,
+            4,
+            3,
+            Wiring::default(),
+            PanelOrigin::default(),
+            placement,
+        );
+        let dir = inward_direction(&fixture, [0.5, 0.5]);
+        assert_eq!(dir, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn inward_direction_group_is_zero() {
+        let fixture = RigFixture {
+            id: RigFixtureId(1),
+            name: String::new(),
+            kind: FixtureKind::Group { group_id: 1 },
+            patch: Patch::default(),
+            placement: Placement {
+                pos: [0.1, 0.1],
+                ..Placement::default()
+            },
+            content: FixtureContent::default(),
+            enabled: true,
+        };
+        let dir = inward_direction(&fixture, [0.5, 0.5]);
+        assert_eq!(dir, [0.0, 0.0]);
     }
 
     #[test]

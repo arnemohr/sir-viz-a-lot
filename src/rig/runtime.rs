@@ -58,6 +58,7 @@ use crate::rig::color::Rgb;
 use crate::rig::effects::{EffectInput, render_content};
 use crate::rig::mapper::{PackReport, PixelPos, build_rig_frames, pixel_positions};
 use crate::rig::schema::{FixtureKind, Rig, RigFixture, RigFixtureId};
+use crate::rig::tap::CanvasTap;
 
 // ---------------------------------------------------------------------------
 // Frame types
@@ -229,7 +230,13 @@ impl RigRuntime {
     ///
     /// `input.seed` is ignored — each fixture is seeded with its own id so
     /// two Sparkle strips with identical params don't twinkle in lockstep.
-    pub fn tick(&mut self, rig: &Rig, input: &EffectInput) -> &RigFrame {
+    ///
+    /// `tap` is the latest GPU canvas sample (`None` before the first
+    /// rendered frame). 008-T1.1 threads it through as a pass-through;
+    /// 008-T1.5 adds the branch that actually samples it for
+    /// `FixtureContent::CanvasSample` fixtures.
+    pub fn tick(&mut self, rig: &Rig, input: &EffectInput, tap: Option<&CanvasTap>) -> &RigFrame {
+        let _ = tap; // 008-T1.5 consumes this
         // Recycle the previous frame's buffers when the UI has let go of
         // its clone (the normal case); otherwise start fresh rather than
         // deep-cloning a frame we are about to overwrite anyway.
@@ -553,7 +560,7 @@ mod tests {
     fn tick_produces_positions_and_colors_per_fixture() {
         let rig = rig_with(vec![strip(1, 8, 1), strip(2, 5, 100)]);
         let mut rt = RigRuntime::new();
-        let frame = rt.tick(&rig, &input(0.0));
+        let frame = rt.tick(&rig, &input(0.0), None);
 
         assert_eq!(frame.fixtures.len(), 2);
         assert_eq!(frame.fixtures[0].id, RigFixtureId(1));
@@ -579,7 +586,7 @@ mod tests {
         fixtures[0].enabled = false;
         let rig = rig_with(fixtures);
         let mut rt = RigRuntime::new();
-        let frame = rt.tick(&rig, &input(0.0));
+        let frame = rt.tick(&rig, &input(0.0), None);
         assert_eq!(frame.fixtures.len(), 1);
         assert_eq!(frame.fixtures[0].id, RigFixtureId(2));
     }
@@ -588,11 +595,11 @@ mod tests {
     fn blackout_zeroes_pixels_and_packed_frames() {
         let rig = rig_with(vec![strip(1, 8, 1)]);
         let mut rt = RigRuntime::new();
-        rt.tick(&rig, &input(0.0));
+        rt.tick(&rig, &input(0.0), None);
         assert!(rt.last().unwrap().report.frames[0].data[0] != 0);
 
         rt.set_blackout(true);
-        let frame = rt.tick(&rig, &input(0.1));
+        let frame = rt.tick(&rig, &input(0.1), None);
         assert!(
             frame
                 .fixtures
@@ -613,7 +620,7 @@ mod tests {
         assert_eq!(frame.fixtures[0].positions.len(), 8);
 
         rt.set_blackout(false);
-        let frame = rt.tick(&rig, &input(0.2));
+        let frame = rt.tick(&rig, &input(0.2), None);
         assert_eq!(frame.fixtures[0].colors[0], Rgb(10, 20, 30));
     }
 
@@ -622,12 +629,12 @@ mod tests {
         let mut rig = rig_with(vec![strip(1, 16, 1)]);
         let mut rt = RigRuntime::new();
 
-        rt.tick(&rig, &input(0.0));
+        rt.tick(&rig, &input(0.0), None);
         assert_eq!(rt.positions_recomputed(), 1, "first tick computes once");
 
         // Same geometry, later time: no recomputation.
-        rt.tick(&rig, &input(0.5));
-        rt.tick(&rig, &input(1.0));
+        rt.tick(&rig, &input(0.5), None);
+        rt.tick(&rig, &input(1.0), None);
         assert_eq!(
             rt.positions_recomputed(),
             1,
@@ -636,7 +643,7 @@ mod tests {
 
         // Content change only: still no recomputation.
         rig.fixtures[0].content = FixtureContent::Solid { rgb: [1, 2, 3] };
-        rt.tick(&rig, &input(1.5));
+        rt.tick(&rig, &input(1.5), None);
         assert_eq!(
             rt.positions_recomputed(),
             1,
@@ -645,12 +652,12 @@ mod tests {
 
         // Placement change: recomputed.
         rig.fixtures[0].placement.pos = [0.25, 0.75];
-        rt.tick(&rig, &input(2.0));
+        rt.tick(&rig, &input(2.0), None);
         assert_eq!(rt.positions_recomputed(), 2);
 
         // Rotation change: recomputed.
         rig.fixtures[0].placement.rotation_deg = 30.0;
-        rt.tick(&rig, &input(2.5));
+        rt.tick(&rig, &input(2.5), None);
         assert_eq!(rt.positions_recomputed(), 3);
 
         // Kind change (pixel count): recomputed.
@@ -658,7 +665,7 @@ mod tests {
             count: 16,
             reverse: true,
         };
-        rt.tick(&rig, &input(3.0));
+        rt.tick(&rig, &input(3.0), None);
         assert_eq!(rt.positions_recomputed(), 4);
     }
 
@@ -666,12 +673,12 @@ mod tests {
     fn last_arc_shares_the_frame_the_stage_draws() {
         let rig = rig_with(vec![strip(1, 4, 1)]);
         let mut rt = RigRuntime::new();
-        rt.tick(&rig, &input(0.0));
+        rt.tick(&rig, &input(0.0), None);
         let held = rt.last_arc().expect("frame after tick");
         assert_eq!(held.fixtures.len(), 1);
         // Holding a clone across a tick must not corrupt the new frame.
         drop(held);
-        let frame = rt.tick(&rig, &input(0.25));
+        let frame = rt.tick(&rig, &input(0.25), None);
         assert_eq!(frame.t_secs, 0.25);
         assert_eq!(frame.fixtures.len(), 1);
     }
@@ -680,10 +687,10 @@ mod tests {
     fn removed_fixture_drops_its_cache_entry() {
         let mut rig = rig_with(vec![strip(1, 4, 1), strip(2, 4, 100)]);
         let mut rt = RigRuntime::new();
-        rt.tick(&rig, &input(0.0));
+        rt.tick(&rig, &input(0.0), None);
         assert_eq!(rt.cache.len(), 2);
         rig.fixtures.remove(0);
-        rt.tick(&rig, &input(0.1));
+        rt.tick(&rig, &input(0.1), None);
         assert_eq!(rt.cache.len(), 1);
         assert!(rt.cache.contains_key(&RigFixtureId(2)));
     }
@@ -737,13 +744,13 @@ mod tests {
         let mut rt = RigRuntime::new();
         // Warm the position cache + the frame buffers.
         for i in 0..10 {
-            rt.tick(&rig, &input(i as f32 * 0.016));
+            rt.tick(&rig, &input(i as f32 * 0.016), None);
         }
 
         const ITERS: u32 = 200;
         let start = std::time::Instant::now();
         for i in 0..ITERS {
-            rt.tick(&rig, &input(i as f32 * 0.016));
+            rt.tick(&rig, &input(i as f32 * 0.016), None);
         }
         let per_tick = start.elapsed() / ITERS;
         println!("rig tick (1000 px): {per_tick:?}");

@@ -36,6 +36,7 @@ pub mod mapper;
 pub mod net;
 pub mod runtime;
 pub mod schema;
+pub mod tap;
 
 // These items are public library API (used by the lib crate and future
 // rig-runtime/UI code, T2.4+). The binary crate declares this module but
@@ -43,3 +44,5 @@ pub mod schema;
 // lint (mirrors `src/calibration/mod.rs`'s identical situation).
 #[allow(unused_imports)]
 pub use effects::{AudioBands, EffectInput, Palette, ParamDesc, Params, StripEffect};
+#[allow(unused_imports)]
+pub use tap::{CANVAS_SAMPLE_PARAMS, CanvasTap, EdgeMode};
