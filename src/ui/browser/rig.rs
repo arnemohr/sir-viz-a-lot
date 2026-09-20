@@ -583,7 +583,7 @@ pub(crate) fn content_summary(content: &FixtureContent) -> String {
                 .unwrap_or(effect_id.as_str());
             format!("Effect \u{00B7} {name}")
         }
-        FixtureContent::CanvasSample { .. } => "Canvas sample".to_string(),
+        FixtureContent::CanvasSample { .. } => "Canvas".to_string(),
     }
 }
 
@@ -750,7 +750,7 @@ mod tests {
             content_summary(&FixtureContent::CanvasSample {
                 params: std::collections::HashMap::new()
             }),
-            "Canvas sample"
+            "Canvas"
         );
     }
 
