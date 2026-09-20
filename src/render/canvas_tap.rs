@@ -59,12 +59,6 @@
 //! `unmap_and_free` list is built only from slots observed to be `Mapped`,
 //! and the polling caller (T1.4) uses `PollType::Poll`.
 
-// 008-T1.3 ships the pure bookkeeping (`RingState`, `ToneParams`, the sizing
-// helpers) ahead of the GPU-owning `CanvasTapPass` that consumes it; T1.4
-// adds that pass in this same file and wires it into `render_m5_pipeline`,
-// at which point every item below is reachable from `main`.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -106,6 +100,11 @@ pub struct ToneParams {
     pub contrast: f32,
 }
 
+// 008-T1.4: `master_of` is called by T1.6 (`render_m5_pipeline` passes
+// `ToneParams::master_of(project)` into `record`); `IDENTITY` by the
+// headless goldens and T1.8's perf harness. Neither has a binary-crate
+// caller until T1.6 lands.
+#[allow(dead_code)]
 impl ToneParams {
     /// No-op tone: `pow(c, 1/1) * 1 + 0 == c`.
     pub const IDENTITY: Self = Self {
@@ -335,14 +334,27 @@ impl RingState {
             .count()
     }
 
+    /// Diagnostics / tests: the slot's current state.
+    // 008-T1.4: read by the unit tests and the headless ring test; the
+    // binary crate has no caller of its own.
+    #[allow(dead_code)]
     pub fn state(&self, idx: usize) -> SlotState {
         SlotState::from_u8(self.slots[idx].state.load(Ordering::Acquire))
+    }
+
+    /// The sequence number assigned to `idx` by the `acquire()` that
+    /// claimed it. Only meaningful while the slot is `InFlight`/`Mapped`;
+    /// [`CanvasTapPass::collect`] reads it for the consumed slot to stamp
+    /// [`crate::rig::tap::CanvasTap::seq`].
+    pub fn seq(&self, idx: usize) -> u64 {
+        self.slots[idx].seq
     }
 
     // `RingState` is always constructed with `SLOTS` (3) entries in
     // practice and is never meaningfully "empty"; `len()` exists to report
     // ring depth (tests, diagnostics), not as a collection API.
-    #[allow(clippy::len_without_is_empty)]
+    // 008-T1.4: tests-only consumer, same as `state()`.
+    #[allow(clippy::len_without_is_empty, dead_code)]
     pub fn len(&self) -> usize {
         self.slots.len()
     }
@@ -353,6 +365,471 @@ impl RingState {
     #[cfg(test)]
     pub fn force_state(&mut self, idx: usize, state: SlotState) {
         self.slots[idx].state.store(state as u8, Ordering::Release);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The GPU pass
+// ---------------------------------------------------------------------------
+
+/// How many consecutive `record()` calls may find the ring full before the
+/// pass logs (once). One skip is normal back-pressure; a full second of
+/// them means the map callbacks have stopped arriving.
+const SKIP_WARN_FRAMES: u64 = 60;
+
+/// The GPU half of the canvas tap: a `canvas_tap.wgsl` pass that renders
+/// the shared canvas into a [`TAP_WIDTH`]×[`TAP_HEIGHT`] box-filtered,
+/// master-tone-mapped texture, plus the [`SLOTS`]-deep asynchronous
+/// readback ring that carries those bytes to the CPU.
+///
+/// Call order per frame (T1.6 wiring):
+///
+/// 1. [`collect`](Self::collect) — early in the frame, *before* the rig
+///    tick, so `RigRuntime::tick` gets the newest tap. Runs every frame,
+///    even on blackout/freeze frames that record nothing, so the ring
+///    never wedges.
+/// 2. [`record`](Self::record) — between `compositor.composite` and
+///    `queue.submit`, on the *same* encoder that is about to be submitted
+///    (`map_buffer_on_submit` only fires for the submission carrying it).
+/// 3. [`rebind`](Self::rebind) — whenever `warp_rt_view` is replaced
+///    (`resize_m5_gpu`); the tap texture and the ring survive untouched.
+///
+/// Never blocks: `collect` polls with `PollType::Poll` and gives up for
+/// this frame if nothing is ready. Never panics: every failure path warns
+/// once and keeps handing out the previous tap.
+// 008-T1.4: constructed and driven by T1.6 (`EditingState.canvas_tap`) and
+// measured by T1.8 (`perf_canvas_tap_overhead`). Until those land the
+// binary crate's dead-code pass sees no caller; the library crate and the
+// headless GPU tests do.
+#[allow(dead_code)]
+pub struct CanvasTapPass {
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// 32-byte `TapUniforms`; rewritten only when the packed bytes change.
+    uniform: wgpu::Buffer,
+    last_uniform: [u8; 32],
+    tap_format: wgpu::TextureFormat,
+    tap_tex: wgpu::Texture,
+    tap_view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    src_size: (u32, u32),
+    /// [`SLOTS`] × [`TAP_BYTES`] `MAP_READ | COPY_DST` buffers, allocated
+    /// once in [`new`](Self::new) and never resized (the tap resolution is
+    /// fixed).
+    buffers: Vec<wgpu::Buffer>,
+    ring: RingState,
+    latest: Option<Arc<crate::rig::tap::CanvasTap>>,
+    warned_no_slot: bool,
+    warned_map_failed: bool,
+    warned_poll_failed: bool,
+    skipped_frames: u64,
+}
+
+// 008-T1.4: see the note on `CanvasTapPass` — reachable from T1.6/T1.8
+// onward, and from the library crate (headless GPU tests) today.
+#[allow(dead_code)]
+impl CanvasTapPass {
+    /// Builds the pipeline, the tap render target (format derived from
+    /// `surface_format` via [`tap_format_for`]) and the readback ring.
+    /// `src_view` is the shared canvas view (`warp_rt_view`); `src_size`
+    /// its pixel size, which only feeds [`taps_for`].
+    pub fn new(
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+        src_size: (u32, u32),
+        src_view: &wgpu::TextureView,
+    ) -> Self {
+        let tap_format = tap_format_for(surface_format);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("canvas_tap.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/canvas_tap.wgsl").into()),
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("canvas tap bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(32),
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("canvas tap layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("canvas tap pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: tap_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Linear + ClampToEdge: the box filter takes N×N *bilinear* taps
+        // inside each destination texel, and edge texels must not wrap.
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("canvas tap sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("canvas tap uniforms"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let tap_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("canvas tap target"),
+            size: wgpu::Extent3d {
+                width: TAP_WIDTH,
+                height: TAP_HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: tap_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let tap_view = tap_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bind_group = Self::make_bind_group(device, &bgl, src_view, &sampler, &uniform);
+
+        let buffers = (0..SLOTS)
+            .map(|i| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("canvas tap readback {i}")),
+                    size: TAP_BYTES as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+
+        Self {
+            pipeline,
+            bgl,
+            sampler,
+            uniform,
+            // Sentinel: an all-zero packing is unreachable (`dims.x` is
+            // always `TAP_WIDTH as f32`), so the first `record` always
+            // writes the uniform.
+            last_uniform: [0u8; 32],
+            tap_format,
+            tap_tex,
+            tap_view,
+            bind_group,
+            src_size,
+            buffers,
+            ring: RingState::new(SLOTS),
+            latest: None,
+            warned_no_slot: false,
+            warned_map_failed: false,
+            warned_poll_failed: false,
+            skipped_frames: 0,
+        }
+    }
+
+    fn make_bind_group(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        src_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+        uniform: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("canvas tap bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    /// Re-point the pass at a replaced canvas view (`resize_m5_gpu`, after
+    /// `warp_rt_view` is recreated). Rebuilds only the bind group and the
+    /// recorded source size — the tap texture, the ring and any in-flight
+    /// readback slots are deliberately left alone, so a resize mid-flight
+    /// still completes and `seq` keeps advancing.
+    pub fn rebind(
+        &mut self,
+        device: &wgpu::Device,
+        src_size: (u32, u32),
+        src_view: &wgpu::TextureView,
+    ) {
+        self.src_size = src_size;
+        self.bind_group =
+            Self::make_bind_group(device, &self.bgl, src_view, &self.sampler, &self.uniform);
+    }
+
+    /// Records the tap pass + the GPU→CPU copy into a free ring slot on
+    /// `encoder`, and arms the asynchronous map that fires when `encoder`'s
+    /// submission completes. Returns `false` (recording nothing) when every
+    /// slot is still pending — a skipped frame, not an error.
+    ///
+    /// `encoder` **must** be the one submitted this frame.
+    pub fn record(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        tone: ToneParams,
+    ) -> bool {
+        self.record_with_timestamps(queue, encoder, tone, None)
+    }
+
+    /// [`record`](Self::record) with a timestamp-write attachment, for the
+    /// `TIMESTAMP_QUERY`-gated perf harness (T1.8).
+    pub fn record_with_timestamps(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        tone: ToneParams,
+        ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> bool {
+        let Some((idx, _seq, handle)) = self.ring.acquire() else {
+            self.skipped_frames += 1;
+            if self.skipped_frames >= SKIP_WARN_FRAMES && !self.warned_no_slot {
+                self.warned_no_slot = true;
+                tracing::warn!(
+                    skipped_frames = self.skipped_frames,
+                    slots = SLOTS,
+                    "canvas tap: readback ring full for {SKIP_WARN_FRAMES}+ consecutive frames; \
+                     LED colours will hold the last sampled canvas (warned once)"
+                );
+            }
+            return false;
+        };
+        self.skipped_frames = 0;
+
+        let bytes = tone.uniform_bytes(taps_for(self.src_size));
+        if bytes != self.last_uniform {
+            queue.write_buffer(&self.uniform, 0, &bytes);
+            self.last_uniform = bytes;
+        }
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("canvas tap pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.tap_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.draw(0..6, 0..1);
+        }
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.tap_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffers[idx],
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    // 768 B rows are already 256-aligned — no padding, so
+                    // the mapped range is byte-identical to `CanvasTap::rgba`.
+                    bytes_per_row: Some(BYTES_PER_ROW),
+                    rows_per_image: Some(TAP_HEIGHT),
+                },
+            },
+            wgpu::Extent3d {
+                width: TAP_WIDTH,
+                height: TAP_HEIGHT,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        // The callback runs on whichever thread next polls the device —
+        // `collect()`'s `PollType::Poll`, in practice. It only stores a
+        // byte; all the bookkeeping happens back in `settle()`.
+        encoder.map_buffer_on_submit(&self.buffers[idx], wgpu::MapMode::Read, .., move |r| {
+            let next = if r.is_ok() {
+                SlotState::Mapped
+            } else {
+                SlotState::Failed
+            };
+            handle.store(next as u8, Ordering::Release);
+        });
+
+        true
+    }
+
+    /// Drives the async maps forward without blocking, reconciles the ring,
+    /// and copies the newest fully-mapped slot into `latest`.
+    ///
+    /// Returns the newest tap — `None` only before the first slot has ever
+    /// completed. After that it keeps returning the previous tap on frames
+    /// where nothing new arrived, so the rig never sees a gap.
+    pub fn collect(&mut self, device: &wgpu::Device) -> Option<Arc<crate::rig::tap::CanvasTap>> {
+        // `Poll`, never `Wait`: this runs on the render thread every frame.
+        if let Err(err) = device.poll(wgpu::PollType::Poll) {
+            if !self.warned_poll_failed {
+                self.warned_poll_failed = true;
+                tracing::warn!(
+                    ?err,
+                    "canvas tap: device.poll(Poll) failed; keeping the previous tap (warned once)"
+                );
+            }
+            // Fall through: `settle()` still reclaims anything that landed
+            // before the failure.
+        }
+
+        let settle = self.ring.settle();
+
+        for idx in settle.unmap_and_free {
+            // Observed `Mapped` by `settle()` — safe (and required) to unmap.
+            self.buffers[idx].unmap();
+        }
+        if !settle.free_only.is_empty() {
+            // `Failed` slots were never mapped: freeing the bookkeeping is
+            // the whole cleanup — unmapping here would be a validation error.
+            if !self.warned_map_failed {
+                self.warned_map_failed = true;
+                tracing::warn!(
+                    failed = settle.free_only.len(),
+                    "canvas tap: buffer map failed; slot reclaimed, previous tap kept (warned once)"
+                );
+            }
+        }
+
+        if let Some(idx) = settle.consume {
+            let seq = self.ring.seq(idx);
+            {
+                let view = self.buffers[idx].slice(..).get_mapped_range();
+                let src = &view[..TAP_BYTES];
+                // Reuse the previous allocation whenever the consumer
+                // (rig runtime / UI) has released its clone; otherwise the
+                // `Arc` is shared and we must allocate a fresh tap.
+                match self.latest.as_mut().and_then(Arc::get_mut) {
+                    Some(tap) => {
+                        if tap.rgba.len() == TAP_BYTES {
+                            tap.rgba.copy_from_slice(src);
+                        } else {
+                            tap.rgba.clear();
+                            tap.rgba.extend_from_slice(src);
+                        }
+                        tap.width = TAP_WIDTH;
+                        tap.height = TAP_HEIGHT;
+                        tap.seq = seq;
+                    }
+                    None => {
+                        self.latest = Some(Arc::new(crate::rig::tap::CanvasTap {
+                            width: TAP_WIDTH,
+                            height: TAP_HEIGHT,
+                            rgba: src.to_vec(),
+                            seq,
+                        }));
+                    }
+                }
+                // `view` must die before `unmap()`.
+            }
+            self.buffers[idx].unmap();
+            self.ring.release(idx);
+        }
+
+        self.latest.clone()
+    }
+
+    /// The most recent tap without touching the GPU or the ring.
+    pub fn latest(&self) -> Option<Arc<crate::rig::tap::CanvasTap>> {
+        self.latest.clone()
+    }
+
+    /// The tap render target's view — the 192×108 tone-mapped canvas
+    /// thumbnail, reusable by the cue thumbnail / Perform feed follow-ups.
+    pub fn texture_view(&self) -> &wgpu::TextureView {
+        &self.tap_view
+    }
+
+    /// The tap texture's format ([`tap_format_for`] of the surface format).
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.tap_format
+    }
+
+    /// Slots whose async map has not completed yet.
+    pub fn in_flight(&self) -> usize {
+        self.ring.in_flight()
     }
 }
 

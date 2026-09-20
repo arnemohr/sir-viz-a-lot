@@ -12,6 +12,7 @@ with `UPDATE_GOLDEN=1 cargo nextest run --features gpu-tests`.
 | `zone_light_spill_window.png` | `zone_light_spill_window_tag_golden` | warm rim hugging the circular SDF's edge, transparent inside and out |
 | `zone_edge_ripple_edge.png` | `zone_edge_ripple_edge_tag_golden` | concentric warm rings radiating from the circle's centre |
 | `zone_portal_drift_portal.png` | `zone_portal_drift_portal_tag_golden` | two soft warm smudges where the drift displacement pulls the rim inward |
+| `canvas_tap.png` | `canvas_tap_golden` | 192×108 canvas tap: red/green/blue/white quadrants, a mid-grey (188) band across rows 50–58, and a grey square at (10–30, 70–90) where the box filter averaged a 1-px checker |
 
 The three `zone_*` baselines record P3.6.2's zone-tag dispatch against
 `make_circular_sdf` with warm preset params (`base = 1.0, 0.85, 0.55`), which

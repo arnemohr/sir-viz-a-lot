@@ -2045,3 +2045,372 @@ fn light_trail_gpu_buffer_upload() {
     // Structural assertions.
     assert_eq!(buffer.size(), BUFFER_BYTES, "buffer size must be 192 bytes");
 }
+
+// ---------------------------------------------------------------------------
+// 008-T1.4 — CanvasTapPass: 192×108 tone-mapped box downsample + async ring.
+//
+// The tap renders the shared canvas into an `Rgba8UnormSrgb` (or
+// `Rgba8Unorm`) 192×108 target and reads it back through a 3-slot
+// `map_buffer_on_submit` ring. These tests drive the production
+// `rmap::render::canvas_tap::CanvasTapPass` directly (it is exported through
+// the partial `render` module in `src/lib.rs`), so they exercise the real
+// pipeline, the real shader and the real ring — not a re-implementation.
+//
+// Numbers to keep in mind, and what they prove:
+//   * byte 188 ≈ linear 0.5 under sRGB encoding. A mid-grey band reading
+//     188 (not 128) proves the tap stores *display* bytes, exactly what the
+//     projector framebuffer holds.
+//   * A 1-px black/white checker also reads ≈188: the box filter averages
+//     in linear space (0 and 1 → 0.5) and the sRGB target re-encodes.
+//   * γ2.2 lifts linear 0.5 → 0.5^(1/2.2) = 0.7297 → sRGB byte 222.
+//   * A non-sRGB source keeps byte 128 at 128: no decode, no encode.
+// ---------------------------------------------------------------------------
+
+const CANVAS_W: u32 = 1920;
+const CANVAS_H: u32 = 1080;
+/// sRGB encoding of linear 0.5 — the value a "50 % grey" canvas holds.
+const SRGB_HALF: u8 = 188;
+
+/// Upload a tightly-packed RGBA8 image into a `TEXTURE_BINDING | COPY_DST`
+/// texture of an explicit format. The harness's `upload_rgba8` is pinned to
+/// `TARGET_FORMAT`; the canvas-tap tests need the non-sRGB variant too.
+fn upload_rgba8_with_format(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    data: &[u8],
+    label: &str,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    assert_eq!(data.len() as u32, width * height * 4, "rgba8 size mismatch");
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+/// The synthetic 1920×1080 canvas every canvas-tap test samples:
+///
+/// - quadrants TL red / TR green / BL blue / BR white (orientation),
+/// - a full-width band of byte `SRGB_HALF` (= linear 0.5) at rows 500..580
+///   (sRGB encoding + tone maths),
+/// - a 200×200 one-pixel black/white checker at (100, 700) (box filter:
+///   must average to ≈ linear 0.5, i.e. byte 188, not to 128 or to a moiré).
+fn make_canvas_tap_source() -> Vec<u8> {
+    let mut out = vec![0u8; (CANVAS_W * CANVAS_H * 4) as usize];
+    for y in 0..CANVAS_H {
+        for x in 0..CANVAS_W {
+            let i = ((y * CANVAS_W + x) * 4) as usize;
+            let rgb = if (500..580).contains(&y) {
+                [SRGB_HALF, SRGB_HALF, SRGB_HALF]
+            } else if (100..300).contains(&x) && (700..900).contains(&y) {
+                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+                [v, v, v]
+            } else {
+                match (x < CANVAS_W / 2, y < CANVAS_H / 2) {
+                    (true, true) => [255, 0, 0],       // TL red
+                    (false, true) => [0, 255, 0],      // TR green
+                    (true, false) => [0, 0, 255],      // BL blue
+                    (false, false) => [255, 255, 255], // BR white
+                }
+            };
+            out[i] = rgb[0];
+            out[i + 1] = rgb[1];
+            out[i + 2] = rgb[2];
+            out[i + 3] = 255;
+        }
+    }
+    out
+}
+
+/// One `record` → submit → wait-poll → `collect` cycle. The wait-poll is
+/// the *test's* (a one-shot, off the render thread); `collect` itself only
+/// ever uses `PollType::Poll`.
+fn record_collect(
+    h: &Headless,
+    pass: &mut rmap::render::canvas_tap::CanvasTapPass,
+    tone: rmap::render::canvas_tap::ToneParams,
+) -> std::sync::Arc<rmap::rig::tap::CanvasTap> {
+    let mut encoder = h
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("canvas tap test encoder"),
+        });
+    assert!(
+        pass.record(&h.queue, &mut encoder, tone),
+        "record must find a free ring slot"
+    );
+    h.queue.submit(std::iter::once(encoder.finish()));
+    h.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("device.poll Wait failed");
+    pass.collect(&h.device).expect("collect must yield a tap")
+}
+
+/// Read one texel of a tap as `[r, g, b]`.
+fn texel(tap: &rmap::rig::tap::CanvasTap, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * tap.width + x) * 4) as usize;
+    [tap.rgba[i], tap.rgba[i + 1], tap.rgba[i + 2]]
+}
+
+fn assert_near(got: u8, want: u8, tol: u8, what: &str) {
+    assert!(
+        got.abs_diff(want) <= tol,
+        "{what}: expected {want}±{tol}, got {got}"
+    );
+}
+
+/// 008-T1.4 — the full tap: orientation, sRGB encoding, box filter, golden.
+#[test]
+fn canvas_tap_golden() {
+    use rmap::render::canvas_tap::{CanvasTapPass, ToneParams};
+
+    let h = Headless::new().expect("Headless::new");
+    let src = make_canvas_tap_source();
+    let (_tex, view) = upload_rgba8_with_format(
+        &h.device,
+        &h.queue,
+        CANVAS_W,
+        CANVAS_H,
+        TARGET_FORMAT,
+        &src,
+        "canvas tap golden source",
+    );
+
+    let mut pass = CanvasTapPass::new(&h.device, TARGET_FORMAT, (CANVAS_W, CANVAS_H), &view);
+    assert_eq!(
+        pass.format(),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        "an sRGB surface must give an sRGB tap"
+    );
+
+    let tap = record_collect(&h, &mut pass, ToneParams::IDENTITY);
+    assert_eq!((tap.width, tap.height), (192, 108));
+    assert_eq!(tap.rgba.len(), 192 * 108 * 4);
+    assert_eq!(tap.seq, 1, "first tap carries seq 1");
+
+    // Orientation: top-left texel is the red quadrant, and the other three
+    // corners are their own quadrant's colour (a y-flip would swap them).
+    let tl = tap.pixel(0, 0);
+    assert!(
+        tl.0 > 200 && tl.1 < 40 && tl.2 < 40,
+        "top-left must be red, got {tl:?}"
+    );
+    let tr = tap.pixel(191, 0);
+    assert!(
+        tr.1 > 200 && tr.0 < 40 && tr.2 < 40,
+        "top-right must be green, got {tr:?}"
+    );
+    let bl = tap.pixel(0, 107);
+    assert!(
+        bl.2 > 200 && bl.0 < 40 && bl.1 < 40,
+        "bottom-left must be blue, got {bl:?}"
+    );
+    let br = tap.pixel(191, 107);
+    assert!(
+        br.0 > 200 && br.1 > 200 && br.2 > 200,
+        "bottom-right must be white, got {br:?}"
+    );
+
+    // Band at source rows 500..580 → tap rows 50..58. Row 54 samples source
+    // rows 540..550, wholly inside the band.
+    let band = texel(&tap, 100, 54);
+    eprintln!("canvas_tap_golden: band texel = {band:?} (expect ~{SRGB_HALF})");
+    for (ch, v) in band.iter().enumerate() {
+        assert_near(*v, SRGB_HALF, 1, &format!("band channel {ch}"));
+    }
+
+    // 1-px checker at source (100..300, 700..900) → tap (10..30, 70..90).
+    // The box filter averages in *linear* space; the sRGB target re-encodes
+    // 0.5 back to 188. A filter that averaged in byte space would land near
+    // 128; one that point-sampled would land at 0 or 255.
+    let checker = texel(&tap, 20, 80);
+    eprintln!("canvas_tap_golden: checker texel = {checker:?} (expect ~{SRGB_HALF})");
+    for (ch, v) in checker.iter().enumerate() {
+        assert_near(*v, SRGB_HALF, 3, &format!("checker channel {ch}"));
+    }
+
+    // Alpha is forced to 1 by the shader.
+    assert_eq!(tap.rgba[3], 255, "tap alpha must be opaque");
+
+    assert_image_matches(&tap.rgba, 192, 108, "tests/golden/canvas_tap.png", 2);
+}
+
+/// 008-T1.4 — the master tone curve reaches the tap: γ2.2 lifts the linear
+/// 0.5 band to sRGB byte 222; brightness −1 crushes it to black.
+#[test]
+fn canvas_tap_tone_applied() {
+    use rmap::render::canvas_tap::{CanvasTapPass, ToneParams};
+
+    let h = Headless::new().expect("Headless::new");
+    let src = make_canvas_tap_source();
+    let (_tex, view) = upload_rgba8_with_format(
+        &h.device,
+        &h.queue,
+        CANVAS_W,
+        CANVAS_H,
+        TARGET_FORMAT,
+        &src,
+        "canvas tap tone source",
+    );
+    let mut pass = CanvasTapPass::new(&h.device, TARGET_FORMAT, (CANVAS_W, CANVAS_H), &view);
+
+    // pow(0.5, 1/2.2) = 0.7297 linear → sRGB byte 222.
+    let tap = record_collect(
+        &h,
+        &mut pass,
+        ToneParams {
+            gamma: 2.2,
+            brightness: 0.0,
+            contrast: 1.0,
+        },
+    );
+    let band = texel(&tap, 100, 54);
+    eprintln!("canvas_tap_tone_applied: γ2.2 band texel = {band:?} (expect ~222)");
+    for (ch, v) in band.iter().enumerate() {
+        assert_near(*v, 222, 2, &format!("γ2.2 band channel {ch}"));
+    }
+
+    // brightness −1 pushes every channel below zero; the unorm target clamps.
+    let tap = record_collect(
+        &h,
+        &mut pass,
+        ToneParams {
+            gamma: 2.2,
+            brightness: -1.0,
+            contrast: 1.0,
+        },
+    );
+    let band = texel(&tap, 100, 54);
+    eprintln!("canvas_tap_tone_applied: brightness −1 band texel = {band:?} (expect 0)");
+    for (ch, v) in band.iter().enumerate() {
+        assert_near(*v, 0, 1, &format!("brightness −1 band channel {ch}"));
+    }
+    assert_eq!(tap.seq, 2, "second collected tap carries seq 2");
+}
+
+/// 008-T1.4 — two records in flight at once: the ring hands out distinct
+/// slots, `collect` consumes the newest and reclaims (unmaps) the older one,
+/// leaving every slot Free and ready for a third record.
+#[test]
+fn canvas_tap_ring_two_frames() {
+    use rmap::render::canvas_tap::{CanvasTapPass, ToneParams};
+
+    let h = Headless::new().expect("Headless::new");
+    let src = make_canvas_tap_source();
+    let (_tex, view) = upload_rgba8_with_format(
+        &h.device,
+        &h.queue,
+        CANVAS_W,
+        CANVAS_H,
+        TARGET_FORMAT,
+        &src,
+        "canvas tap ring source",
+    );
+    let mut pass = CanvasTapPass::new(&h.device, TARGET_FORMAT, (CANVAS_W, CANVAS_H), &view);
+
+    // Two frames recorded + submitted with no `collect` between them: the
+    // second must not reuse the first's still-pending buffer.
+    for frame in 0..2 {
+        let mut encoder = h
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("canvas tap ring encoder"),
+            });
+        assert!(
+            pass.record(&h.queue, &mut encoder, ToneParams::IDENTITY),
+            "record {frame} must find a free slot"
+        );
+        h.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    h.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("device.poll Wait failed");
+
+    let tap = pass.collect(&h.device).expect("collect after two records");
+    assert_eq!(tap.seq, 2, "collect hands back the newest slot (seq 2)");
+    assert_eq!(pass.in_flight(), 0, "no slot may still be pending");
+    assert!(
+        pass.latest().is_some(),
+        "latest() mirrors the collected tap"
+    );
+
+    // Both the consumed slot and the superseded one are back to Free — a
+    // third record proves it (it would return false with the ring wedged).
+    let third = record_collect(&h, &mut pass, ToneParams::IDENTITY);
+    assert_eq!(third.seq, 3, "third record/collect advances seq");
+    assert_eq!(pass.in_flight(), 0);
+}
+
+/// 008-T1.4 — a non-sRGB surface gives a non-sRGB tap, and bytes pass
+/// through untouched (128 in, 128 out — no decode/encode round trip).
+#[test]
+fn canvas_tap_non_srgb_source() {
+    use rmap::render::canvas_tap::{CanvasTapPass, ToneParams};
+
+    let h = Headless::new().expect("Headless::new");
+    let src = vec![128u8; (CANVAS_W * CANVAS_H * 4) as usize];
+    let (_tex, view) = upload_rgba8_with_format(
+        &h.device,
+        &h.queue,
+        CANVAS_W,
+        CANVAS_H,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &src,
+        "canvas tap non-srgb source",
+    );
+
+    // `Bgra8Unorm` is the realistic non-sRGB macOS surface format; the tap
+    // format is always RGBA-ordered, so no swizzle is involved.
+    let mut pass = CanvasTapPass::new(
+        &h.device,
+        wgpu::TextureFormat::Bgra8Unorm,
+        (CANVAS_W, CANVAS_H),
+        &view,
+    );
+    assert_eq!(
+        pass.format(),
+        wgpu::TextureFormat::Rgba8Unorm,
+        "a non-sRGB surface must give a non-sRGB tap"
+    );
+
+    let tap = record_collect(&h, &mut pass, ToneParams::IDENTITY);
+    let mid = texel(&tap, 96, 54);
+    eprintln!("canvas_tap_non_srgb_source: texel = {mid:?} (expect 128)");
+    for (ch, v) in mid.iter().enumerate() {
+        assert_near(*v, 128, 1, &format!("non-sRGB channel {ch}"));
+    }
+}
