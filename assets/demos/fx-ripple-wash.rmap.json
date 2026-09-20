@@ -1,5 +1,5 @@
 {
-  "schema_version": 14,
+  "schema_version": 15,
   "layers": [
     {
       "id": "demo_fx_ripple_wash",
@@ -8,12 +8,12 @@
         "FxLayer": {
           "preset_id": "mask_edge_ripple_wash",
           "params": {
+            "base_r": 0.4,
             "falloff": 0.08,
-            "wavelength": 40.0,
-            "speed": 2.0,
             "base_b": 1.0,
+            "speed": 2.0,
             "base_g": 0.6,
-            "base_r": 0.4
+            "wavelength": 40.0
           },
           "seed": 0,
           "t_layer_added_secs": 0.0

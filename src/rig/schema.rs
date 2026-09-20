@@ -283,10 +283,16 @@ pub enum FixtureContent {
         #[serde(default = "default_palette")]
         palette: String,
     },
-    /// Pending GPU tap (spec §2): samples the composited canvas at the
-    /// fixture's placement. Renders grey in the simulator until the tap
-    /// lands.
-    CanvasSample,
+    /// Samples the composited canvas at the fixture's placement (the GPU
+    /// lighting tap, spec 008). `params` holds the per-fixture tone/
+    /// geometry controls described by `crate::rig::tap::CANVAS_SAMPLE_PARAMS`
+    /// (inset, edge, offset_x, offset_y, scale, spread, saturation, gain,
+    /// gamma, smoothing). Renders a slow grey pulse in the simulator until
+    /// a tap is available (`render_content`'s `CanvasSample` arm).
+    CanvasSample {
+        #[serde(default)]
+        params: HashMap<String, f32>,
+    },
 }
 
 impl Default for FixtureContent {
@@ -544,6 +550,23 @@ mod tests {
             })
     }
 
+    fn arb_canvas_sample_params() -> impl Strategy<Value = HashMap<String, f32>> {
+        let key = prop_oneof![
+            Just("inset"),
+            Just("edge"),
+            Just("offset_x"),
+            Just("offset_y"),
+            Just("scale"),
+            Just("spread"),
+            Just("saturation"),
+            Just("gain"),
+            Just("gamma"),
+            Just("smoothing"),
+        ]
+        .prop_map(str::to_string);
+        prop::collection::hash_map(key, -1.0f32..=4.0f32, 0..=10)
+    }
+
     fn arb_fixture_content() -> impl Strategy<Value = FixtureContent> {
         prop_oneof![
             any::<[u8; 3]>().prop_map(|rgb| FixtureContent::Solid { rgb }),
@@ -554,7 +577,7 @@ mod tests {
                     palette,
                 }
             }),
-            Just(FixtureContent::CanvasSample),
+            arb_canvas_sample_params().prop_map(|params| FixtureContent::CanvasSample { params }),
         ]
     }
 
@@ -620,5 +643,22 @@ mod tests {
             let back: Rig = serde_json::from_value(json).expect("deserialize");
             prop_assert_eq!(rig, back);
         }
+    }
+
+    /// 008-T1.2 — `CanvasSample` is a struct variant now (it carries
+    /// `params`), so externally-tagged serde renders it as an object
+    /// `{"CanvasSample": {"params": {...}}}`, not the bare string
+    /// `"CanvasSample"` the old unit variant produced. The migration
+    /// (`migrate_v14_to_v15_canvas_sample_params`) depends on exactly this
+    /// shape change to detect pre-v15 saves.
+    #[test]
+    fn canvas_sample_serialises_as_object() {
+        let content = FixtureContent::CanvasSample {
+            params: HashMap::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&content).unwrap(),
+            serde_json::json!({"CanvasSample": {"params": {}}})
+        );
     }
 }

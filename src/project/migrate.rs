@@ -45,7 +45,7 @@ pub fn migrate(mut value: Value) -> Result<(Value, MigrationOutcome), ProjectErr
         // layer's new `warp` field. `Project.warps` is preserved during
         // T3.0a so the renderer + audit + mutations keep compiling; T3.0b
         // deletes it once the render graph reads per-layer warps.
-        0..=13 => {
+        0..=14 => {
             if version <= 2 {
                 migrate_v2_to_v3_layers(&mut value);
             }
@@ -143,6 +143,16 @@ pub fn migrate(mut value: Value) -> Result<(Value, MigrationOutcome), ProjectErr
             //     deserialises to `None` via `#[serde(default)]`).
             if version <= 13 {
                 migrate_v13_to_v14_rig(&mut value);
+            }
+            // v14 → v15 (008-T1.2):
+            //   • `FixtureContent::CanvasSample` gained a `params` payload,
+            //     so its externally-tagged JSON form changed from the bare
+            //     string `"CanvasSample"` to the object
+            //     `{"CanvasSample": {"params": {}}}`. Rewrites both the
+            //     live rig and every cue snapshot (see the function doc —
+            //     `restore_scene` never calls `migrate()`).
+            if version <= 14 {
+                migrate_v14_to_v15_canvas_sample_params(&mut value);
             }
             value["schema_version"] = serde_json::json!(CURRENT_SCHEMA_VERSION);
             Ok((value, outcome))
@@ -922,6 +932,61 @@ fn migrate_v13_to_v14_rig(value: &mut Value) {
         .or_insert_with(|| serde_json::json!({"universes": [], "fixtures": []}));
 }
 
+/// 008-T1.2 — v14 → v15: `FixtureContent::CanvasSample` gained a
+/// `params: HashMap<String, f32>` payload (the LED tap's tone/geometry
+/// controls), so its externally-tagged JSON form changed from the bare
+/// string `"CanvasSample"` (unit variant) to the object
+/// `{"CanvasSample": {"params": {}}}` (struct variant with a defaulted
+/// field). `Solid` / `Effect` content was never a bare string — untouched.
+///
+/// Walks both:
+///   - `rig.fixtures[*].content` (the live project), and
+///   - `cues[*].snapshot.rig.fixtures[*].content` (every cue's whole-project
+///     JSON snapshot).
+///
+/// The second walk is load-bearing: `restore_scene` (`src/project/mod.rs`)
+/// deserialises a cue's snapshot `Value` directly, without ever calling
+/// `migrate()` (scene snapshots are session-level, lossless serde_json
+/// blobs — see `src/project/CLAUDE.md`). A snapshot saved before this
+/// migration would otherwise still carry the bare string form forever and
+/// fail to deserialise once the typed enum stops accepting it.
+///
+/// Idempotent: object-shaped content (already migrated, or freshly
+/// authored) is left untouched by construction — only the bare-string form
+/// matches.
+fn migrate_v14_to_v15_canvas_sample_params(value: &mut Value) {
+    rewrite_canvas_sample_fixtures(value);
+    if let Some(cues) = value.get_mut("cues").and_then(Value::as_array_mut) {
+        for cue in cues.iter_mut() {
+            if let Some(snapshot) = cue.get_mut("snapshot") {
+                rewrite_canvas_sample_fixtures(snapshot);
+            }
+        }
+    }
+}
+
+/// Rewrite `rig.fixtures[*].content == "CanvasSample"` (bare string) into
+/// `{"CanvasSample": {"params": {}}}` in place, for one project-shaped
+/// JSON value (either the top-level project or a cue's snapshot — both
+/// have the same `rig.fixtures[*].content` shape).
+fn rewrite_canvas_sample_fixtures(project_value: &mut Value) {
+    let Some(fixtures) = project_value
+        .get_mut("rig")
+        .and_then(|rig| rig.get_mut("fixtures"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for fixture in fixtures.iter_mut() {
+        let Some(content) = fixture.get_mut("content") else {
+            continue;
+        };
+        if content.as_str() == Some("CanvasSample") {
+            *content = serde_json::json!({"CanvasSample": {"params": {}}});
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{migrate, migrate_v14_fixup_mesh_coherence};
@@ -1533,12 +1598,12 @@ mod tests {
 
     // --- P3.2.2 schema migration v7 → v8 tests ---
 
-    /// 007-T0.3 — `CURRENT_SCHEMA_VERSION == 14` (bumped from 13 by 007-T0.3).
+    /// 008-T1.2 — `CURRENT_SCHEMA_VERSION == 15` (bumped from 14 by 008-T1.2).
     #[test]
-    fn current_schema_version_is_14() {
+    fn current_schema_version_is_15() {
         assert_eq!(
-            CURRENT_SCHEMA_VERSION, 14,
-            "CURRENT_SCHEMA_VERSION must be 14 after 007-T0.3"
+            CURRENT_SCHEMA_VERSION, 15,
+            "CURRENT_SCHEMA_VERSION must be 15 after 008-T1.2"
         );
     }
 
@@ -2154,7 +2219,7 @@ mod tests {
         assert_eq!(
             migrated["schema_version"],
             serde_json::json!(CURRENT_SCHEMA_VERSION),
-            "schema_version must be bumped to CURRENT_SCHEMA_VERSION (14)"
+            "schema_version must be bumped to CURRENT_SCHEMA_VERSION (15)"
         );
 
         // Layer data must be semantically unchanged.
@@ -2176,17 +2241,17 @@ mod tests {
         assert_eq!(project.layers.len(), 1);
     }
 
-    /// 007-T0.3 — Saving a default project produces `schema_version: 14`.
+    /// 008-T1.2 — Saving a default project produces `schema_version: 15`.
     #[test]
-    fn new_project_saves_with_schema_version_14() {
+    fn new_project_saves_with_schema_version_15() {
         use crate::project::Project;
 
         let project = Project::default();
         let json_value = serde_json::to_value(&project).expect("serialize project");
         assert_eq!(
             json_value["schema_version"],
-            serde_json::json!(14u32),
-            "a freshly created project must serialize with schema_version 14"
+            serde_json::json!(15u32),
+            "a freshly created project must serialize with schema_version 15"
         );
     }
 
@@ -2257,7 +2322,7 @@ mod tests {
         assert_eq!(
             migrated["schema_version"],
             serde_json::json!(CURRENT_SCHEMA_VERSION),
-            "schema_version must be bumped to CURRENT_SCHEMA_VERSION (14)"
+            "schema_version must be bumped to CURRENT_SCHEMA_VERSION (15)"
         );
         assert_eq!(
             migrated["rig"],
@@ -2302,6 +2367,147 @@ mod tests {
         assert_eq!(
             migrated["rig"], v14["rig"],
             "an already-v14 project's rig must be left untouched"
+        );
+    }
+
+    // ── 008-T1.2: v14 → v15 CanvasSample-params migration ──────────────
+
+    /// A v14 project with a bare-string `"CanvasSample"` fixture migrates
+    /// to v15 with the object form, and the typed `Project` deserialises
+    /// it as `CanvasSample { params: {} }`.
+    #[test]
+    fn migrate_v14_to_v15_rewrites_string_canvas_sample() {
+        let v14 = serde_json::json!({
+            "schema_version": 14,
+            "layers": [],
+            "rig": {
+                "universes": [],
+                "fixtures": [
+                    { "id": 1, "name": "strip-1", "content": "CanvasSample" }
+                ]
+            }
+        });
+        let (migrated, _) = migrate(v14).expect("migrate v14 → v15");
+        assert_eq!(
+            migrated["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            migrated["rig"]["fixtures"][0]["content"],
+            serde_json::json!({"CanvasSample": {"params": {}}}),
+            "bare string form must become the object form"
+        );
+
+        let project: crate::project::Project =
+            serde_json::from_value(migrated).expect("deserialize migrated v15 project");
+        assert_eq!(
+            project.rig.fixtures[0].content,
+            crate::rig::schema::FixtureContent::CanvasSample {
+                params: std::collections::HashMap::new()
+            }
+        );
+    }
+
+    /// The v14 → v15 step must also walk `cues[*].snapshot.rig.fixtures[*]`
+    /// — a cue's snapshot is a whole-project JSON blob that `restore_scene`
+    /// (`src/project/mod.rs`) deserialises directly, without ever calling
+    /// `migrate()`. If the nested snapshot were left with the bare-string
+    /// form, `restore_scene` on a pre-v15 cue would fail to deserialise
+    /// forever once the typed enum stops accepting it.
+    #[test]
+    fn migrate_v14_to_v15_walks_cue_snapshots() {
+        let snapshot_fixture = serde_json::json!({ "id": 7, "content": "CanvasSample" });
+        let v14 = serde_json::json!({
+            "schema_version": 14,
+            "layers": [],
+            "rig": { "universes": [], "fixtures": [] },
+            "cues": [
+                {
+                    "name": "cue-1",
+                    "snapshot": {
+                        "schema_version": 14,
+                        "layers": [],
+                        "rig": { "universes": [], "fixtures": [snapshot_fixture] }
+                    }
+                }
+            ]
+        });
+        let (migrated, _) = migrate(v14).expect("migrate v14 → v15");
+        assert_eq!(
+            migrated["cues"][0]["snapshot"]["rig"]["fixtures"][0]["content"],
+            serde_json::json!({"CanvasSample": {"params": {}}}),
+            "the cue snapshot's nested fixture content must be rewritten too"
+        );
+
+        let project: crate::project::Project =
+            serde_json::from_value(migrated).expect("deserialize migrated v15 project");
+        assert_eq!(project.cues.len(), 1);
+
+        // The load-bearing check: `restore_scene` deserialises the cue's
+        // snapshot Value directly, with no `migrate()` call of its own.
+        let mut restored = project.clone();
+        crate::project::restore_scene(&mut restored, &project.cues[0].snapshot)
+            .expect("restore_scene must succeed on the migrated snapshot");
+        assert_eq!(
+            restored.rig.fixtures[0].content,
+            crate::rig::schema::FixtureContent::CanvasSample {
+                params: std::collections::HashMap::new()
+            }
+        );
+    }
+
+    /// Idempotent: object-shaped `CanvasSample` content (already migrated,
+    /// or freshly authored with non-empty params) is left byte-for-byte
+    /// untouched by a second pass through `migrate`.
+    #[test]
+    fn migrate_v14_to_v15_idempotent_on_object_form() {
+        let v15 = serde_json::json!({
+            "schema_version": 15,
+            "layers": [],
+            "rig": {
+                "universes": [],
+                "fixtures": [
+                    { "id": 1, "content": {"CanvasSample": {"params": {"inset": 0.1}}} }
+                ]
+            }
+        });
+        let before = v15["rig"].clone();
+        let (migrated, _) = migrate(v15).expect("migrate v15 (no-op)");
+        assert_eq!(
+            migrated["rig"], before,
+            "object-shaped CanvasSample content must be left untouched"
+        );
+    }
+
+    /// `Solid` / `Effect` content was never a bare string, so it must be
+    /// untouched by the v14 → v15 step.
+    #[test]
+    fn migrate_v14_to_v15_leaves_solid_and_effect_untouched() {
+        let v14 = serde_json::json!({
+            "schema_version": 14,
+            "layers": [],
+            "rig": {
+                "universes": [],
+                "fixtures": [
+                    { "id": 1, "content": {"Solid": {"rgb": [1, 2, 3]}} },
+                    {
+                        "id": 2,
+                        "content": {
+                            "Effect": {
+                                "effect_id": "chase",
+                                "params": {},
+                                "palette": "sunset"
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+        let before = v14["rig"]["fixtures"].clone();
+        let (migrated, _) = migrate(v14).expect("migrate v14 → v15");
+        assert_eq!(
+            migrated["rig"]["fixtures"], before,
+            "Solid/Effect content must be untouched by the CanvasSample migration"
         );
     }
 

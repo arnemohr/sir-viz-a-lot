@@ -4794,6 +4794,25 @@ mod tests {
         let _ = reverse.apply(&mut p);
         let after = serde_json::to_value(&p).unwrap();
         assert_eq!(before, after);
+
+        // 008-T1.2 — same rule, exercised across into/out of the third
+        // variant: Effect -> CanvasSample{params} -> Effect.
+        let before2 = serde_json::to_value(&p).unwrap();
+        let mut cs_params = std::collections::HashMap::new();
+        cs_params.insert("inset".to_string(), 0.2f32);
+        cs_params.insert("gain".to_string(), 1.5f32);
+        let canvas_content = crate::rig::schema::FixtureContent::CanvasSample { params: cs_params };
+        let mutation2 = p
+            .set_fixture_content_mutation(
+                crate::rig::schema::RigFixtureId(1),
+                canvas_content.clone(),
+            )
+            .expect("fixture 1 exists");
+        let reverse2 = mutation2.apply(&mut p);
+        assert_eq!(p.rig.fixtures[0].content, canvas_content);
+        let _ = reverse2.apply(&mut p);
+        let after2 = serde_json::to_value(&p).unwrap();
+        assert_eq!(before2, after2);
     }
 
     #[test]
@@ -6642,11 +6661,18 @@ mod tests {
                 start_channel: u16,
                 color_order_pick: u8,
             },
-            /// 007-T2.1 — content-source edit of the first fixture, if
-            /// any; exercises the Solid <-> Effect whole-enum Reverse.
+            /// 007-T2.1/008-T1.2 — content-source edit of the first
+            /// fixture, if any; exercises the Solid <-> Effect <->
+            /// CanvasSample whole-enum Reverse. `pick % 3` selects the
+            /// variant; `inset`/`gain` seed CanvasSample's params (finite
+            /// ranges only — the whole-enum `debug_assert!` compares
+            /// `HashMap<String, f32>` by `PartialEq`, and `NaN != NaN`
+            /// would fail it spuriously).
             SetFixtureContent {
-                as_effect: bool,
+                pick: u8,
                 rgb: [u8; 3],
+                inset: f32,
+                gain: f32,
             },
             /// 007-T2.1 — swap-by-move the first two fixtures, if
             /// `rig.fixtures.len() >= 2`.
@@ -7336,21 +7362,32 @@ mod tests {
                         project.set_gamma_mutation(project.gamma) // no-op fallback
                     }
                 }
-                // 007-T2.1 — SetFixtureContent: exercises the Solid <->
-                // Effect whole-enum Reverse; falls back to a no-op when the
-                // rig is empty.
-                MutationKind::SetFixtureContent { as_effect, rgb } => {
+                // 007-T2.1/008-T1.2 — SetFixtureContent: exercises the
+                // Solid <-> Effect <-> CanvasSample whole-enum Reverse;
+                // falls back to a no-op when the rig is empty.
+                MutationKind::SetFixtureContent {
+                    pick,
+                    rgb,
+                    inset,
+                    gain,
+                } => {
                     if let Some(fixture) = project.rig.fixtures.first() {
                         use crate::rig::schema::FixtureContent;
                         let id = fixture.id;
-                        let content = if *as_effect {
-                            FixtureContent::Effect {
+                        let content = match pick % 3 {
+                            0 => FixtureContent::Solid { rgb: *rgb },
+                            1 => FixtureContent::Effect {
                                 effect_id: "rainbow".to_string(),
                                 params: std::collections::HashMap::new(),
                                 palette: "spectrum".to_string(),
+                            },
+                            _ => {
+                                let mut params = std::collections::HashMap::new();
+                                params.insert("inset".to_string(), *inset);
+                                params.insert("gain".to_string(), *gain);
+                                params.insert("edge".to_string(), 1.0);
+                                FixtureContent::CanvasSample { params }
                             }
-                        } else {
-                            FixtureContent::Solid { rgb: *rgb }
                         };
                         project
                             .set_fixture_content_mutation(id, content)
@@ -7863,9 +7900,14 @@ mod tests {
                         color_order_pick,
                     },
                 ),
-                (any::<bool>(), any::<[u8; 3]>()).prop_map(|(as_effect, rgb)| {
-                    MutationKind::SetFixtureContent { as_effect, rgb }
-                }),
+                (any::<u8>(), any::<[u8; 3]>(), -0.5f32..0.5, 0f32..4.0).prop_map(
+                    |(pick, rgb, inset, gain)| MutationKind::SetFixtureContent {
+                        pick,
+                        rgb,
+                        inset,
+                        gain,
+                    },
+                ),
                 Just(MutationKind::ReorderRigFixture),
                 any::<u8>().prop_map(|label_pick| MutationKind::AddUniverse { label_pick }),
                 Just(MutationKind::RemoveUniverse),

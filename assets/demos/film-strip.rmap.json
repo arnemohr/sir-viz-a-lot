@@ -1,9 +1,9 @@
 {
-  "schema_version": 14,
+  "schema_version": 15,
   "layers": [
     {
       "id": "demo_film_strip_frame_1",
-      "name": "Frame 1 \u00b7 Stripes",
+      "name": "Frame 1 · Stripes",
       "kind": {
         "Image": {
           "path": "film-strip/frame-1.jpg",
@@ -175,7 +175,7 @@
     },
     {
       "id": "demo_film_strip_frame_2",
-      "name": "Frame 2 \u00b7 Rings",
+      "name": "Frame 2 · Rings",
       "kind": {
         "Image": {
           "path": "film-strip/frame-2.jpg",
@@ -347,7 +347,7 @@
     },
     {
       "id": "demo_film_strip_frame_3",
-      "name": "Frame 3 \u00b7 Steps",
+      "name": "Frame 3 · Steps",
       "kind": {
         "Image": {
           "path": "film-strip/frame-3.jpg",
@@ -519,7 +519,7 @@
     },
     {
       "id": "demo_film_strip_frame_4",
-      "name": "Frame 4 \u00b7 Spiral",
+      "name": "Frame 4 · Spiral",
       "kind": {
         "Image": {
           "path": "film-strip/frame-4.jpg",

@@ -153,6 +153,13 @@ impl Palette {
 pub struct Params<'a>(&'a HashMap<String, f32>);
 
 impl<'a> Params<'a> {
+    /// Public constructor — 008-T1.5's `RigRuntime::tick` builds a `Params`
+    /// from a `CanvasSample` fixture's param map outside this module, so
+    /// the tuple field itself stays private.
+    pub fn new(map: &'a HashMap<String, f32>) -> Self {
+        Self(map)
+    }
+
     pub fn get(&self, desc: &ParamDesc) -> f32 {
         let v = self.0.get(desc.key).copied().unwrap_or(desc.default);
         v.clamp(desc.min, desc.max)
@@ -208,9 +215,11 @@ pub fn find(id: &str) -> Option<&'static dyn StripEffect> {
 ///   unknown `effect_id` falls back to `"rainbow"`, matching
 ///   `FixtureContent::default()`'s choice; an unknown palette id falls
 ///   back to `"spectrum"` via `palettes::find`) and calls its `render`.
-/// - `CanvasSample` is a pending GPU tap (spec §2): renders mid grey
+/// - `CanvasSample` — no tap yet — grey pulse fallback: renders mid grey
 ///   (`0x40`) with a slow 0.5 Hz pulse so it reads as "pending" rather
-///   than a dead/black fixture.
+///   than a dead/black fixture. `rig::tap` (008-T1.1) is the real sampler;
+///   `RigRuntime::tick` (008-T1.5) wires the branch that calls it once a
+///   `CanvasTap` is available, falling back to this pulse otherwise.
 pub fn render_content(content: &FixtureContent, n: usize, input: &EffectInput, out: &mut Vec<Rgb>) {
     out.clear();
     out.resize(n, Rgb::default());
@@ -231,7 +240,7 @@ pub fn render_content(content: &FixtureContent, n: usize, input: &EffectInput, o
             let p = Params(params);
             effect.render(input, &p, pal, out);
         }
-        FixtureContent::CanvasSample => {
+        FixtureContent::CanvasSample { .. } => {
             let pulse = (input.t_secs * 0.5 * std::f32::consts::TAU).sin();
             // 0x40 (mid grey) +/- 0x10 (pulse amplitude).
             let v = (64.0_f32 + 16.0_f32 * pulse).round().clamp(0.0, 255.0) as u8;
@@ -464,7 +473,9 @@ mod tests {
 
     #[test]
     fn render_content_canvas_sample_is_pending_grey() {
-        let content = FixtureContent::CanvasSample;
+        let content = FixtureContent::CanvasSample {
+            params: HashMap::new(),
+        };
         let input = default_input(0.0);
         let mut out = Vec::new();
         render_content(&content, 4, &input, &mut out);

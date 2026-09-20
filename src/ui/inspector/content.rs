@@ -59,7 +59,7 @@ impl InspectorSection for ContentSection {
                 params,
                 palette,
             } => effect_rows(ui, cx, id, effect_id, params, palette),
-            FixtureContent::CanvasSample => {
+            FixtureContent::CanvasSample { .. } => {
                 ui.label(
                     egui::RichText::new(
                         "Pending GPU tap \u{2014} samples the composited canvas at this \
@@ -81,7 +81,7 @@ fn source_label(c: &FixtureContent) -> &'static str {
     match c {
         FixtureContent::Solid { .. } => "Solid",
         FixtureContent::Effect { .. } => "Effect",
-        FixtureContent::CanvasSample => "Canvas sample",
+        FixtureContent::CanvasSample { .. } => "Canvas sample",
     }
 }
 
@@ -113,12 +113,14 @@ fn source_combo(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, current: &Fix
                     }
                     let canvas_resp = ui
                         .selectable_label(
-                            matches!(current, FixtureContent::CanvasSample),
+                            matches!(current, FixtureContent::CanvasSample { .. }),
                             "Canvas sample",
                         )
                         .on_hover_text("pending GPU tap");
                     if canvas_resp.clicked() {
-                        staged = Some(FixtureContent::CanvasSample);
+                        staged = Some(FixtureContent::CanvasSample {
+                            params: HashMap::new(),
+                        });
                     }
                 });
         });

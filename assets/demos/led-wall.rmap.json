@@ -1,5 +1,5 @@
 {
-  "schema_version": 14,
+  "schema_version": 15,
   "layers": [
     {
       "id": "demo_led_wall_backdrop",
@@ -236,7 +236,7 @@
     "fixtures": [
       {
         "id": 1,
-        "name": "Strip A \u2014 bottom",
+        "name": "Strip A — bottom",
         "kind": {
           "Strip": {
             "count": 100,
@@ -270,7 +270,7 @@
       },
       {
         "id": 2,
-        "name": "Strip B \u2014 top",
+        "name": "Strip B — top",
         "kind": {
           "Strip": {
             "count": 100,
@@ -304,7 +304,7 @@
       },
       {
         "id": 3,
-        "name": "Panel \u2014 right",
+        "name": "Panel — right",
         "kind": {
           "Panel": {
             "cols": 16,
