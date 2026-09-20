@@ -291,6 +291,14 @@ pub struct ControlPanelInputs {
     ///
     /// Consumed by 007-T2.5's rig stage overlay (`ui::stage::rig`).
     pub rig_frame: Option<std::sync::Arc<crate::rig::runtime::RigFrame>>,
+    /// 008-T1.6 — the newest canvas tap (192×108 tone-mapped downsample of
+    /// the shared canvas), for UI that wants to show what the rig sampled.
+    /// `None` before the first rendered frame. Holding the `Arc` here does
+    /// defeat the readback ring's in-place buffer reuse for one frame — that
+    /// is deliberate and cheap: `ControlPanelInputs` is rebuilt every frame
+    /// and dropped at the end of it, never stored, so the next `collect`
+    /// finds a uniquely-owned `Arc` again.
+    pub canvas_tap: Option<std::sync::Arc<crate::rig::tap::CanvasTap>>,
     /// P6.4.1 — snapshot of the transport state for three-state tile rendering.
     /// `None` when transport is not yet initialised or in a non-Editing state.
     pub transport: Option<crate::transport::TransportState>,

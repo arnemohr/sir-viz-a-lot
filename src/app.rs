@@ -521,6 +521,18 @@ struct EditingState {
     /// `RigFrame` through `ControlPanelInputs::rig_frame` and Art-Net sends
     /// the same frame's packed universes. See `src/rig/runtime.rs`.
     rig_runtime: crate::rig::runtime::RigRuntime,
+    /// 008-T1.6 — the GPU half of the canvas-sample seam: a 192×108
+    /// box-filtered, master-tone-mapped downsample of the shared canvas
+    /// (`warp_rt`), read back asynchronously and handed to `rig_runtime`.
+    /// Two call-order rules (spec 008 §Architecture), both load-bearing:
+    /// `record` runs on the passes-1-4 encoder *between*
+    /// `compositor.composite` and that encoder's `queue.submit`
+    /// (`map_buffer_on_submit` binds to the submission carrying it), and
+    /// `collect` runs at the top of `tick_rig` on **every** frame —
+    /// blackout / freeze / test-pattern frames included — or the readback
+    /// ring wedges with no free slot. `rebind` after `warp_rt_view` is
+    /// recreated (`resize_m5_gpu`). Ungated: the tap is not lighting-gated.
+    canvas_tap: crate::render::canvas_tap::CanvasTapPass,
     /// 007-T2.4 — one background Art-Net sender per configured universe
     /// destination. Created lazily on first send, dropped (and joined) when
     /// no universe names that destination any more.
@@ -834,6 +846,20 @@ impl EditingState {
     /// (`Rc<RefCell<…>>`), while reading the flag covers *every* blackout
     /// path (key, MIDI, OSC, perform bar) with the same in-frame timing.
     fn tick_rig(&mut self) {
+        // 008-T1.6 — drive the canvas-tap readback ring forward and take the
+        // newest tap. This runs *every* frame, before the render branch
+        // below picks blackout / freeze / test-pattern / normal: those
+        // branches record no new tap, but the already-in-flight slots still
+        // need polling or the ring wedges with nothing free to acquire.
+        //
+        // Producer contract (spec 008 §Architecture): `None` only before the
+        // first rendered frame; afterwards always the latest tap, never a
+        // gap. The consumer never caches it — `tap` is borrowed for this
+        // tick and dropped at the end of this function so the next
+        // `collect` can recycle the allocation in place via `Arc::get_mut`.
+        let tap = self.canvas_tap.collect(&self.renderer.gpu.device);
+        self.trace_canvas_tap(tap.as_deref());
+
         // The clock's `elapsed` is monotonic since project load — the
         // `t_secs` the effects registry (007-T2.2) expects.
         let t_secs = self.clock.elapsed().as_secs_f32();
@@ -865,12 +891,44 @@ impl EditingState {
         };
 
         self.rig_runtime.set_blackout(self.output_state.blackout);
-        let frame = self.rig_runtime.tick(&self.project.rig, &input, None); // 008-T1.6 wires the real tap
+        let frame = self
+            .rig_runtime
+            .tick(&self.project.rig, &input, tap.as_deref());
         #[cfg(feature = "lighting")]
         self.rig_artnet
             .send(&self.project.rig, &frame.report.frames);
         #[cfg(not(feature = "lighting"))]
         let _ = frame;
+        // `tap` dies here: the rig has already copied what it needs, and the
+        // UI's clone (`ControlPanelInputs::canvas_tap`) lives less than a
+        // frame, so the next `collect` finds a uniquely-owned `Arc`.
+    }
+
+    /// 008-T1.6 — once a second, one `trace!` line proving the readback ring
+    /// is still turning: `seq` must keep advancing across a window resize
+    /// (`rebind` deliberately leaves in-flight slots alone), `in_flight`
+    /// must stay below `SLOTS`, and `skipped` must fall back to 0.
+    fn trace_canvas_tap(&self, tap: Option<&crate::rig::tap::CanvasTap>) {
+        use std::cell::Cell;
+        thread_local! {
+            static LAST: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+        }
+        let now = std::time::Instant::now();
+        let due = LAST.with(|l| match l.get() {
+            Some(prev) if now.duration_since(prev) < std::time::Duration::from_secs(1) => false,
+            _ => {
+                l.set(Some(now));
+                true
+            }
+        });
+        if due {
+            tracing::trace!(
+                "canvas_tap seq={} in_flight={} skipped={}",
+                tap.map_or(0, |t| t.seq),
+                self.canvas_tap.in_flight(),
+                self.canvas_tap.skipped_frames(),
+            );
+        }
     }
 }
 
@@ -2012,6 +2070,9 @@ struct RenderGraph {
     treatment_pipeline: crate::render::treatments::TreatmentPipeline,
     warp_rt: wgpu::Texture,
     warp_rt_view: wgpu::TextureView,
+    /// 008-T1.6 — built here (right after the warp render target, whose
+    /// view it binds) so `EditingState.canvas_tap` arrives fully formed.
+    canvas_tap: crate::render::canvas_tap::CanvasTapPass,
     layers: Vec<LayerState>,
     /// P0.4.2 — texture-upload queue for video workers and future NDI receivers.
     /// Allocated here so it outlives the individual layer states; moved into
@@ -2051,6 +2112,14 @@ fn init_render_graph(
     let treatment_pipeline =
         crate::render::treatments::TreatmentPipeline::new(device, surface_format);
     let (warp_rt, warp_rt_view) = make_warp_render_target(device, w, h, surface_format);
+    // 008-T1.6 — the canvas tap binds `warp_rt_view` directly, so it is built
+    // immediately after it and re-bound whenever `resize_m5_gpu` replaces it.
+    let canvas_tap = crate::render::canvas_tap::CanvasTapPass::new(
+        device,
+        surface_format,
+        (w, h),
+        &warp_rt_view,
+    );
     // P0.4.2 — create the shared texture-upload queue before rebuild_layers
     // so we can hand a sender clone to each Video worker.
     let upload_queue = crate::render::texture_upload::TextureUploadQueue::new();
@@ -2079,6 +2148,7 @@ fn init_render_graph(
         treatment_pipeline,
         warp_rt,
         warp_rt_view,
+        canvas_tap,
         layers,
         upload_queue,
         image_texture_cache,
@@ -2427,6 +2497,7 @@ fn assemble_editing_state(
         overlay: graph.overlay,
         warp_rt: graph.warp_rt,
         warp_rt_view: graph.warp_rt_view,
+        canvas_tap: graph.canvas_tap,
         control_panel,
         ui_state: crate::ui::UiState::default(),
         clock: Clock::new(),
@@ -3266,6 +3337,13 @@ fn resize_m5_gpu(state: &mut EditingState) {
     let (tex, view) = make_warp_render_target(device, w, h, fmt);
     state.warp_rt = tex;
     state.warp_rt_view = view;
+    // 008-T1.6 — the tap's bind group holds the *old* view; re-point it at the
+    // replacement. Only the bind group and the recorded source size change —
+    // the tap texture and any in-flight readback slots survive, so `seq` keeps
+    // advancing straight through a resize.
+    state
+        .canvas_tap
+        .rebind(&state.renderer.gpu.device, (w, h), &state.warp_rt_view);
     for (i, layer) in state.layers.iter_mut().enumerate() {
         if i >= state.project.layers.len() {
             break;
@@ -3728,6 +3806,11 @@ fn render_m5_pipeline(
     overlay_selected: Option<usize>,
     overlay_enabled: bool,
     warp_rt_view: &wgpu::TextureView,
+    // 008-T1.6 — recorded on the passes-1-4 encoder, after the compositor
+    // has written `warp_rt_view` and before that encoder is submitted. Tone
+    // comes from `ToneParams::master_of(project)`, computed inside so the
+    // call site stays a plain `&mut state.canvas_tap`.
+    canvas_tap: &mut crate::render::canvas_tap::CanvasTapPass,
     color: &ColorPipeline,
     blur: &BlurPipeline,
     transform: &TransformPipeline,
@@ -4082,6 +4165,19 @@ fn render_m5_pipeline(
             bg,
             warp_rt_view,
             &composite_inputs,
+        );
+
+        // 008-T1.6 — pass 4b, the canvas tap: a 192×108 box-filtered,
+        // master-tone-mapped downsample of the canvas the compositor just
+        // wrote, plus the GPU→CPU copy that carries it to `RigRuntime::tick`.
+        // It must go on *this* encoder and before its submit:
+        // `map_buffer_on_submit` only fires for the submission carrying it.
+        // `false` means the readback ring was full — a skipped frame, not an
+        // error; the rig keeps the previous tap.
+        let _tap_recorded = canvas_tap.record(
+            &renderer.gpu.queue,
+            &mut encoder,
+            crate::render::canvas_tap::ToneParams::master_of(project),
         );
 
         // Submit passes 1-4. The warp_rt is now ready for gamma sampling.
@@ -4702,6 +4798,10 @@ fn handle_editing_window_event(
                     dmx_universe_activity: state.rig_artnet.activity().clone(),
                     // 007-T2.4 — the frame the stage overlay draws.
                     rig_frame: state.rig_runtime.last_arc(),
+                    // 008-T1.6 — the tap the rig sampled this frame. Cloned,
+                    // not borrowed; dropped with `inputs` at the end of the
+                    // frame so the readback ring can recycle the allocation.
+                    canvas_tap: state.canvas_tap.latest(),
                     // P6.4.1 — transport state snapshot for 3-state cue tile rendering.
                     transport: Some(state.transport.clone()),
                 };
@@ -5595,6 +5695,7 @@ fn handle_editing_window_event(
                     overlay_selected,
                     overlay_enabled,
                     &state.warp_rt_view,
+                    &mut state.canvas_tap,
                     &state.color_pipeline,
                     &state.blur_pipeline,
                     &state.transform_pipeline,

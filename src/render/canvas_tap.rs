@@ -100,13 +100,12 @@ pub struct ToneParams {
     pub contrast: f32,
 }
 
-// 008-T1.4: `master_of` is called by T1.6 (`render_m5_pipeline` passes
-// `ToneParams::master_of(project)` into `record`); `IDENTITY` by the
-// headless goldens and T1.8's perf harness. Neither has a binary-crate
-// caller until T1.6 lands.
-#[allow(dead_code)]
 impl ToneParams {
     /// No-op tone: `pow(c, 1/1) * 1 + 0 == c`.
+    // 008-T1.6: genuinely test-only, like `RingState::{state, len}` — the
+    // unit tests, the headless goldens and T1.8's perf harness build it; the
+    // binary always renders with `master_of(project)`.
+    #[allow(dead_code)]
     pub const IDENTITY: Self = Self {
         gamma: 1.0,
         brightness: 0.0,
@@ -397,11 +396,6 @@ const SKIP_WARN_FRAMES: u64 = 60;
 /// Never blocks: `collect` polls with `PollType::Poll` and gives up for
 /// this frame if nothing is ready. Never panics: every failure path warns
 /// once and keeps handing out the previous tap.
-// 008-T1.4: constructed and driven by T1.6 (`EditingState.canvas_tap`) and
-// measured by T1.8 (`perf_canvas_tap_overhead`). Until those land the
-// binary crate's dead-code pass sees no caller; the library crate and the
-// headless GPU tests do.
-#[allow(dead_code)]
 pub struct CanvasTapPass {
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
@@ -409,6 +403,9 @@ pub struct CanvasTapPass {
     /// 32-byte `TapUniforms`; rewritten only when the packed bytes change.
     uniform: wgpu::Buffer,
     last_uniform: [u8; 32],
+    // 008-T1.6: read only by `format()` below — a `gpu-tests` consumer, so
+    // the default-feature binary build sees no caller.
+    #[allow(dead_code)]
     tap_format: wgpu::TextureFormat,
     tap_tex: wgpu::Texture,
     tap_view: wgpu::TextureView,
@@ -426,9 +423,6 @@ pub struct CanvasTapPass {
     skipped_frames: u64,
 }
 
-// 008-T1.4: see the note on `CanvasTapPass` — reachable from T1.6/T1.8
-// onward, and from the library crate (headless GPU tests) today.
-#[allow(dead_code)]
 impl CanvasTapPass {
     /// Builds the pipeline, the tap render target (format derived from
     /// `surface_format` via [`tap_format_for`]) and the readback ring.
@@ -816,20 +810,26 @@ impl CanvasTapPass {
         self.latest.clone()
     }
 
-    /// The tap render target's view — the 192×108 tone-mapped canvas
-    /// thumbnail, reusable by the cue thumbnail / Perform feed follow-ups.
-    pub fn texture_view(&self) -> &wgpu::TextureView {
-        &self.tap_view
+    /// Slots whose async map has not completed yet.
+    pub fn in_flight(&self) -> usize {
+        self.ring.in_flight()
     }
 
     /// The tap texture's format ([`tap_format_for`] of the surface format).
+    // 008-T1.6: used by the `gpu-tests`-gated headless goldens
+    // (`tests/headless_gpu.rs`) to read the tap back in the right format;
+    // the binary never needs it.
+    #[allow(dead_code)]
     pub fn format(&self) -> wgpu::TextureFormat {
         self.tap_format
     }
 
-    /// Slots whose async map has not completed yet.
-    pub fn in_flight(&self) -> usize {
-        self.ring.in_flight()
+    /// Consecutive [`record`](Self::record) calls that found the ring full,
+    /// reset to 0 by the next one that did not. 008-T1.6's once-a-second
+    /// trace line reports it, so a wedged ring shows up in the log before
+    /// [`SKIP_WARN_FRAMES`] trips the warning.
+    pub fn skipped_frames(&self) -> u64 {
+        self.skipped_frames
     }
 }
 

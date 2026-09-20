@@ -344,7 +344,12 @@ fn canvas_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, params: &HashM
     }
 
     ui.add_space(theme::SP_1);
-    match cx.inputs.rig_frame.as_ref().and_then(|f| f.tap_dims) {
+    // 008-T1.6 — read the tap from the producer side (`ControlPanelInputs`
+    // carries the frame's `Arc<CanvasTap>`) rather than from
+    // `RigFrame::tap_dims`: same object, but honest on a frame the rig
+    // skipped. The clone lives less than a frame, so the readback ring still
+    // recycles its buffer in place.
+    match cx.inputs.canvas_tap.as_ref().map(|t| [t.width, t.height]) {
         Some([w, h]) => {
             primitives::chip(
                 ui,
