@@ -11,6 +11,9 @@ pub fn sections() -> Vec<Box<dyn BrowserSection>> {
         Box::new(layers::LayersSection),
         Box::new(rig::RigSection),
         Box::new(cues::CuesSection),
+        // 011-T4.6 — Pioneer DJ Link decks.
+        #[cfg(feature = "djlink")]
+        Box::new(super::decks::DecksSection),
     ]
 }
 

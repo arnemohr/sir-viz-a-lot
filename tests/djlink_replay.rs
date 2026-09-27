@@ -236,3 +236,79 @@ fn clock_locks_to_real_beats() {
     );
     assert!(rms <= 5.0, "rms {rms:.2} ms over {} beats", tracked.len());
 }
+
+/// 011-T4.1 on real traffic: S05 is deck A browsing deck B's USB over
+/// LINK — dbserver end to end. Reassemble every TCP stream to port 1051,
+/// and the codec must decode every message in both directions.
+#[test]
+fn dbserver_codec_decodes_real_link_browse() {
+    use rmap::djlink::dbserver::{Message, kind};
+    use rmap::djlink::pcap::Transport;
+    use std::collections::BTreeMap;
+    let fs = frames("S05-link-browse");
+    // (src, sport, dst, dport) → seq → payload (dedupes pktap doubles).
+    let mut streams: BTreeMap<
+        (std::net::Ipv4Addr, u16, std::net::Ipv4Addr, u16),
+        BTreeMap<u32, Vec<u8>>,
+    > = BTreeMap::new();
+    for f in &fs {
+        if let Transport::Tcp {
+            sport, dport, seq, ..
+        } = f.transport
+        {
+            if (sport == 1051 || dport == 1051) && !f.payload.is_empty() {
+                streams
+                    .entry((f.src, sport, f.dst, dport))
+                    .or_default()
+                    .insert(seq, f.payload.clone());
+            }
+        }
+    }
+    assert!(!streams.is_empty(), "S05 carries dbserver traffic");
+    let mut total = 0usize;
+    let mut kinds = std::collections::BTreeSet::new();
+    for (key, segs) in &streams {
+        let mut data: Vec<u8> = Vec::new();
+        let mut next: Option<u32> = None;
+        for (seq, p) in segs {
+            match next {
+                Some(n) if *seq < n => {
+                    // Overlapping retransmit: keep only the new tail.
+                    let skip = (n - seq) as usize;
+                    if skip < p.len() {
+                        data.extend_from_slice(&p[skip..]);
+                    }
+                }
+                _ => data.extend_from_slice(p),
+            }
+            next = Some(seq.wrapping_add(p.len() as u32).max(next.unwrap_or(0)));
+        }
+        // Both directions open with the 5-byte greeting (number field 1).
+        let mut at = if data.starts_with(&[0x11, 0, 0, 0, 1]) {
+            5
+        } else {
+            0
+        };
+        while at < data.len() {
+            match Message::decode(&data[at..]) {
+                Ok(Some((m, used))) => {
+                    kinds.insert(m.kind);
+                    total += 1;
+                    at += used;
+                }
+                Ok(None) => break, // capture ended mid-message
+                Err(e) => panic!("{key:?} at {at}: {e:?}"),
+            }
+        }
+    }
+    assert!(total > 50, "{total} messages");
+    for k in [
+        kind::SETUP,
+        kind::AVAILABLE,
+        kind::RENDER,
+        kind::MENU_ITEM,
+        kind::MENU_FOOTER,
+    ] {
+        assert!(kinds.contains(&k), "missing {k:#06x} in {kinds:x?}");
+    }
+}

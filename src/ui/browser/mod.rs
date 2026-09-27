@@ -15,6 +15,8 @@
 //! an empty state whose copy names the next action (spec §8).
 
 pub mod cues;
+#[cfg(feature = "djlink")]
+pub mod decks;
 pub mod layers;
 pub mod registry;
 pub mod rig;

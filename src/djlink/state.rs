@@ -87,6 +87,14 @@ pub struct Deck {
     pub firmware: String,
     /// Status datagram length (tells the model generation apart).
     pub status_len: usize,
+    /// 011-T4.4 — metadata of the loaded track, once fetched.
+    pub info: Option<std::sync::Arc<super::metadata::TrackInfo>>,
+    /// 011-T5.4 — the loaded track's beat grid (dbserver `2204`).
+    pub grid: Option<std::sync::Arc<Vec<super::dbserver::GridBeat>>>,
+    /// 011-T5.5 — song structure (PSSI), when the export has it.
+    pub structure: Option<std::sync::Arc<super::analysis::SongStructure>>,
+    /// The phrase kind the deck is in now.
+    pub phrase: Option<String>,
 }
 
 impl Deck {
@@ -108,6 +116,10 @@ impl Deck {
             last_beat: None,
             firmware: String::new(),
             status_len: 0,
+            info: None,
+            grid: None,
+            structure: None,
+            phrase: None,
         }
     }
 }
@@ -309,7 +321,21 @@ impl DjLinkState {
         if deck.track != track {
             deck.track = track;
             deck.track_seq = deck.track_seq.wrapping_add(1);
+            deck.info = None;
+            deck.grid = None;
+            deck.structure = None;
+            deck.phrase = None;
             events.push(DjEvent::TrackLoaded { player: n, track });
+        }
+        // 011-T5.5 — phrase tracking from the absolute beat number.
+        if let (Some(st), Some(beat)) = (deck.structure.as_ref(), deck.beat_number) {
+            let kind = st.phrase_at(beat).map(|p| p.kind.clone());
+            if kind != deck.phrase {
+                deck.phrase = kind.clone();
+                if let Some(kind) = kind {
+                    events.push(DjEvent::Phrase { player: n, kind });
+                }
+            }
         }
         let was_master = deck.master;
         deck.master = s.is_master();
@@ -343,6 +369,36 @@ impl DjLinkState {
         }
         self.master = master;
         events.push(DjEvent::MasterChanged(master));
+    }
+
+    /// 011-T4.4 — fold in fetched metadata / analysis for `player`, if the
+    /// deck still has `track` loaded (a late reply for an old track is
+    /// dropped).
+    pub fn apply_meta(
+        &mut self,
+        player: u8,
+        track: TrackRef,
+        info: Option<std::sync::Arc<super::metadata::TrackInfo>>,
+        grid: Option<std::sync::Arc<Vec<super::dbserver::GridBeat>>>,
+        structure: Option<std::sync::Arc<super::analysis::SongStructure>>,
+        events: &mut Vec<DjEvent>,
+    ) {
+        let Some(deck) = self.decks.get_mut(&player) else {
+            return;
+        };
+        if deck.track != Some(track) {
+            return;
+        }
+        if grid.is_some() {
+            deck.grid = grid;
+        }
+        if structure.is_some() {
+            deck.structure = structure;
+        }
+        if let Some(info) = info {
+            deck.info = Some(info.clone());
+            events.push(DjEvent::Metadata { player, info });
+        }
     }
 
     /// Drop devices whose last keep-alive is older than [`DEVICE_EXPIRY`].

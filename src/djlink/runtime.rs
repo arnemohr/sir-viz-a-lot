@@ -124,6 +124,8 @@ pub struct Summary {
     pub locked_to: Option<u8>,
     /// RMS phase error of the lock, in ms.
     pub lock_rms_ms: f64,
+    /// Last metadata problem (Tier 2), for Diagnostics.
+    pub meta_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -136,10 +138,39 @@ pub struct DeckSummary {
     pub beat_in_bar: u8,
     pub track: Option<super::state::TrackRef>,
     pub firmware: String,
+    /// "Title — Artist" once metadata arrived.
+    pub title: Option<String>,
+    pub phrase: Option<String>,
+}
+
+/// 011-T4.4 — one metadata fetch for the worker.
+#[derive(Debug, Clone)]
+pub(crate) struct MetaRequest {
+    pub player: u8,
+    pub track: super::state::TrackRef,
+    pub target_ip: Ipv4Addr,
+    /// Player number to present, `None` when none is usable (4 real
+    /// players): the worker then reports why instead of asking.
+    pub asking: Option<u8>,
+}
+
+/// 011-T4.4 — what the worker found.
+#[derive(Debug, Clone)]
+pub(crate) struct MetaReply {
+    pub player: u8,
+    pub track: super::state::TrackRef,
+    pub info: Option<Arc<super::metadata::TrackInfo>>,
+    pub grid: Option<Arc<Vec<super::dbserver::GridBeat>>>,
+    pub structure: Option<Arc<super::analysis::SongStructure>>,
+    pub error: Option<String>,
 }
 
 pub struct DjLink {
     rx: Receiver<Received>,
+    meta_tx: Sender<MetaRequest>,
+    meta_rx: Receiver<MetaReply>,
+    /// Last metadata problem, for Diagnostics.
+    meta_error: Option<String>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     shared: Arc<Shared>,
@@ -185,6 +216,16 @@ impl DjLink {
                     .spawn(move || recv_loop(sock, logical, tx, fwd, stop, shared))?,
             );
         }
+        let (meta_tx, meta_req_rx) = bounded::<MetaRequest>(64);
+        let (meta_reply_tx, meta_rx) = bounded::<MetaReply>(64);
+        {
+            let stop = stop.clone();
+            threads.push(
+                std::thread::Builder::new()
+                    .name("rmap-djl-meta".into())
+                    .spawn(move || meta_loop(meta_req_rx, meta_reply_tx, stop))?,
+            );
+        }
         if cfg.announce {
             let (stop, shared) = (stop.clone(), shared.clone());
             let cfg2 = cfg.clone();
@@ -197,6 +238,9 @@ impl DjLink {
         tracing::info!(?ports, announce = cfg.announce, "DJ Link started");
         Ok(Self {
             rx,
+            meta_tx,
+            meta_rx,
+            meta_error: None,
             stop,
             threads,
             shared,
@@ -224,7 +268,74 @@ impl DjLink {
             self.state.apply(&r, &mut self.events);
         }
         self.state.expire(now, &mut self.events);
+        // 011-T4.4 — fold in finished metadata fetches…
+        while let Ok(m) = self.meta_rx.try_recv() {
+            if let Some(e) = &m.error {
+                self.meta_error = Some(e.clone());
+            }
+            self.state.apply_meta(
+                m.player,
+                m.track,
+                m.info,
+                m.grid,
+                m.structure,
+                &mut self.events,
+            );
+        }
+        // …and ask for every newly loaded rekordbox track.
+        let loads: Vec<(u8, super::state::TrackRef)> = self
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                DjEvent::TrackLoaded {
+                    player,
+                    track: Some(t),
+                } if t.kind == packet::TrackType::Rekordbox => Some((*player, *t)),
+                _ => None,
+            })
+            .collect();
+        for (player, track) in loads {
+            if let Some(req) = self.meta_request(player, track) {
+                let _ = self.meta_tx.try_send(req);
+            }
+        }
         &self.events
+    }
+
+    fn meta_request(&self, player: u8, track: super::state::TrackRef) -> Option<MetaRequest> {
+        let target = self.state.devices.get(&track.src_player)?;
+        let players: Vec<(u8, Option<u8>)> = self
+            .state
+            .devices
+            .values()
+            .filter(|d| !d.is_mixer)
+            .map(|d| {
+                let src = self
+                    .state
+                    .decks
+                    .get(&d.number)
+                    .and_then(|k| k.track)
+                    .map(|t| t.src_player);
+                (d.number, src)
+            })
+            .collect();
+        let own = self.state.own.map(|(n, _)| n);
+        Some(MetaRequest {
+            player,
+            track,
+            target_ip: target.ip,
+            asking: super::dbserver::asking_number(
+                own,
+                target.number,
+                target.is_metadata_limited(),
+                &players,
+            ),
+        })
+    }
+
+    /// The last metadata problem (e.g. "no free player number").
+    pub fn meta_error(&self) -> Option<&str> {
+        self.meta_error.as_deref()
     }
 
     /// This frame's clock corrections from the followed deck. `beats_at`
@@ -312,11 +423,20 @@ impl DjLink {
                     beat_in_bar: d.beat_in_bar,
                     track: d.track,
                     firmware: d.firmware.clone(),
+                    title: d.info.as_ref().map(|i| {
+                        if i.artist.is_empty() {
+                            i.title.clone()
+                        } else {
+                            format!("{} \u{2014} {}", i.title, i.artist)
+                        }
+                    }),
+                    phrase: d.phrase.clone(),
                 })
                 .collect(),
             master: self.state.master,
             locked_to: self.lock.locked_deck(),
             lock_rms_ms: self.lock.stats.rms_error_beats * 60_000.0 / bpm.max(1.0),
+            meta_error: self.meta_error.clone(),
         }
     }
 
@@ -535,6 +655,94 @@ fn announce_loop(
             publish(&iface, &vcdj);
         }
         std::thread::sleep(ANNOUNCE_STEP);
+    }
+}
+
+/// 011-T4.4 — the metadata worker: dbserver fetches off the frame thread,
+/// cached per (source player, slot, rekordbox id).
+fn meta_loop(rx: Receiver<MetaRequest>, tx: Sender<MetaReply>, stop: Arc<AtomicBool>) {
+    use super::dbserver::{self, Client, DbError};
+    use std::collections::HashMap;
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    type Key = (u8, u8, u32);
+    let mut cache: HashMap<Key, MetaReply> = HashMap::new();
+    let mut ports: HashMap<Ipv4Addr, u16> = HashMap::new();
+    while !stop.load(Ordering::Relaxed) {
+        let req = match rx.recv_timeout(RECV_TIMEOUT) {
+            Ok(r) => r,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return,
+        };
+        let key: Key = (
+            req.track.src_player,
+            req.track.slot.byte(),
+            req.track.rekordbox_id,
+        );
+        if let Some(hit) = cache.get(&key) {
+            let mut r = hit.clone();
+            r.player = req.player;
+            let _ = tx.try_send(r);
+            continue;
+        }
+        let mut reply = MetaReply {
+            player: req.player,
+            track: req.track,
+            info: None,
+            grid: None,
+            structure: None,
+            error: None,
+        };
+        let result: Result<(), DbError> = (|| {
+            let asking = req.asking.ok_or(DbError::NoAskingNumber)?;
+            // Players are not ready right after boot: retry the port query
+            // with a growing back-off (1 s, 2 s, 3 s).
+            let port = match ports.get(&req.target_ip) {
+                Some(p) => *p,
+                None => {
+                    let mut last = DbError::NotFound;
+                    let mut found = None;
+                    for attempt in 0..4u64 {
+                        match dbserver::query_port(req.target_ip, TIMEOUT) {
+                            Ok(p) => {
+                                found = Some(p);
+                                break;
+                            }
+                            Err(e) => last = e,
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(last);
+                        }
+                        std::thread::sleep(Duration::from_secs(attempt + 1));
+                    }
+                    let p = found.ok_or(last)?;
+                    ports.insert(req.target_ip, p);
+                    p
+                }
+            };
+            let mut c = Client::connect(req.target_ip, port, asking, TIMEOUT)?;
+            let info = c.track_metadata(req.track.slot, req.track.rekordbox_id)?;
+            reply.info = Some(Arc::new(info));
+            reply.grid = c
+                .beat_grid(req.track.slot, req.track.rekordbox_id)
+                .ok()
+                .map(Arc::new);
+            reply.structure = c
+                .anlz_tag(req.track.slot, req.track.rekordbox_id, "PSSI", "EXT")
+                .ok()
+                .and_then(|b| super::analysis::parse_pssi(&b))
+                .map(Arc::new);
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                cache.insert(key, reply.clone());
+            }
+            Err(e) => {
+                tracing::info!(player = req.player, error = %e, "DJ Link metadata unavailable");
+                reply.error = Some(e.to_string());
+            }
+        }
+        let _ = tx.try_send(reply);
     }
 }
 

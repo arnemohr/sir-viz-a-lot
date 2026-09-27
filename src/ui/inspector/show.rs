@@ -721,6 +721,19 @@ fn djlink_rows(ui: &mut Ui, cx: &mut SectionCx) {
                 );
             });
         });
+        if d.title.is_some() || d.phrase.is_some() {
+            let text = match (&d.title, &d.phrase) {
+                (Some(t), Some(p)) => format!("{t} \u{00b7} {p}"),
+                (Some(t), None) => t.clone(),
+                (None, Some(p)) => p.clone(),
+                (None, None) => String::new(),
+            };
+            ui.label(
+                egui::RichText::new(text)
+                    .small()
+                    .color(theme::TEXT_TERTIARY),
+            );
+        }
         if let Some(t) = d.track {
             resp.response.on_hover_text(format!(
                 "track {} from player {} ({:?}, {:?}) \u{00b7} firmware {}",
@@ -730,6 +743,9 @@ fn djlink_rows(ui: &mut Ui, cx: &mut SectionCx) {
     }
     if s.devices.is_empty() {
         row(ui, "Devices", "none".into(), theme::TEXT_TERTIARY);
+    }
+    if let Some(e) = &s.meta_error {
+        row(ui, "Metadata", e.clone(), theme::WARNING);
     }
     if let Some(n) = s.locked_to {
         row(

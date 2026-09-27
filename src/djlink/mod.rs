@@ -15,7 +15,9 @@
 //! Everything here is behind the `djlink` cargo feature; at runtime it is
 //! off until `[djlink] enabled = true` in `rmap.toml`.
 
+pub mod analysis;
 pub mod clock_lock;
+pub mod dbserver;
 pub mod metadata;
 pub mod net;
 pub mod packet;
