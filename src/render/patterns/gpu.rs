@@ -80,14 +80,41 @@ pub struct PatternFrame {
     /// `Clock::elapsed` seconds — the endless time axis.
     pub time: f32,
     pub bpm: f32,
+    /// 011-T0.4 — the clock's stored beat count (`Clock::beats`). Beat /
+    /// bar phase and `bar_index` come from this, never `time × bpm`.
+    pub beats: f64,
     /// `[low, mid, high, level]` from `AudioBands::from_fft_bands`, or
     /// `None` while no audio provider runs (flags bit 0 clear).
     pub audio: Option<[f32; 4]>,
 }
 
 impl PatternFrame {
+    /// A frame at constant tempo since `t = 0` (`beats = time × bpm / 60`)
+    /// — tests and stills. The live frame uses [`PatternFrame::with_beats`].
     pub fn new(time: f32, bpm: f32, audio: Option<[f32; 4]>) -> Self {
-        Self { time, bpm, audio }
+        // f32 exactly as the pre-011 uniform computed it (goldens stay
+        // bit-identical at constant tempo).
+        let beats = (time * bpm.max(1.0) / 60.0) as f64;
+        Self::with_beats(time, bpm, beats, audio)
+    }
+
+    /// 011-T0.4 — the live frame: the clock's seconds, BPM and beat count.
+    pub fn with_beats(time: f32, bpm: f32, beats: f64, audio: Option<[f32; 4]>) -> Self {
+        Self {
+            time,
+            bpm,
+            beats,
+            audio,
+        }
+    }
+
+    /// The modulator sample for this frame's Pattern params.
+    pub fn time_sample(&self) -> crate::modulators::TimeSample {
+        crate::modulators::TimeSample {
+            t: self.time,
+            bpm: self.bpm,
+            beats: self.beats,
+        }
     }
 }
 
@@ -104,12 +131,12 @@ pub struct PatternUniformValues {
 }
 
 impl PatternUniformValues {
-    /// Build the uniform. Beat/bar derive from time·BPM exactly as
-    /// `tick_rig` and `shared::phase::bar_index` do (4/4), so a bar-locked
-    /// pattern lands on the same downbeat as the CPU path.
+    /// Build the uniform. Beat/bar derive from the clock's beat count
+    /// exactly as `tick_rig` and `shared::phase::bar_index` do (4/4), so a
+    /// bar-locked pattern lands on the same downbeat as the CPU path.
     pub fn uniform(&self) -> PatternUniform {
         let bpm = self.frame.bpm.max(1.0);
-        let beats = self.frame.time * bpm / 60.0;
+        let beats = self.frame.beats;
         let w = self.resolution[0].max(1) as f32;
         let h = self.resolution[1].max(1) as f32;
         let mut params = [[0.0; 4]; 4];
@@ -119,11 +146,11 @@ impl PatternUniformValues {
         PatternUniform {
             time: self.frame.time,
             bpm,
-            beat_phase: beats.fract(),
-            bar_phase: (beats / 4.0).fract(),
+            beat_phase: beats.rem_euclid(1.0) as f32,
+            bar_phase: (beats / 4.0).rem_euclid(1.0) as f32,
             resolution: [w, h],
             aspect: w / h,
-            bar_index: self.frame.time * bpm / 60.0 / 4.0,
+            bar_index: (beats / 4.0) as f32,
             audio: self.frame.audio.unwrap_or([0.0; 4]),
             seed: seed32(self.seed),
             flags: if self.frame.audio.is_some() {

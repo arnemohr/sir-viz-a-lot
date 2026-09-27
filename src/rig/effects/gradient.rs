@@ -83,9 +83,9 @@ impl StripEffect for Gradient {
         let bars = params.get(&PARAMS[4]);
 
         let phase = if sync_bpm {
-            let bpm = if input.bpm > 1.0 { input.bpm } else { 120.0 };
-            let period = (bars * BEATS_PER_BAR * 60.0 / bpm).max(0.05);
-            input.t_secs / period
+            // 011-T0.5 — cycles of `bars` bars on the clock's beat grid.
+            let period_beats = (bars * BEATS_PER_BAR).max(0.05) as f64;
+            (super::shared::phase::beats_f64(input) / period_beats) as f32
         } else {
             input.t_secs * scroll
         };

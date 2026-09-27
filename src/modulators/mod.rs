@@ -121,18 +121,50 @@ pub enum Modulator {
     },
 }
 
-impl Modulator {
-    pub fn value(&self, clock: &Clock) -> f32 {
-        self.value_at(clock.elapsed().as_secs_f32(), clock.bpm())
+/// 011-T0.4 — one reading of the show clock, as a modulator needs it:
+/// musical seconds `t` (Sine / Triangle / Noise), `bpm`, and the stored
+/// beat count `beats` (`Bpm` — its phase must come from the accumulator,
+/// never `t × bpm`, or it drifts after the first tempo change).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimeSample {
+    pub t: f32,
+    pub bpm: f32,
+    pub beats: f64,
+}
+
+impl TimeSample {
+    pub fn from_clock(clock: &Clock) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            t: clock.elapsed_at(now).as_secs_f32(),
+            bpm: clock.bpm(),
+            beats: clock.beats_at(now),
+        }
     }
 
-    /// [`Modulator::value`] from the clock's two readings — musical time
-    /// `t` (seconds) and `bpm`. 009-T5.4a: `RigRuntime::tick` and the
-    /// pattern uniform only carry these two numbers (`EffectInput.t_secs` /
-    /// `.bpm`, `PatternFrame`), not the `Clock` itself; this is the same
-    /// function, so a strip param and an effect-node param bound to the
-    /// same LFO stay in phase.
-    pub fn value_at(&self, t: f32, bpm: f32) -> f32 {
+    /// A sample at constant tempo since `t = 0` (`beats = t × bpm / 60`) —
+    /// tests and stills only; live paths come from the clock.
+    pub fn constant_tempo(t: f32, bpm: f32) -> Self {
+        Self {
+            t,
+            bpm,
+            beats: t as f64 * bpm.max(1e-3) as f64 / 60.0,
+        }
+    }
+}
+
+impl Modulator {
+    pub fn value(&self, clock: &Clock) -> f32 {
+        self.value_at(TimeSample::from_clock(clock))
+    }
+
+    /// [`Modulator::value`] from one clock reading. 009-T5.4a:
+    /// `RigRuntime::tick` and the pattern uniform only carry the reading
+    /// (`EffectInput::time_sample`, `PatternFrame`), not the `Clock`
+    /// itself; this is the same function, so a strip param and an
+    /// effect-node param bound to the same LFO stay in phase.
+    pub fn value_at(&self, s: TimeSample) -> f32 {
+        let TimeSample { t, bpm: _, beats } = s;
         match self {
             Self::Static(v) => *v,
             Self::Sine {
@@ -156,8 +188,11 @@ impl Modulator {
                 amp,
                 offset,
             } => {
-                let beat_period_s = 60.0 / bpm.max(1e-3) * divisor.max(1e-3);
-                waveforms::sine(t, beat_period_s, *amp, 0.0, *offset)
+                // One cycle per `divisor` beats, on the clock's beat grid.
+                // The fraction is taken in f64 so a long show keeps full
+                // precision before the f32 waveform sees it.
+                let cycles = (beats / divisor.max(1e-3) as f64).rem_euclid(1.0) as f32;
+                waveforms::sine(cycles, 1.0, *amp, 0.0, *offset)
             }
             Self::Audio {
                 band,
@@ -208,7 +243,7 @@ impl Modulator {
     }
 }
 
-/// Resolve every modulator in `params` at `(t, bpm)` into `out`, reusing
+/// Resolve every modulator in `params` at `sample` into `out`, reusing
 /// `out`'s keys: when the key set is unchanged since the last call (the
 /// steady state) no key `String` is allocated — values are overwritten in
 /// place. Stale keys are dropped only when the sizes disagree. A
@@ -216,15 +251,14 @@ impl Modulator {
 /// consumers clamp (`Params::get`, `PatternDef::param_array`).
 pub fn resolve_params_into(
     params: &ModParams,
-    t: f32,
-    bpm: f32,
+    sample: TimeSample,
     out: &mut std::collections::HashMap<String, f32>,
 ) {
     if out.len() > params.len() || out.keys().any(|k| !params.contains_key(k)) {
         out.retain(|k, _| params.contains_key(k));
     }
     for (k, m) in params {
-        let v = m.value_at(t, bpm);
+        let v = m.value_at(sample);
         match out.get_mut(k) {
             Some(slot) => *slot = v,
             None => {
@@ -407,6 +441,33 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// 011-T0.4 — the `Bpm` LFO follows the clock's beat grid, so a tempo
+    /// change leaves its value unchanged at the change instant (the old
+    /// `t × bpm` phase jumped by `t × Δbpm / 60` beats).
+    #[test]
+    fn bpm_modulator_is_continuous_across_a_tempo_change() {
+        let m = Modulator::Bpm {
+            divisor: 1.0,
+            amp: 1.0,
+            offset: 0.0,
+        };
+        let mut clock = Clock::for_test(std::time::Duration::from_secs(900), 120.0);
+        let t0 = std::time::Instant::now();
+        let sample = |c: &Clock| TimeSample {
+            t: c.elapsed_at(t0).as_secs_f32(),
+            bpm: c.bpm(),
+            beats: c.beats_at(t0),
+        };
+        let before = m.value_at(sample(&clock));
+        clock.set_bpm_at(t0, 133.0);
+        let after = m.value_at(sample(&clock));
+        assert!((before - after).abs() < 1e-5, "{before} -> {after}");
+        // …and at constant tempo it matches the old seconds-based formula.
+        let s = TimeSample::constant_tempo(1.3, 120.0);
+        let old = waveforms::sine(1.3, 0.5, 1.0, 0.0, 0.0);
+        assert!((m.value_at(s) - old).abs() < 1e-4);
+    }
     use crate::clock::Clock;
 
     #[test]
@@ -571,15 +632,15 @@ mod tests {
     fn resolve_params_into_reuses_keys_and_drops_stale_ones() {
         let mut out = std::collections::HashMap::new();
         let mut params = statics([("a", 1.0), ("b", 2.0)]);
-        resolve_params_into(&params, 0.0, 120.0, &mut out);
+        resolve_params_into(&params, TimeSample::constant_tempo(0.0, 120.0), &mut out);
         let ptr = out.keys().find(|k| *k == "a").unwrap().as_ptr();
         params.insert("a".into(), Modulator::Static(5.0));
-        resolve_params_into(&params, 0.0, 120.0, &mut out);
+        resolve_params_into(&params, TimeSample::constant_tempo(0.0, 120.0), &mut out);
         assert_eq!(out["a"], 5.0);
         assert_eq!(out.keys().find(|k| *k == "a").unwrap().as_ptr(), ptr);
         params.remove("b");
         params.insert("c".into(), Modulator::Static(3.0));
-        resolve_params_into(&params, 0.0, 120.0, &mut out);
+        resolve_params_into(&params, TimeSample::constant_tempo(0.0, 120.0), &mut out);
         let mut keys: Vec<_> = out.keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["a", "c"]);

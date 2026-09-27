@@ -39,7 +39,7 @@ impl Sync {
 /// `app.rs`'s `bar_phase` and `clock::bar_index`).
 #[inline]
 pub fn bar_index(input: &EffectInput) -> f32 {
-    input.t_secs * input.bpm.max(1.0) / 60.0 / 4.0
+    (beats_f64(input) / 4.0) as f32
 }
 
 /// Loop position in `[0, 1)`. `Free` ignores BPM; `Bars` ignores `speed`.
@@ -59,17 +59,41 @@ pub fn phase(input: &EffectInput, speed_cps: f32, sync: Sync) -> f32 {
 
 /// Continuous beat count since the clock's anchor, at this frame's time.
 /// `bar_index` is this divided by 4.
+///
+/// 011-T0.5 — read from [`EffectInput::beats`] (the clock's stored beat
+/// accumulator). Only when it is not supplied (`NaN`: tests, stills) does
+/// this fall back to `t_secs × bpm / 60` — the one sanctioned place that
+/// formula may appear outside `clock.rs` (the phase-site guard allow-lists
+/// it).
+#[inline]
+pub fn beats_f64(input: &EffectInput) -> f64 {
+    if input.beats.is_finite() {
+        input.beats
+    } else {
+        // Computed in f32 exactly as before 011, so stills and goldens that
+        // do not supply a beat count stay bit-identical.
+        (input.t_secs * input.bpm.max(1.0) / 60.0) as f64
+    }
+}
+
+/// [`beats_f64`] as `f32`, the precision effects compute in.
 #[inline]
 pub fn beats(input: &EffectInput) -> f32 {
-    input.t_secs * input.bpm.max(1.0) / 60.0
+    beats_f64(input) as f32
 }
 
 /// Continuous beat count at the *previous* step's time. Equal to [`beats`]
-/// on a fixture's first frame (the runtime seeds `prev_t_secs = t_secs`),
-/// which is what makes every edge helper silent on frame one.
+/// on a fixture's first frame (the runtime seeds `prev_beats = beats`),
+/// which is what makes every edge helper silent on frame one. Read from
+/// the stored [`EffectInput::prev_beats`]; the `NaN` fallback derives it
+/// from `prev_t_secs` like [`beats_f64`].
 #[inline]
 pub fn prev_beats(input: &EffectInput) -> f32 {
-    input.prev_t_secs * input.bpm.max(1.0) / 60.0
+    if input.prev_beats.is_finite() {
+        input.prev_beats as f32
+    } else {
+        input.prev_t_secs * input.bpm.max(1.0) / 60.0
+    }
 }
 
 /// Largest integer `k` with `k * every <= v`, computed so float error never

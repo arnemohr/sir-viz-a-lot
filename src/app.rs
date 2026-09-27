@@ -885,10 +885,13 @@ impl EditingState {
         self.trace_canvas_tap(tap.as_deref());
 
         // The clock's `elapsed` is monotonic since project load — the
-        // `t_secs` the effects registry (007-T2.2) expects.
-        let t_secs = self.clock.elapsed().as_secs_f32();
+        // `t_secs` the effects registry (007-T2.2) expects. 011-T0.5 — beat
+        // phase comes from the clock's stored beat count, read at the same
+        // instant; never `t_secs × bpm` (it drifts after a tempo change).
+        let now = std::time::Instant::now();
+        let t_secs = self.clock.elapsed_at(now).as_secs_f32();
         let bpm = self.clock.bpm().max(1.0);
-        let beats = t_secs * bpm / 60.0;
+        let beats = self.clock.beats_at(now);
         // Bars are 4/4 here, matching `crate::clock::bar_index`.
         // 8 log-spaced FFT bands → the low/mid/high/level shape
         // `rig::effects::AudioBands` exposes (energy_gradient, sparkle); the
@@ -896,8 +899,12 @@ impl EditingState {
         let bands = current_audio_bands();
         let input = crate::rig::effects::EffectInput {
             t_secs,
-            beat_phase: beats.fract(),
-            bar_phase: (beats / 4.0).fract(),
+            beat_phase: beats.rem_euclid(1.0) as f32,
+            bar_phase: (beats / 4.0).rem_euclid(1.0) as f32,
+            beats,
+            // Stateful fixtures get their stored previous beat count from
+            // `RigRuntime::tick`; this is the "no previous frame" case.
+            prev_beats: beats,
             bpm,
             audio: bands.as_ref(),
             // Per-fixture seeding happens inside `RigRuntime::tick`.
@@ -4134,9 +4141,7 @@ fn render_pattern_layer<'l>(
         seed: layer.seed,
         // 009-T5.4a — Modulator params resolved at this frame's musical
         // time, straight into the uniform's 16 slots.
-        params: entry
-            .def
-            .param_array_mod(layer.params, frame.time, frame.bpm),
+        params: entry.def.param_array_mod(layer.params, frame.time_sample()),
     };
     let timestamps = timer.and_then(|t| t.pass_writes(layer.pattern_id));
     lg.render_timed(
@@ -4225,11 +4230,16 @@ fn render_m5_pipeline(
         // 009-T2.4 — show-clock inputs every Pattern layer shares this
         // frame: time and BPM from the same `Clock` the FX presets and
         // `tick_rig` read, audio from the one shared fold.
-        let pattern_frame = crate::render::patterns::PatternFrame::new(
-            clock.elapsed().as_secs_f32(),
-            clock.bpm(),
-            current_audio_bands().map(crate::rig::effects::AudioBands::to_array),
-        );
+        // 011-T0.4 — one clock reading: seconds and the stored beat count.
+        let pattern_frame = {
+            let sample = crate::modulators::TimeSample::from_clock(clock);
+            crate::render::patterns::PatternFrame::with_beats(
+                sample.t,
+                sample.bpm,
+                sample.beats,
+                current_audio_bands().map(crate::rig::effects::AudioBands::to_array),
+            )
+        };
         // 009-T3.4b — claim a timestamp slot for this frame's pattern passes.
         if let Some(t) = pattern_timer.as_deref_mut() {
             t.begin_frame();

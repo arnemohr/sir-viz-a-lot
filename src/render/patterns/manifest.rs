@@ -70,16 +70,15 @@ impl PatternDef {
     }
 
     /// 009-T5.4a — [`PatternDef::param_array`] over the layer's
-    /// `Modulator` params, each evaluated at musical time `t` / `bpm` (the
-    /// frame's `PatternFrame`). Allocation-free: modulators are resolved
-    /// straight into the 16 slots.
+    /// `Modulator` params, each evaluated at the frame's clock reading
+    /// (`PatternFrame::time_sample`). Allocation-free: modulators are
+    /// resolved straight into the 16 slots.
     pub fn param_array_mod(
         &self,
         values: &crate::modulators::ModParams,
-        t: f32,
-        bpm: f32,
+        sample: crate::modulators::TimeSample,
     ) -> [f32; 16] {
-        self.param_array_with(|key| values.get(key).map(|m| m.value_at(t, bpm)))
+        self.param_array_with(|key| values.get(key).map(|m| m.value_at(sample)))
     }
 
     fn param_array_with(&self, lookup: impl Fn(&str) -> Option<f32>) -> [f32; 16] {

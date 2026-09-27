@@ -90,8 +90,8 @@ impl StripEffect for Chase {
         let n_f = (n as f32).max(1.0);
 
         let travel = if sync_bpm {
-            let bpm = if input.bpm > 1.0 { input.bpm } else { 120.0 };
-            let beats = input.t_secs * bpm / 60.0;
+            // 011-T0.5 — the clock's beat count, never `t_secs × bpm`.
+            let beats = super::shared::phase::beats(input);
             speed * beats
         } else {
             speed * input.t_secs

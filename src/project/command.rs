@@ -5160,7 +5160,10 @@ mod tests {
             Modulator::Static(0.4),
             "other keys untouched"
         );
-        let slots = def.param_array_mod(params, 3.0, 120.0);
+        let slots = def.param_array_mod(
+            params,
+            crate::modulators::TimeSample::constant_tempo(3.0, 120.0),
+        );
         assert_eq!(
             slots[arms_slot], arms.min,
             "bound value reaches the uniform"
@@ -5202,9 +5205,17 @@ mod tests {
             panic!("effect")
         };
         let mut resolved = std::collections::HashMap::new();
-        crate::modulators::resolve_params_into(params, 1.0, 120.0, &mut resolved);
+        crate::modulators::resolve_params_into(
+            params,
+            crate::modulators::TimeSample::constant_tempo(1.0, 120.0),
+            &mut resolved,
+        );
         let a = resolved["brightness"];
-        crate::modulators::resolve_params_into(params, 3.0, 120.0, &mut resolved);
+        crate::modulators::resolve_params_into(
+            params,
+            crate::modulators::TimeSample::constant_tempo(3.0, 120.0),
+            &mut resolved,
+        );
         assert!(
             (a - resolved["brightness"]).abs() > 0.5,
             "LFO moves the param"

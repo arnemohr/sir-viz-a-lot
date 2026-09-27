@@ -538,11 +538,16 @@ fn preview_strip(
             } else {
                 120.0
             };
+            // The still preview runs on egui's UI time, not the show clock,
+            // so a constant-tempo beat count is correct here (allow-listed
+            // by the 011-T0.8 phase-site guard).
             let beats = t_secs * bpm / 60.0;
             let input = EffectInput {
                 t_secs,
                 beat_phase: beats.rem_euclid(1.0),
                 bar_phase: (beats / 4.0).rem_euclid(1.0),
+                beats: beats as f64,
+                prev_beats: beats as f64,
                 bpm,
                 audio: None,
                 seed,

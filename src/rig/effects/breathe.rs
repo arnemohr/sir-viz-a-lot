@@ -92,9 +92,9 @@ impl StripEffect for Breathe {
         let hue_drift = params.get(&PARAMS[2]);
         let min_level = params.get(&PARAMS[3]);
 
-        let bpm = if input.bpm > 1.0 { input.bpm } else { 120.0 };
-        let period = (beats * 60.0 / bpm).max(0.05);
-        let phase = (input.t_secs / period).rem_euclid(1.0);
+        // 011-T0.5 — one breath per `beats` beats of the clock's grid.
+        let period_beats = beats.max(0.05) as f64;
+        let phase = (super::shared::phase::beats_f64(input) / period_beats).rem_euclid(1.0) as f32;
         let level = min_level + (1.0 - min_level) * envelope(shape, phase);
 
         let color = palette.sample(hue_drift / 360.0);

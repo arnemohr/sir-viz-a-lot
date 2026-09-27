@@ -221,18 +221,29 @@ struct EffectSlot {
     /// Equal to `t_secs` on the slot's first frame, which is what keeps
     /// every edge helper silent there.
     prev_t: f32,
+    /// 011-T0.5 — the beat count of this slot's previous step —
+    /// `EffectInput::prev_beats`. Stored, never derived from `prev_t × bpm`
+    /// (a tempo step would otherwise fake a jump in `crossed`).
+    prev_beats: f64,
     /// Has this slot's panic already been logged? A panicking effect must
     /// not write 60 warnings a second; cleared with the slot itself.
     warned: bool,
 }
 
 impl EffectSlot {
-    fn new(e: &'static dyn DynStateful, effect_id: &str, n: usize, t_secs: f32) -> Self {
+    fn new(
+        e: &'static dyn DynStateful,
+        effect_id: &str,
+        n: usize,
+        t_secs: f32,
+        beats: f64,
+    ) -> Self {
         Self {
             effect_id: effect_id.to_string(),
             n,
             state: e.new_state(),
             prev_t: t_secs,
+            prev_beats: beats,
             warned: false,
         }
     }
@@ -666,8 +677,7 @@ impl RigRuntime {
                             let resolved = self.resolved.entry(fixture.id).or_default();
                             crate::modulators::resolve_params_into(
                                 params,
-                                per_fixture.t_secs,
-                                per_fixture.bpm,
+                                per_fixture.time_sample(),
                                 resolved,
                             );
                             render_effect(
@@ -801,7 +811,7 @@ impl RigRuntime {
         // uses; `self.resolved` and `self.effect_state` are disjoint fields,
         // so both borrows live at once and the state is never cloned.
         let resolved = self.resolved.entry(fixture_id).or_default();
-        crate::modulators::resolve_params_into(params, input.t_secs, input.bpm, resolved);
+        crate::modulators::resolve_params_into(params, input.time_sample(), resolved);
 
         // A slot for another effect, or for another pixel count, is not
         // state to continue from: rebuild it. `fresh` then suppresses this
@@ -811,20 +821,21 @@ impl RigRuntime {
             std::collections::hash_map::Entry::Occupied(o) => {
                 let state_slot = o.into_mut();
                 if state_slot.effect_id != effect_id || state_slot.n != n {
-                    *state_slot = EffectSlot::new(e, effect_id, n, input.t_secs);
+                    *state_slot = EffectSlot::new(e, effect_id, n, input.t_secs, input.beats);
                     fresh = true;
                 }
                 state_slot
             }
             std::collections::hash_map::Entry::Vacant(v) => {
                 fresh = true;
-                v.insert(EffectSlot::new(e, effect_id, n, input.t_secs))
+                v.insert(EffectSlot::new(e, effect_id, n, input.t_secs, input.beats))
             }
         };
 
         let mut per_fixture = *input;
         per_fixture.dt_secs = if fresh { 0.0 } else { dt };
         per_fixture.prev_t_secs = state_slot.prev_t;
+        per_fixture.prev_beats = state_slot.prev_beats;
         // `input.rows` already carries this fixture's row views (010-T0.3);
         // `tick` filled them from the positions cache alongside `positions`.
 
@@ -849,6 +860,7 @@ impl RigRuntime {
             }
         }
         state_slot.prev_t = input.t_secs;
+        state_slot.prev_beats = input.beats;
     }
 }
 
@@ -1237,7 +1249,7 @@ mod tests {
                 phase: 0.0,
                 offset: 0.5
             }
-            .value_at(1.5, 120.0)
+            .value_at(crate::modulators::TimeSample::constant_tempo(1.5, 120.0))
         );
         rig.fixtures[0].content = FixtureContent::Solid { rgb: [1, 2, 3] };
         rt.tick(&rig, &input(2.0), None);

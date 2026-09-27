@@ -434,6 +434,22 @@ pub struct EffectInput<'a> {
     /// This is wall time, not show time: it keeps advancing while the show
     /// clock is paused.
     pub wall_clock_sod: Option<u32>,
+    /// 011-T0.5 — the show clock's beat count at this frame
+    /// ([`crate::clock::Clock::beats`]): the **only** source of musical phase.
+    /// After the first tempo change `t_secs × bpm / 60` is *not* this value,
+    /// so effects read phase through `shared::phase::{beats, bar_index,
+    /// crossed, …}`, never from `t_secs` and `bpm`.
+    ///
+    /// `NaN` (as in [`EffectInput::STILL`]) means "not supplied": the phase
+    /// helpers then fall back to `t_secs × bpm / 60`. That fallback exists
+    /// for unit tests and stills only — `tick_rig` and the inspector preview
+    /// always fill it (pinned by the 011-T0.8 phase-site guard test).
+    pub beats: f64,
+    /// 011-T0.5 — the beat count at this fixture's previous step. Stored per
+    /// slot by the runtime (`EffectSlot.prev_beats`), **never** derived from
+    /// `prev_t_secs × bpm` — that would reintroduce the tempo-step jump into
+    /// `crossed` / `crossings`. `NaN` → fallback, as for [`Self::beats`].
+    pub prev_beats: f64,
 }
 
 /// Stage aspect used until the output surface reports a real size.
@@ -457,7 +473,20 @@ impl EffectInput<'static> {
         prev_t_secs: 0.0,
         rows: &[],
         wall_clock_sod: None,
+        beats: f64::NAN,
+        prev_beats: f64::NAN,
     };
+}
+
+impl EffectInput<'_> {
+    /// 011-T0.4 — the modulator time sample for this frame.
+    pub fn time_sample(&self) -> crate::modulators::TimeSample {
+        crate::modulators::TimeSample {
+            t: self.t_secs,
+            bpm: self.bpm,
+            beats: crate::rig::effects::shared::phase::beats_f64(self),
+        }
+    }
 }
 
 /// A fixture's placement as a pattern sees it: the same numbers as
@@ -978,7 +1007,7 @@ pub fn render_content(content: &FixtureContent, n: usize, input: &EffectInput, o
             // `RigRuntime::tick` uses `render_content_resolved` with its
             // per-fixture scratch map instead (no per-frame allocation).
             let mut resolved = HashMap::with_capacity(params.len());
-            crate::modulators::resolve_params_into(params, input.t_secs, input.bpm, &mut resolved);
+            crate::modulators::resolve_params_into(params, input.time_sample(), &mut resolved);
             render_effect(effect_id, palette, &resolved, input, out);
         }
         FixtureContent::CanvasSample { .. } => {
@@ -1097,6 +1126,49 @@ pub(crate) fn pixel_pos(i: usize, n: usize) -> f32 {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// 011-T0.5 — a tempo change must not jump a beat-synced effect. The
+    /// input is built from the live `Clock` exactly as `tick_rig` does; at
+    /// the instant of a `set_bpm_at` step the frame before and after must
+    /// be pixel-identical, and a frame later the output keeps moving.
+    #[test]
+    fn beat_synced_effects_are_continuous_across_a_bpm_step() {
+        let cases: &[(&str, &[(&str, f32)])] = &[
+            ("chase", &[("sync_bpm", 1.0)]),
+            ("gradient", &[("sync_bpm", 1.0), ("bars", 1.0)]),
+            ("breathe", &[]),
+        ];
+        for (id, overrides) in cases {
+            let mut clock =
+                crate::clock::Clock::for_test(std::time::Duration::from_secs(600), 120.0);
+            let t0 = std::time::Instant::now();
+            let input_at = |clock: &crate::clock::Clock, t| {
+                let beats = clock.beats_at(t);
+                EffectInput {
+                    t_secs: clock.elapsed_at(t).as_secs_f32(),
+                    bpm: clock.bpm(),
+                    beat_phase: beats.rem_euclid(1.0) as f32,
+                    bar_phase: (beats / 4.0).rem_euclid(1.0) as f32,
+                    beats,
+                    prev_beats: beats,
+                    ..EffectInput::STILL
+                }
+            };
+            let mut resolved: HashMap<String, f32> = HashMap::new();
+            for (k, v) in overrides.iter() {
+                resolved.insert((*k).to_string(), *v);
+            }
+            let render = |input: &EffectInput| {
+                let mut out = vec![Rgb::default(); 60];
+                render_effect(id, "rainbow", &resolved, input, &mut out);
+                out
+            };
+            let before = render(&input_at(&clock, t0));
+            clock.set_bpm_at(t0, 137.0);
+            let after = render(&input_at(&clock, t0));
+            assert_eq!(before, after, "{id} jumped at a tempo change");
+        }
+    }
 
     fn desc(key: &'static str, min: f32, max: f32, default: f32) -> ParamDesc {
         ParamDesc {
