@@ -26,6 +26,67 @@ impl TapSource {
     }
 }
 
+/// 011-T0.10 — which source is allowed to drive the clock's tempo and
+/// phase. Exactly one is authoritative at a time (operator choice, a session
+/// pref — `specs/011-pro-dj-link.md` §13 Q1); the others are still drained
+/// and shown in diagnostics but never write to the [`Clock`].
+///
+/// `Internal` is the clock's own tap / keyboard / OSC tempo. The enum lives
+/// here (not behind the `djlink` feature) so prefs and the UI stay the same
+/// shape in every build; `DjLink` is simply never reachable without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClockSource {
+    #[default]
+    Internal,
+    MidiClock,
+    DjLink,
+}
+
+impl ClockSource {
+    /// Stable key used in `rmap.toml` (`clock.source`).
+    pub fn key(&self) -> &'static str {
+        match self {
+            ClockSource::Internal => "internal",
+            ClockSource::MidiClock => "midi_clock",
+            ClockSource::DjLink => "dj_link",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "internal" => Some(ClockSource::Internal),
+            "midi_clock" => Some(ClockSource::MidiClock),
+            "dj_link" => Some(ClockSource::DjLink),
+            _ => None,
+        }
+    }
+
+    /// Short user-facing label for the top-bar picker.
+    pub fn label(&self) -> &'static str {
+        match self {
+            ClockSource::Internal => "Internal",
+            ClockSource::MidiClock => "MIDI clock",
+            ClockSource::DjLink => "DJ Link",
+        }
+    }
+
+    /// `true` for every source that is not the clock's own tap tempo.
+    pub fn is_external(&self) -> bool {
+        !matches!(self, ClockSource::Internal)
+    }
+}
+
+/// 011-T0.3 — rate reduction used to absorb a *negative* phase correction
+/// without ever moving the beat count backwards: while a slew is pending the
+/// beat grid runs this fraction slower than nominal. 2 % is inaudible as a
+/// tempo change yet absorbs a quarter-beat error in ~12 beats.
+pub const PHASE_SLEW: f64 = 0.02;
+
+/// 011-T0.3 — the largest backward error [`Clock::align_beat_at`] absorbs by
+/// slewing. Anything later than this is corrected by stepping *forward* to
+/// the next matching beat instead (a slew of a whole bar would take minutes).
+pub const ALIGN_SLEW_MAX_BEATS: f64 = 0.25;
+
 /// Read-only snapshot of the clock's tap-tempo state. Returned by
 /// [`Clock::telemetry`] each frame; allocation-free because all fields
 /// are `Copy`.
@@ -133,9 +194,19 @@ fn local_utc_offset_secs() -> Option<i32> {
 ///   autosave and video playback are wall-time by design.
 ///
 /// Internally musical time is `anchor_musical + (now − anchor_wall) ×
-/// speed` (`× 0` while paused); every pause / resume / speed change / tap
-/// re-anchors first, so musical time is continuous across all of them
-/// (only a tap moves it, by at most one bar, as before).
+/// speed` (`× 0` while paused); every pause / resume / speed change / BPM
+/// change re-anchors first, so musical time is continuous across all of
+/// them. Since 011-T0.2 a tap no longer moves musical time at all.
+///
+/// **Beats (011-T0.1).** The beat grid is a *stored* accumulator, not
+/// `elapsed × bpm / 60`: `beats_at(now) = anchor_beats + (musical_at(now) −
+/// anchor_musical) × bpm / 60`, re-anchored with musical time. A BPM change
+/// therefore keeps the beat count continuous — after the first change,
+/// `elapsed × bpm / 60 ≠ beats()`, so **no consumer may derive phase from
+/// seconds and BPM** (`specs/011-pro-dj-link.md` §6.2). A tap snaps the
+/// beat count back to beat 1 of the current bar; phase corrections
+/// ([`Clock::nudge_phase`], [`Clock::align_beat_at`]) never move it
+/// backwards.
 pub struct Clock {
     /// Wall origin (project load). Only `wall_elapsed` reads it.
     started: Instant,
@@ -143,6 +214,17 @@ pub struct Clock {
     anchor_wall: Instant,
     /// Musical seconds at `anchor_wall`.
     anchor_musical: f64,
+    /// 011-T0.1 — beat count at `anchor_wall`.
+    anchor_beats: f64,
+    /// 011-T0.3 — negative phase correction (in beats) still to be absorbed
+    /// by running [`PHASE_SLEW`] slow; `0.0` when none is pending.
+    slew_remaining: f64,
+    /// 011-T0.1 — the segment that was live before the last re-anchor, so a
+    /// beat packet stamped before this frame's correction is evaluated on the
+    /// grid that was live when it arrived ([`Clock::beats_at`]).
+    prev_segment: Option<Segment>,
+    /// 011-T0.10 — which source may drive tempo and phase.
+    source: ClockSource,
     speed: f32,
     paused: bool,
     bpm: f32,
@@ -165,6 +247,10 @@ impl Clock {
             started: now,
             anchor_wall: now,
             anchor_musical: 0.0,
+            anchor_beats: 0.0,
+            slew_remaining: 0.0,
+            prev_segment: None,
+            source: ClockSource::Internal,
             speed: 1.0,
             paused: false,
             bpm: 120.0,
@@ -225,9 +311,66 @@ impl Clock {
         delta as f32
     }
 
+    fn segment(&self) -> Segment {
+        Segment {
+            wall: self.anchor_wall,
+            musical: self.anchor_musical,
+            beats: self.anchor_beats,
+            slew_remaining: self.slew_remaining,
+            bpm: self.bpm,
+            speed: self.speed,
+            paused: self.paused,
+        }
+    }
+
+    /// Start a new segment at `now`, carrying musical time, the beat count
+    /// and any unabsorbed slew over unchanged. Callers change `bpm` /
+    /// `speed` / `paused` *after* this, so every change is continuous.
     fn reanchor(&mut self, now: Instant) {
-        self.anchor_musical = self.musical_secs_at(now);
+        let seg = self.segment();
+        if now < seg.wall {
+            // A backdated change (tests; never the frame loop): fold it into
+            // the current segment rather than rewriting history.
+            return;
+        }
+        let (beats, absorbed) = seg.beats_at(now);
+        self.anchor_musical = seg.musical_at(now);
+        self.anchor_beats = beats;
+        self.slew_remaining = (seg.slew_remaining - absorbed).max(0.0);
         self.anchor_wall = now;
+        self.prev_segment = Some(seg);
+    }
+
+    /// 011-T0.1 — the beat count now. See [`Clock::beats_at`].
+    pub fn beats(&self) -> f64 {
+        self.beats_at(Instant::now())
+    }
+
+    /// 011-T0.1 — the beat count at `t`: beat `n.0` is the start of beat
+    /// `n` (0-based), `floor(beats / 4)` is the bar index (4/4). Continuous
+    /// across BPM, speed and pause changes; frozen while paused.
+    ///
+    /// For `t` before the last re-anchor the *previous* segment answers (one
+    /// deep), so a DJ Link beat stamped just before this frame's correction
+    /// is compared against the grid that was live when it arrived. Earlier
+    /// instants clamp to the start of that segment.
+    pub fn beats_at(&self, t: Instant) -> f64 {
+        if t < self.anchor_wall
+            && let Some(prev) = self.prev_segment
+        {
+            return prev.beats_at(t.max(prev.wall)).0;
+        }
+        self.segment().beats_at(t).0
+    }
+
+    pub fn source(&self) -> ClockSource {
+        self.source
+    }
+
+    /// 011-T0.10 — select the authoritative tempo source. Pure bookkeeping:
+    /// the frame loop reads it to decide which external feed may write.
+    pub fn set_source(&mut self, source: ClockSource) {
+        self.source = source;
     }
 
     pub fn is_paused(&self) -> bool {
@@ -281,7 +424,63 @@ impl Clock {
     /// the clock without tap events). The last-tap source is unchanged
     /// so the UI can distinguish MIDI-clock-driven BPM from tap-tempo.
     pub fn set_bpm(&mut self, bpm: f32) {
+        self.set_bpm_at(Instant::now(), bpm);
+    }
+
+    /// 011-T0.1 — phase-continuous BPM change: the beat count at `now` is
+    /// kept, only its rate changes from here on. Musical time (`elapsed`) is
+    /// untouched, so second-based modulators do not jump either. Non-finite
+    /// input is ignored.
+    pub fn set_bpm_at(&mut self, now: Instant, bpm: f32) {
+        if !bpm.is_finite() {
+            return;
+        }
+        self.reanchor(now);
         self.bpm = bpm.clamp(20.0, 400.0);
+    }
+
+    /// 011-T0.3 — shift the beat grid by `delta_beats` at `now`.
+    ///
+    /// A positive delta is an instantaneous step forward. A negative delta
+    /// is **never** applied as a step: it is queued and absorbed by running
+    /// the grid [`PHASE_SLEW`] slower until it is gone, so `beats()` stays
+    /// monotonic and beat-edge detection (`crossed` / `crossings`) never
+    /// goes silent. A positive delta first cancels any pending slew.
+    pub fn nudge_phase(&mut self, now: Instant, delta_beats: f64) {
+        if !delta_beats.is_finite() || delta_beats == 0.0 {
+            return;
+        }
+        self.reanchor(now);
+        if delta_beats > 0.0 {
+            let cancel = delta_beats.min(self.slew_remaining);
+            self.slew_remaining -= cancel;
+            self.anchor_beats += delta_beats - cancel;
+        } else {
+            self.slew_remaining += -delta_beats;
+        }
+    }
+
+    /// 011-T0.3 — align the grid so that, at `now`, the clock is `frac`
+    /// (0..1) of the way through beat `beat_in_bar` (1..=4) of a bar.
+    ///
+    /// Picks the **nearest** such position. Ahead of it → step forward.
+    /// Behind it by at most [`ALIGN_SLEW_MAX_BEATS`] → slew (as
+    /// [`Clock::nudge_phase`]). Further behind → step forward to the *next*
+    /// matching beat instead, so the grid never runs backwards. Returns the
+    /// correction in beats that was applied or queued.
+    pub fn align_beat_at(&mut self, now: Instant, beat_in_bar: u8, frac: f64) -> f64 {
+        if !(1..=4).contains(&beat_in_bar) || !frac.is_finite() {
+            return 0.0;
+        }
+        let b = self.beats_at(now);
+        let want_mod = (beat_in_bar - 1) as f64 + frac.clamp(0.0, 1.0);
+        // Nearest target ≡ want_mod (mod 4): delta in [-2, 2).
+        let mut delta = (want_mod - b.rem_euclid(4.0) + 2.0).rem_euclid(4.0) - 2.0;
+        if delta < -ALIGN_SLEW_MAX_BEATS {
+            delta += 4.0;
+        }
+        self.nudge_phase(now, delta);
+        delta
     }
 
     /// Record a tap-tempo press. Two consecutive taps are sufficient to
@@ -299,6 +498,7 @@ impl Clock {
     /// the BPM but does not re-anchor — re-anchoring a frozen timeline
     /// would visibly jump the held frame back to the bar start.
     pub fn tap_at(&mut self, now: Instant, source: TapSource) {
+        let old_bpm = self.bpm;
         if let Some(prev) = self.last_tap.replace(now) {
             let interval = now.saturating_duration_since(prev).as_secs_f32().max(1e-3);
             let inferred = 60.0 / interval;
@@ -306,32 +506,30 @@ impl Clock {
         }
         self.last_tap_source = Some(source);
 
-        // PCleanup.6.2 — re-anchor bar phase so the tap lands on beat 1 of a
-        // new bar. Without this, `self.bpm` updates from taps but musical
-        // time doesn't, so the bar index (computed from `elapsed()` in
-        // `app::process_pending_cue`) drifts relative to the tap and
-        // BPM-quantised cues fire off-beat after a tap.
+        // PCleanup.6.2 / 011-T0.2 — the tap lands on beat 1 of the bar.
+        // UX decision: tap = beat 1 (the operator-conductor convention —
+        // operators tap "1, 2, 3, 4" mentally tracking downbeats, not
+        // "nearest beat" which would distort the bar grid mid-bar).
         //
-        // UX decision: tap = beat 1 of the bar (the operator-conductor
-        // convention — operators tap "1, 2, 3, 4" mentally tracking
-        // downbeats, not "nearest beat" which would distort the bar grid
-        // mid-bar). To preserve elapsed monotonicity we snap musical time
-        // back to the most recent bar boundary at or before the tap, not to
-        // zero — modulators using `elapsed()` as a phase experience at most
-        // one bar of phase shift, never a full-time reset.
+        // Since 011-T0.2 only the *beat count* snaps back to the most recent
+        // bar boundary; musical time (`elapsed`) is no longer moved, so
+        // second-based modulators (Sine / Triangle / Noise) stop jumping on a
+        // tap. While paused a tap updates the BPM but does not snap —
+        // re-anchoring a frozen timeline would visibly jump the held frame.
         //
-        // Constants here mirror `app::process_pending_cue`'s 4-beats-per-
-        // bar assumption; a future variable-time-signature feature would
-        // need to parameterise both call sites.
+        // 4 beats per bar, as everywhere else (`bar_index`); a future
+        // variable-time-signature feature parameterises it in one place.
+        let new_bpm = self.bpm;
+        self.bpm = old_bpm;
+        self.reanchor(now);
+        self.bpm = new_bpm;
         if self.paused {
             return;
         }
-        let bar_period_s = (60.0 / self.bpm.max(1e-3) as f64) * 4.0;
-        let m = self.musical_secs_at(now);
-        if m >= 0.0 && bar_period_s > 0.0 {
-            let snapped = (m / bar_period_s).floor() * bar_period_s;
-            self.anchor_musical = snapped;
-            self.anchor_wall = now;
+        let b = self.anchor_beats;
+        if b >= 0.0 {
+            self.anchor_beats = (b / 4.0).floor() * 4.0;
+            self.slew_remaining = 0.0;
         }
     }
 
@@ -386,6 +584,39 @@ impl Default for Clock {
     }
 }
 
+/// 011-T0.1 — one piece of the timeline between two re-anchors: everything
+/// needed to evaluate musical time and the beat count inside it.
+#[derive(Debug, Clone, Copy)]
+struct Segment {
+    wall: Instant,
+    musical: f64,
+    beats: f64,
+    slew_remaining: f64,
+    bpm: f32,
+    speed: f32,
+    paused: bool,
+}
+
+impl Segment {
+    fn musical_advance(&self, t: Instant) -> f64 {
+        if self.paused {
+            return 0.0;
+        }
+        t.saturating_duration_since(self.wall).as_secs_f64() * self.speed as f64
+    }
+
+    fn musical_at(&self, t: Instant) -> f64 {
+        self.musical + self.musical_advance(t)
+    }
+
+    /// `(beats, slew absorbed so far)` at `t` (clamped to `wall`).
+    fn beats_at(&self, t: Instant) -> (f64, f64) {
+        let nominal = self.musical_advance(t) * self.bpm as f64 / 60.0;
+        let absorbed = (nominal * PHASE_SLEW).min(self.slew_remaining);
+        (self.beats + nominal - absorbed, absorbed)
+    }
+}
+
 #[cfg(test)]
 impl Clock {
     /// Test-only constructor: produces a Clock that reports `elapsed`
@@ -401,6 +632,11 @@ impl Clock {
             started: now.checked_sub(elapsed_target).unwrap_or(now),
             anchor_wall: now,
             anchor_musical: elapsed_target.as_secs_f64(),
+            // Test-constructor invariant (011-T0.1): beats == elapsed × bpm / 60.
+            anchor_beats: elapsed_target.as_secs_f64() * bpm as f64 / 60.0,
+            slew_remaining: 0.0,
+            prev_segment: None,
+            source: ClockSource::Internal,
             speed: 1.0,
             paused: false,
             bpm,
@@ -420,6 +656,10 @@ impl Clock {
     pub fn set_elapsed(&mut self, elapsed: std::time::Duration) {
         self.anchor_wall = std::time::Instant::now();
         self.anchor_musical = elapsed.as_secs_f64();
+        // Keep the test-constructor invariant beats == elapsed × bpm / 60.
+        self.anchor_beats = self.anchor_musical * self.bpm as f64 / 60.0;
+        self.slew_remaining = 0.0;
+        self.prev_segment = None;
     }
 }
 
@@ -474,59 +714,42 @@ mod tests {
 
     // ----- PCleanup.6.2 — bar-phase re-anchor on tap -------------------
 
-    /// PCleanup.6.2 — after a tap, the elapsed time AT the tap instant is
-    /// an integer multiple of the bar period: the tap lands on beat 1 of
-    /// a new bar. Operator-conductor convention: tapping "1, 2, 3, 4"
-    /// places "1" on a bar boundary, not a random sub-beat.
+    /// PCleanup.6.2 / 011-T0.2 — after a tap, the beat count AT the tap
+    /// instant is an integer multiple of 4: the tap lands on beat 1 of a
+    /// bar. Operator-conductor convention: tapping "1, 2, 3, 4" places "1"
+    /// on a bar boundary, not a random sub-beat.
     #[test]
     fn tap_re_anchors_bar_phase_to_beat_one() {
-        // 120 BPM → bar period = 2.0s (4 beats × 0.5s/beat).
+        // 120 BPM, elapsed 2.7 s → 5.4 beats: 0.7 s into the second bar.
         let mut clock = Clock::for_test(Duration::from_millis(2700), 120.0);
-        // Inside the bar at elapsed=2.7s: 1 full bar done (2.0s),
-        // 0.7s into the second bar (i.e. mid-bar).
         let t = Instant::now();
         clock.tap_at(t, TapSource::Keyboard);
-        // After the tap, musical elapsed at t must be an integer multiple
-        // of the bar period. The snap moved musical time
-        // forward by 0.7s, so the tap is now at elapsed = 2.0s.
-        let elapsed_at_tap_s = clock.elapsed_at(t).as_secs_f32();
-        let bar_period_s = (60.0 / clock.bpm()) * 4.0;
-        let bars_at_tap = elapsed_at_tap_s / bar_period_s;
-        let frac = bars_at_tap - bars_at_tap.floor();
+        let beats = clock.beats_at(t);
         assert!(
-            frac < 1e-3 || (1.0 - frac) < 1e-3,
-            "expected tap on bar boundary; got frac={frac} \
-             (elapsed={elapsed_at_tap_s}s, bar_period={bar_period_s}s)"
+            (beats / 4.0 - (beats / 4.0).round()).abs() < 1e-6,
+            "expected tap on a bar boundary; got {beats} beats"
         );
+        assert!((beats - 4.0).abs() < 1e-3, "snapped back to bar 1: {beats}");
     }
 
-    /// PCleanup.6.2 — re-anchor preserves elapsed monotonicity: the
-    /// post-tap elapsed at the tap instant must be ≤ pre-tap elapsed
-    /// (we snap BACK to the previous bar boundary, never forward past
-    /// the tap). Catches an off-by-one that would jump elapsed forward
-    /// past `now`.
+    /// 011-T0.2 — a tap no longer moves musical time: `elapsed` is
+    /// untouched (second-based modulators do not jump) and the beat snap
+    /// discards at most one bar.
     #[test]
     fn tap_re_anchor_preserves_elapsed_monotonicity() {
         let mut clock = Clock::for_test(Duration::from_millis(2700), 120.0);
         let t = Instant::now();
-        let pre_elapsed = clock.elapsed_at(t).as_secs_f32();
+        let pre_elapsed = clock.elapsed_at(t).as_secs_f64();
+        let pre_beats = clock.beats_at(t);
         clock.tap_at(t, TapSource::Keyboard);
-        let post_elapsed = clock.elapsed_at(t).as_secs_f32();
+        let post_elapsed = clock.elapsed_at(t).as_secs_f64();
         assert!(
-            post_elapsed <= pre_elapsed + 1e-3,
-            "elapsed jumped forward past the tap: pre={pre_elapsed}s, \
-             post={post_elapsed}s"
+            (post_elapsed - pre_elapsed).abs() < 1e-6,
+            "tap moved musical time: pre={pre_elapsed}s post={post_elapsed}s"
         );
-        // Phase shift bounded: the snap throws away at most one bar of
-        // elapsed time (2.0s at 120 BPM). For pre=2.7s, post should be
-        // 2.0s.
-        let bar_period_s = (60.0 / clock.bpm()) * 4.0;
-        assert!(
-            pre_elapsed - post_elapsed <= bar_period_s + 1e-3,
-            "phase shift ({}s) exceeded one bar ({}s)",
-            pre_elapsed - post_elapsed,
-            bar_period_s
-        );
+        let post_beats = clock.beats_at(t);
+        assert!(post_beats <= pre_beats + 1e-9);
+        assert!(pre_beats - post_beats <= 4.0 + 1e-9, "shift exceeded a bar");
     }
 
     /// PCleanup.6.2 — a tap before any time has elapsed (elapsed ≈ 0) is
@@ -717,12 +940,15 @@ mod tests {
         let mut clock = Clock::for_test(Duration::from_millis(2700), 120.0);
         let t0 = Instant::now();
         clock.set_speed_at(t0, 2.0);
-        let t = t0 + Duration::from_millis(100); // musical 2.9 s
+        let t = t0 + Duration::from_millis(100); // musical 2.9 s = 5.8 beats
         clock.tap_at(t, TapSource::Keyboard);
-        // Snapped back to the bar-1 boundary (2.0 s musical).
-        assert!((secs(&clock, t) - 2.0).abs() < 1e-4);
-        // …and keeps running at 2× from there.
-        assert!((secs(&clock, t + Duration::from_millis(250)) - 2.5).abs() < 1e-4);
+        // The beat count snapped back to bar 1 (beat 4.0)…
+        assert!((clock.beats_at(t) - 4.0).abs() < 1e-4);
+        // …and keeps running at 2× from there: 0.25 s wall = 1 beat.
+        let b = clock.beats_at(t + Duration::from_millis(250));
+        assert!((b - 5.0).abs() < 1e-4, "{b}");
+        // Musical time itself did not move.
+        assert!((secs(&clock, t) - 2.9).abs() < 1e-4);
     }
 
     #[test]
@@ -853,5 +1079,150 @@ mod tests {
             Some(43),
             "a paused show clock must not freeze the wall clock"
         );
+    }
+
+    // ----- 011-T0.1 / T0.3 — beat accumulator, nudge, align -------------
+
+    #[test]
+    fn beats_start_at_elapsed_times_bpm() {
+        let clock = Clock::for_test(Duration::from_secs(3), 120.0);
+        let t = Instant::now();
+        let expect = clock.elapsed_at(t).as_secs_f64() * 2.0;
+        assert!((clock.beats_at(t) - expect).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bpm_step_keeps_beats_continuous_and_changes_rate() {
+        let mut clock = Clock::for_test(Duration::from_secs(10), 120.0);
+        let t0 = Instant::now();
+        let before = clock.beats_at(t0);
+        clock.set_bpm_at(t0, 128.0);
+        assert!((clock.beats_at(t0) - before).abs() < 1e-9, "no jump");
+        // One second at 128 BPM = 2.1333 beats.
+        let b1 = clock.beats_at(t0 + Duration::from_secs(1));
+        assert!((b1 - before - 128.0 / 60.0).abs() < 1e-6);
+        // Musical time is unaffected by the tempo change.
+        let e = clock.elapsed_at(t0 + Duration::from_secs(1)).as_secs_f64();
+        assert!((e - 11.0).abs() < 1e-3, "{e}");
+    }
+
+    #[test]
+    fn bpm_step_while_paused_and_at_speed_is_continuous() {
+        for speed in [0.5_f32, 1.0, 2.0] {
+            for paused in [false, true] {
+                let mut clock = Clock::for_test(Duration::from_secs(5), 120.0);
+                let t0 = Instant::now();
+                clock.set_speed_at(t0, speed);
+                clock.set_paused_at(t0, paused);
+                let t1 = t0 + Duration::from_millis(300);
+                let before = clock.beats_at(t1);
+                clock.set_bpm_at(t1, 90.0);
+                assert!(
+                    (clock.beats_at(t1) - before).abs() < 1e-9,
+                    "jump at speed {speed} paused {paused}"
+                );
+                let t2 = t1 + Duration::from_secs(1);
+                let rate = clock.beats_at(t2) - clock.beats_at(t1);
+                let want = if paused { 0.0 } else { 1.5 * speed as f64 };
+                assert!((rate - want).abs() < 1e-6, "{rate} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn beats_at_before_reanchor_uses_previous_segment() {
+        let mut clock = Clock::for_test(Duration::ZERO, 120.0);
+        let t0 = Instant::now();
+        let early = t0 + Duration::from_millis(500);
+        let late = t0 + Duration::from_millis(1000);
+        let at_early = clock.beats_at(early);
+        clock.set_bpm_at(late, 60.0);
+        // `early` precedes the re-anchor: still answered by the old grid.
+        assert!((clock.beats_at(early) - at_early).abs() < 1e-9);
+    }
+
+    #[test]
+    fn positive_nudge_steps_forward() {
+        let mut clock = Clock::for_test(Duration::from_secs(2), 120.0);
+        let t = Instant::now();
+        let b = clock.beats_at(t);
+        clock.nudge_phase(t, 0.1);
+        assert!((clock.beats_at(t) - b - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn negative_nudge_slews_and_is_absorbed() {
+        let mut clock = Clock::for_test(Duration::from_secs(2), 120.0);
+        let t = Instant::now();
+        let b = clock.beats_at(t);
+        clock.nudge_phase(t, -0.1);
+        assert!((clock.beats_at(t) - b).abs() < 1e-9, "no backward step");
+        // Absorbed after 0.1 / 0.02 = 5 nominal beats (2.5 s at 120 BPM).
+        let later = t + Duration::from_millis(3000);
+        let nominal = 6.0; // 3 s × 2 beats/s
+        assert!((clock.beats_at(later) - b - (nominal - 0.1)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn align_steps_forward_or_slews_never_backwards() {
+        // 5.0 beats = beat 2 of bar 1 (0-based beat 1 of the bar).
+        let mut clock = Clock::for_test(Duration::from_millis(2500), 120.0);
+        let t = Instant::now();
+        let b = clock.beats_at(t);
+        // Want beat 3 (1-based) → 6.0: step +1.
+        let d = clock.align_beat_at(t, 3, 0.0);
+        assert!((d - 1.0).abs() < 1e-3 && (clock.beats_at(t) - b - 1.0).abs() < 1e-3);
+        // Slightly behind: want beat 3 + 0.9 frac? We're at 6.0; target
+        // beat 2 frac 0.9 = 5.9 → 0.1 behind → slew, no step.
+        let b = clock.beats_at(t);
+        let d = clock.align_beat_at(t, 2, 0.9);
+        assert!((d + 0.1).abs() < 1e-3);
+        assert!((clock.beats_at(t) - b).abs() < 1e-3);
+        // Far behind (target = 1.5 beats back) → step forward to the next one.
+        let mut clock = Clock::for_test(Duration::from_millis(2500), 120.0); // 5.0
+        let d = clock.align_beat_at(t, 1, 0.5); // nearest 4.5 → −0.5 → +3.5
+        assert!((d - 3.5).abs() < 1e-3, "{d}");
+    }
+
+    #[test]
+    fn source_defaults_to_internal_and_round_trips_keys() {
+        let mut clock = Clock::for_test(Duration::ZERO, 120.0);
+        assert_eq!(clock.source(), ClockSource::Internal);
+        clock.set_source(ClockSource::MidiClock);
+        assert_eq!(clock.source(), ClockSource::MidiClock);
+        for s in [
+            ClockSource::Internal,
+            ClockSource::MidiClock,
+            ClockSource::DjLink,
+        ] {
+            assert_eq!(ClockSource::from_key(s.key()), Some(s));
+        }
+        assert_eq!(ClockSource::from_key("nope"), None);
+    }
+
+    proptest::proptest! {
+        /// 011-T0.3 — whatever sequence of nudges / aligns / BPM changes a
+        /// DJ-Link lock applies frame by frame, the beat count never
+        /// decreases between frames.
+        #[test]
+        fn beats_are_monotonic_under_corrections(
+            ops in proptest::collection::vec((0u8..4, -1.0f64..1.0, 20.0f32..400.0), 1..200)
+        ) {
+            let mut clock = Clock::for_test(Duration::from_secs(1), 120.0);
+            let t0 = Instant::now();
+            let mut last = clock.beats_at(t0);
+            for (i, (op, x, bpm)) in ops.into_iter().enumerate() {
+                let t = t0 + Duration::from_millis(16 * (i as u64 + 1));
+                match op {
+                    0 => clock.nudge_phase(t, x),
+                    1 => { clock.align_beat_at(t, 1 + (i % 4) as u8, x.abs()); }
+                    2 => clock.set_bpm_at(t, bpm),
+                    _ => {}
+                }
+                let b = clock.beats_at(t);
+                proptest::prop_assert!(b >= last - 1e-9, "went back {} -> {}", last, b);
+                last = b;
+            }
+        }
     }
 }
