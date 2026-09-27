@@ -86,8 +86,24 @@ impl BrowserSection for DecksSection {
             if let Some(t) = &d.title {
                 ui.label(egui::RichText::new(t).small().color(theme::TEXT_SECONDARY));
             }
-            if let Some(p) = &d.phrase {
-                ui.label(egui::RichText::new(p).small().color(theme::TEXT_TERTIARY));
+            let pos = d
+                .position_ms
+                .map(|ms| format!("{}:{:02}", ms / 60_000, (ms / 1000) % 60));
+            match (&d.phrase, pos) {
+                (Some(p), Some(t)) => {
+                    ui.label(
+                        egui::RichText::new(format!("{t} \u{00b7} {p}"))
+                            .small()
+                            .color(theme::TEXT_TERTIARY),
+                    );
+                }
+                (Some(p), None) => {
+                    ui.label(egui::RichText::new(p).small().color(theme::TEXT_TERTIARY));
+                }
+                (None, Some(t)) => {
+                    ui.label(egui::RichText::new(t).small().color(theme::TEXT_TERTIARY));
+                }
+                (None, None) => {}
             }
         }
     }

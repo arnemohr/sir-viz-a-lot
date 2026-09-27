@@ -18,14 +18,17 @@
 pub mod analysis;
 pub mod clock_lock;
 pub mod dbserver;
+pub mod library;
 pub mod metadata;
 pub mod net;
+pub mod nfs;
 pub mod packet;
 /// Replay-test tooling; the library's integration tests use it, the
 /// binary does not.
 #[allow(dead_code)]
 pub mod pcap;
 pub mod runtime;
+pub mod signature;
 pub mod state;
 pub mod vcdj;
 

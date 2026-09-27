@@ -2522,7 +2522,9 @@ fn perf_transport_cycle_within_budget() {
 
         // P6.5.3 — real transport tick with crossfade in progress,
         // follow chain active, and BPM-quantize timer running.
-        let auto_fire = transport.tick(delta_s, bpm, &transport_cues);
+        // 011-T0.6 — the transport takes the clock's beat count.
+        let beats = frame_idx as f64 * delta_s as f64 * bpm as f64 / 60.0;
+        let auto_fire = transport.tick(delta_s, beats, &transport_cues);
         let _ = auto_fire; // In production this would dispatch SceneRecall.
 
         let clock_secs = start_time.elapsed().as_secs_f32();

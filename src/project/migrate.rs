@@ -3378,7 +3378,10 @@ mod tests {
             enabled: true,
         });
         let v = serde_json::to_value(&p).unwrap();
-        assert_eq!(v["schema_version"], serde_json::json!(CURRENT_SCHEMA_VERSION));
+        assert_eq!(
+            v["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
         let (m, _) = migrate(v.clone()).unwrap();
         assert_eq!(m, v, "already current: nothing to migrate");
         let loaded: crate::project::Project = serde_json::from_value(m).unwrap();

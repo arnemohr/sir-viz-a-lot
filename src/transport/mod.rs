@@ -258,7 +258,8 @@ pub fn bar_index_from_beats(beats: f64) -> u64 {
 /// fire on the same frame. A backwards move (a tap snapping to beat 1)
 /// never counts; `n == 0` never crosses.
 pub fn crossed_n_bar_boundary_beats(prev_beats: f64, beats: f64, n: u8) -> bool {
-    if n == 0 || !(beats > prev_beats) {
+    // NaN-safe: a non-advancing or NaN step never crosses.
+    if n == 0 || beats.partial_cmp(&prev_beats) != Some(std::cmp::Ordering::Greater) {
         return false;
     }
     let n = n as u64;

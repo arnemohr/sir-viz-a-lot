@@ -115,6 +115,67 @@ pub fn parse_pssi(section: &[u8]) -> Option<SongStructure> {
     })
 }
 
+/// 011-T5.3 — the tagged sections of an ANLZ file (`.DAT` / `.EXT`):
+/// `(four-cc, whole section bytes)` in file order. The file starts with a
+/// `PMAI` header whose `len_header` says where the sections begin.
+pub fn anlz_sections(file: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    if file.get(0..4) != Some(b"PMAI") {
+        return out;
+    }
+    let Some(mut at) = be32(file, 4).map(|v| v as usize) else {
+        return out;
+    };
+    while at + 12 <= file.len() && out.len() < 256 {
+        let Some(len_tag) = be32(file, at + 8).map(|v| v as usize) else {
+            break;
+        };
+        if len_tag < 12 {
+            break;
+        }
+        let Some(sec) = file.get(at..at + len_tag) else {
+            break;
+        };
+        let mut cc = [0u8; 4];
+        cc.copy_from_slice(&sec[..4]);
+        out.push((cc, sec));
+        at += len_tag;
+    }
+    out
+}
+
+/// 011-T5.4 — a `PQTZ` beat-grid section: per beat `(beat in bar, tempo ×
+/// 100, time ms)`, big-endian (unlike the little-endian dbserver blob).
+pub fn parse_pqtz(section: &[u8]) -> Option<Vec<super::dbserver::GridBeat>> {
+    if section.get(0..4)? != b"PQTZ" {
+        return None;
+    }
+    let len_header = be32(section, 4)? as usize;
+    let n = be32(section, 20)? as usize;
+    let entries = section.get(len_header.max(24)..)?;
+    let mut beats = Vec::with_capacity(n.min(100_000));
+    for e in entries.chunks_exact(8).take(n) {
+        beats.push(super::dbserver::GridBeat {
+            beat_in_bar: be16(e, 0)? as u8,
+            tempo_x100: be16(e, 2)?,
+            time_ms: be32(e, 4)?,
+        });
+    }
+    Some(beats)
+}
+
+/// 011-T5.6 — the raw entries of a `PWV5` colour detail waveform (input to
+/// the track signature).
+pub fn pwv5_entries(section: &[u8]) -> Option<&[u8]> {
+    if section.get(0..4)? != b"PWV5" {
+        return None;
+    }
+    let len_header = be32(section, 4)? as usize;
+    let entry = be32(section, 12)? as usize;
+    let n = be32(section, 16)? as usize;
+    section.get(len_header..len_header + entry.checked_mul(n)?)
+}
+
 #[cfg(test)]
 pub(crate) fn build_pssi(
     mood: u16,
@@ -200,7 +261,47 @@ mod tests {
         assert!(parse_pssi(&s).is_none());
     }
 
+    #[test]
+    fn anlz_file_sections_and_pqtz() {
+        let mut pqtz = b"PQTZ".to_vec();
+        pqtz.extend_from_slice(&24u32.to_be_bytes());
+        pqtz.extend_from_slice(&(24u32 + 16).to_be_bytes());
+        pqtz.extend_from_slice(&0u32.to_be_bytes());
+        pqtz.extend_from_slice(&0x0008_0000u32.to_be_bytes());
+        pqtz.extend_from_slice(&2u32.to_be_bytes());
+        for (bb, t) in [(1u16, 90u32), (2, 559)] {
+            pqtz.extend_from_slice(&bb.to_be_bytes());
+            pqtz.extend_from_slice(&12_800u16.to_be_bytes());
+            pqtz.extend_from_slice(&t.to_be_bytes());
+        }
+        let pssi = build_pssi(2, 32, &[(1, 1)], false);
+        let mut file = b"PMAI".to_vec();
+        file.extend_from_slice(&0x1cu32.to_be_bytes());
+        file.extend_from_slice(&0u32.to_be_bytes());
+        file.resize(0x1c, 0);
+        file.extend_from_slice(&pqtz);
+        file.extend_from_slice(&pssi);
+        let secs = anlz_sections(&file);
+        assert_eq!(
+            secs.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            vec![*b"PQTZ", *b"PSSI"]
+        );
+        let grid = parse_pqtz(secs[0].1).unwrap();
+        assert_eq!(grid.len(), 2);
+        assert_eq!((grid[1].beat_in_bar, grid[1].time_ms), (2, 559));
+        assert!(parse_pssi(secs[1].1).is_some());
+        assert!(anlz_sections(b"nope").is_empty());
+    }
+
     proptest::proptest! {
+        #[test]
+        fn anlz_never_panics(mut bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..400)) {
+            if bytes.len() >= 4 { bytes[..4].copy_from_slice(b"PMAI"); }
+            for (_, s) in anlz_sections(&bytes) {
+                let _ = (parse_pqtz(s), parse_pssi(s), pwv5_entries(s));
+            }
+        }
+
         #[test]
         fn never_panics(mut bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..300)) {
             if bytes.len() >= 4 { bytes[..4].copy_from_slice(b"PSSI"); }

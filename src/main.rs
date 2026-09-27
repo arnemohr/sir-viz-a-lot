@@ -8,8 +8,11 @@ mod app;
 mod calibration;
 mod clock;
 mod controls;
-/// 011 — Pro DJ Link input (Pioneer CDJ / XDJ players).
+/// 011 — Pro DJ Link input (Pioneer CDJ / XDJ players). Library-shaped:
+/// the binary uses a subset; the integration tests (through `lib.rs`) use
+/// the rest (test ports, replay helpers, diagnostics accessors).
 #[cfg(feature = "djlink")]
+#[allow(dead_code)]
 mod djlink;
 mod effects;
 mod error;

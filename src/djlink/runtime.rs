@@ -141,6 +141,7 @@ pub struct DeckSummary {
     /// "Title — Artist" once metadata arrived.
     pub title: Option<String>,
     pub phrase: Option<String>,
+    pub position_ms: Option<u32>,
 }
 
 /// 011-T4.4 — one metadata fetch for the worker.
@@ -431,6 +432,7 @@ impl DjLink {
                         }
                     }),
                     phrase: d.phrase.clone(),
+                    position_ms: d.position_ms,
                 })
                 .collect(),
             master: self.state.master,
@@ -658,15 +660,131 @@ fn announce_loop(
     }
 }
 
-/// 011-T4.4 — the metadata worker: dbserver fetches off the frame thread,
-/// cached per (source player, slot, rekordbox id).
-fn meta_loop(rx: Receiver<MetaRequest>, tx: Sender<MetaReply>, stop: Arc<AtomicBool>) {
+/// What one metadata fetch produced, whichever route.
+#[derive(Default)]
+struct Parts {
+    info: Option<super::metadata::TrackInfo>,
+    grid: Option<Vec<super::dbserver::GridBeat>>,
+    structure: Option<super::analysis::SongStructure>,
+    pwv5: Option<Vec<u8>>,
+}
+
+/// Tier 2 — ask the player's dbserver (needs an asking number).
+fn fetch_dbserver(
+    req: &MetaRequest,
+    ports: &mut std::collections::HashMap<Ipv4Addr, u16>,
+    stop: &AtomicBool,
+) -> Result<Parts, super::dbserver::DbError> {
     use super::dbserver::{self, Client, DbError};
-    use std::collections::HashMap;
     const TIMEOUT: Duration = Duration::from_secs(3);
+    let asking = req.asking.ok_or(DbError::NoAskingNumber)?;
+    // Players are not ready right after boot: retry the port query with a
+    // growing back-off (1 s, 2 s, 3 s).
+    let port = match ports.get(&req.target_ip) {
+        Some(p) => *p,
+        None => {
+            let mut last = DbError::NotFound;
+            let mut found = None;
+            for attempt in 0..4u64 {
+                match dbserver::query_port(req.target_ip, TIMEOUT) {
+                    Ok(p) => {
+                        found = Some(p);
+                        break;
+                    }
+                    Err(e) => last = e,
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return Err(last);
+                }
+                std::thread::sleep(Duration::from_secs(attempt + 1));
+            }
+            let p = found.ok_or(last)?;
+            ports.insert(req.target_ip, p);
+            p
+        }
+    };
+    let (slot, id) = (req.track.slot, req.track.rekordbox_id);
+    let mut c = Client::connect(req.target_ip, port, asking, TIMEOUT)?;
+    let info = c.track_metadata(slot, id)?;
+    Ok(Parts {
+        info: Some(info),
+        grid: c.beat_grid(slot, id).ok(),
+        structure: c
+            .anlz_tag(slot, id, "PSSI", "EXT")
+            .ok()
+            .and_then(|b| super::analysis::parse_pssi(&b)),
+        pwv5: c
+            .anlz_tag(slot, id, "PWV5", "EXT")
+            .ok()
+            .and_then(|b| super::analysis::pwv5_entries(&b).map(<[u8]>::to_vec)),
+    })
+}
+
+/// Tier 3 — read the rekordbox export over the player's NFS server: no
+/// player number needed, works with four real players (spec 011 §10).
+fn fetch_nfs(
+    req: &MetaRequest,
+    libraries: &mut std::collections::HashMap<(Ipv4Addr, u8), Arc<super::library::Library>>,
+) -> Result<Parts, String> {
+    use super::{analysis, library, nfs};
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let sd = match req.track.slot {
+        packet::Slot::Sd => true,
+        packet::Slot::Usb => false,
+        other => return Err(format!("slot {other:?} has no NFS export")),
+    };
+    let key = (req.target_ip, req.track.slot.byte());
+    let lib = match libraries.get(&key) {
+        Some(l) => l.clone(),
+        None => {
+            let pdb = nfs::fetch_file(req.target_ip, sd, "PIONEER/rekordbox/export.pdb", TIMEOUT)
+                .map_err(|e| e.to_string())?;
+            let l = Arc::new(library::parse_pdb(&pdb)?);
+            libraries.insert(key, l.clone());
+            l
+        }
+    };
+    let id = req.track.rekordbox_id;
+    let info = lib.track_info(id).ok_or("track not in export.pdb")?;
+    let mut parts = Parts {
+        info: Some(info),
+        ..Default::default()
+    };
+    let anlz = lib
+        .tracks
+        .get(&id)
+        .map(|t| t.analyze_path.clone())
+        .unwrap_or_default();
+    if anlz.ends_with(".DAT") {
+        let rel = anlz.trim_start_matches('/');
+        if let Ok(dat) = nfs::fetch_file(req.target_ip, sd, rel, TIMEOUT) {
+            parts.grid = analysis::anlz_sections(&dat)
+                .into_iter()
+                .find_map(|(cc, s)| (&cc == b"PQTZ").then(|| analysis::parse_pqtz(s)).flatten());
+        }
+        let ext = format!("{}EXT", &rel[..rel.len() - 3]);
+        if let Ok(ext) = nfs::fetch_file(req.target_ip, sd, &ext, TIMEOUT) {
+            for (cc, s) in analysis::anlz_sections(&ext) {
+                match &cc {
+                    b"PSSI" => parts.structure = analysis::parse_pssi(s),
+                    b"PWV5" => parts.pwv5 = analysis::pwv5_entries(s).map(<[u8]>::to_vec),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(parts)
+}
+
+/// 011-T4.4 / T5.x — the metadata worker, off the frame thread: dbserver
+/// first when a player number is usable, else (or on failure) the export
+/// over NFS; then the track signature. Cached per (source, slot, id).
+fn meta_loop(rx: Receiver<MetaRequest>, tx: Sender<MetaReply>, stop: Arc<AtomicBool>) {
+    use std::collections::HashMap;
     type Key = (u8, u8, u32);
     let mut cache: HashMap<Key, MetaReply> = HashMap::new();
     let mut ports: HashMap<Ipv4Addr, u16> = HashMap::new();
+    let mut libraries: HashMap<(Ipv4Addr, u8), Arc<super::library::Library>> = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
         let req = match rx.recv_timeout(RECV_TIMEOUT) {
             Ok(r) => r,
@@ -684,64 +802,47 @@ fn meta_loop(rx: Receiver<MetaRequest>, tx: Sender<MetaReply>, stop: Arc<AtomicB
             let _ = tx.try_send(r);
             continue;
         }
-        let mut reply = MetaReply {
-            player: req.player,
-            track: req.track,
-            info: None,
-            grid: None,
-            structure: None,
-            error: None,
+        let parts = match fetch_dbserver(&req, &mut ports, &stop) {
+            Ok(p) => Ok(p),
+            Err(db_err) => fetch_nfs(&req, &mut libraries)
+                .map_err(|nfs_err| format!("dbserver: {db_err}; NFS: {nfs_err}")),
         };
-        let result: Result<(), DbError> = (|| {
-            let asking = req.asking.ok_or(DbError::NoAskingNumber)?;
-            // Players are not ready right after boot: retry the port query
-            // with a growing back-off (1 s, 2 s, 3 s).
-            let port = match ports.get(&req.target_ip) {
-                Some(p) => *p,
-                None => {
-                    let mut last = DbError::NotFound;
-                    let mut found = None;
-                    for attempt in 0..4u64 {
-                        match dbserver::query_port(req.target_ip, TIMEOUT) {
-                            Ok(p) => {
-                                found = Some(p);
-                                break;
-                            }
-                            Err(e) => last = e,
-                        }
-                        if stop.load(Ordering::Relaxed) {
-                            return Err(last);
-                        }
-                        std::thread::sleep(Duration::from_secs(attempt + 1));
-                    }
-                    let p = found.ok_or(last)?;
-                    ports.insert(req.target_ip, p);
-                    p
+        let reply = match parts {
+            Ok(mut p) => {
+                if let (Some(info), Some(grid), Some(pwv5)) =
+                    (p.info.as_mut(), p.grid.as_ref(), p.pwv5.as_ref())
+                {
+                    info.signature = super::signature::track_signature(
+                        &info.title,
+                        &info.artist,
+                        info.duration_s,
+                        pwv5,
+                        grid,
+                    );
                 }
-            };
-            let mut c = Client::connect(req.target_ip, port, asking, TIMEOUT)?;
-            let info = c.track_metadata(req.track.slot, req.track.rekordbox_id)?;
-            reply.info = Some(Arc::new(info));
-            reply.grid = c
-                .beat_grid(req.track.slot, req.track.rekordbox_id)
-                .ok()
-                .map(Arc::new);
-            reply.structure = c
-                .anlz_tag(req.track.slot, req.track.rekordbox_id, "PSSI", "EXT")
-                .ok()
-                .and_then(|b| super::analysis::parse_pssi(&b))
-                .map(Arc::new);
-            Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                cache.insert(key, reply.clone());
+                let r = MetaReply {
+                    player: req.player,
+                    track: req.track,
+                    info: p.info.map(Arc::new),
+                    grid: p.grid.map(Arc::new),
+                    structure: p.structure.map(Arc::new),
+                    error: None,
+                };
+                cache.insert(key, r.clone());
+                r
             }
             Err(e) => {
                 tracing::info!(player = req.player, error = %e, "DJ Link metadata unavailable");
-                reply.error = Some(e.to_string());
+                MetaReply {
+                    player: req.player,
+                    track: req.track,
+                    info: None,
+                    grid: None,
+                    structure: None,
+                    error: Some(e),
+                }
             }
-        }
+        };
         let _ = tx.try_send(reply);
     }
 }

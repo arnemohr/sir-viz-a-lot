@@ -95,6 +95,9 @@ pub struct Deck {
     pub structure: Option<std::sync::Arc<super::analysis::SongStructure>>,
     /// The phrase kind the deck is in now.
     pub phrase: Option<String>,
+    /// 011-T5.4 — position in the track (ms at 0 % pitch) at the last
+    /// status: the beat grid's time of the current absolute beat.
+    pub position_ms: Option<u32>,
 }
 
 impl Deck {
@@ -120,6 +123,7 @@ impl Deck {
             grid: None,
             structure: None,
             phrase: None,
+            position_ms: None,
         }
     }
 }
@@ -175,8 +179,6 @@ pub struct DjLinkState {
     pub master: Option<u8>,
     /// Our own announced number and address, so our packets are ignored.
     pub own: Option<(u8, Ipv4Addr)>,
-    /// Datagrams that failed to parse or came from nowhere we track.
-    pub dropped: u64,
     /// DJM on-air packets were seen (then status flags are not trusted
     /// for on-air, the mixer is).
     pub mixer_on_air_seen: bool,
@@ -327,6 +329,11 @@ impl DjLinkState {
             deck.phrase = None;
             events.push(DjEvent::TrackLoaded { player: n, track });
         }
+        // 011-T5.4 — track position from the beat grid.
+        deck.position_ms = match (deck.grid.as_ref(), deck.beat_number) {
+            (Some(g), Some(b)) if b >= 1 => g.get(b as usize - 1).map(|x| x.time_ms),
+            _ => None,
+        };
         // 011-T5.5 — phrase tracking from the absolute beat number.
         if let (Some(st), Some(beat)) = (deck.structure.as_ref(), deck.beat_number) {
             let kind = st.phrase_at(beat).map(|p| p.kind.clone());
@@ -443,11 +450,6 @@ impl DjLinkState {
         });
         let first = recent.next()?;
         recent.next().is_none().then_some(first)
-    }
-
-    /// Numbers in use by other devices (for the claim state machine).
-    pub fn numbers_in_use(&self) -> Vec<u8> {
-        self.devices.keys().copied().collect()
     }
 }
 
@@ -682,6 +684,100 @@ mod tests {
         assert!(ev.contains(&DjEvent::NumberConflict {
             number: 4,
             ip: Ipv4Addr::new(169, 254, 0, 4)
+        }));
+    }
+
+    /// 011-T5.4 / T5.5 — once metadata + grid + PSSI arrive for the loaded
+    /// track, status beat numbers drive the position and phrase events; a
+    /// reply for a track no longer loaded is dropped.
+    #[test]
+    fn phrases_and_position_follow_the_beat_number() {
+        use crate::djlink::{analysis, dbserver::GridBeat, metadata::TrackInfo};
+        use std::sync::Arc;
+        let t0 = Instant::now();
+        let mut st = DjLinkState::new();
+        let mut ev = Vec::new();
+        let status = |beat| {
+            testdata::cdj_status(
+                1,
+                0x11c,
+                packet::flags::PLAYING | packet::flags::MASTER,
+                12_800,
+                NEUTRAL_PITCH,
+                beat,
+                1,
+                (1, 3, 1, 42),
+            )
+        };
+        st.apply(
+            &rx(t0, 0, PORT_STATUS, [169, 254, 0, 1], &status(1)),
+            &mut ev,
+        );
+        let track = st.decks[&1].track.unwrap();
+        let grid: Vec<GridBeat> = (0..64)
+            .map(|i| GridBeat {
+                beat_in_bar: (i % 4) as u8 + 1,
+                tempo_x100: 12_800,
+                time_ms: 100 + i * 469,
+            })
+            .collect();
+        let pssi = analysis::parse_pssi(&analysis::build_pssi(
+            1,
+            64,
+            &[(1, 1), (17, 2), (33, 5)],
+            true,
+        ))
+        .unwrap();
+        let info = Arc::new(TrackInfo {
+            title: "Strobe".into(),
+            ..Default::default()
+        });
+        // Stale reply (other track) is ignored.
+        let other = TrackRef {
+            rekordbox_id: 7,
+            ..track
+        };
+        st.apply_meta(1, other, Some(info.clone()), None, None, &mut ev);
+        assert!(st.decks[&1].info.is_none());
+        ev.clear();
+        st.apply_meta(
+            1,
+            track,
+            Some(info),
+            Some(Arc::new(grid)),
+            Some(Arc::new(pssi)),
+            &mut ev,
+        );
+        assert!(matches!(
+            ev.as_slice(),
+            [DjEvent::Metadata { player: 1, .. }]
+        ));
+        ev.clear();
+        st.apply(
+            &rx(t0, 200, PORT_STATUS, [169, 254, 0, 1], &status(5)),
+            &mut ev,
+        );
+        assert_eq!(st.decks[&1].position_ms, Some(100 + 4 * 469));
+        assert!(ev.contains(&DjEvent::Phrase {
+            player: 1,
+            kind: "intro".into()
+        }));
+        ev.clear();
+        st.apply(
+            &rx(t0, 400, PORT_STATUS, [169, 254, 0, 1], &status(16)),
+            &mut ev,
+        );
+        assert!(
+            !ev.iter().any(|e| matches!(e, DjEvent::Phrase { .. })),
+            "still intro"
+        );
+        st.apply(
+            &rx(t0, 600, PORT_STATUS, [169, 254, 0, 1], &status(33)),
+            &mut ev,
+        );
+        assert!(ev.contains(&DjEvent::Phrase {
+            player: 1,
+            kind: "chorus".into()
         }));
     }
 

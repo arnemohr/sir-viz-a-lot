@@ -212,11 +212,14 @@ fn ethernet(data: &[u8], ts: Duration, ip: &mut Reassembler, out: &mut Vec<Frame
     }
 }
 
+/// Fragments of one datagram by offset, and its total length once known.
+type Pending = (Vec<(usize, Vec<u8>)>, Option<usize>);
+
 #[derive(Default)]
 struct Reassembler {
     /// (src, dst, id, proto) → (fragments by offset, total length once the
     /// last fragment arrived).
-    pending: HashMap<(Ipv4Addr, Ipv4Addr, u16, u8), (Vec<(usize, Vec<u8>)>, Option<usize>)>,
+    pending: HashMap<(Ipv4Addr, Ipv4Addr, u16, u8), Pending>,
 }
 
 fn ipv4(d: &[u8], ts: Duration, re: &mut Reassembler, out: &mut Vec<Frame>) {

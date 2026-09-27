@@ -238,7 +238,7 @@ impl Message {
     /// `Ok(None)` when `buf` holds only part of a message, `Err` on garbage.
     pub fn decode(buf: &[u8]) -> Result<Option<(Message, usize)>, DbError> {
         let mut at = 0usize;
-        let mut next = |at: &mut usize| -> Result<Option<Field>, DbError> {
+        let next = |at: &mut usize| -> Result<Option<Field>, DbError> {
             match take_field(&buf[*at..]) {
                 Take::Done(f, n) => {
                     *at += n;
@@ -716,7 +716,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
             let mut buf = Vec::new();
-            let mut read_msg = |s: &mut TcpStream, buf: &mut Vec<u8>| -> Message {
+            let read_msg = |s: &mut TcpStream, buf: &mut Vec<u8>| -> Message {
                 loop {
                     if let Some((m, n)) = Message::decode(buf).unwrap() {
                         buf.drain(..n);

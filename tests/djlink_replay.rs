@@ -247,10 +247,8 @@ fn dbserver_codec_decodes_real_link_browse() {
     use std::collections::BTreeMap;
     let fs = frames("S05-link-browse");
     // (src, sport, dst, dport) → seq → payload (dedupes pktap doubles).
-    let mut streams: BTreeMap<
-        (std::net::Ipv4Addr, u16, std::net::Ipv4Addr, u16),
-        BTreeMap<u32, Vec<u8>>,
-    > = BTreeMap::new();
+    type Flow = (std::net::Ipv4Addr, u16, std::net::Ipv4Addr, u16);
+    let mut streams: BTreeMap<Flow, BTreeMap<u32, Vec<u8>>> = BTreeMap::new();
     for f in &fs {
         if let Transport::Tcp {
             sport, dport, seq, ..
@@ -311,4 +309,78 @@ fn dbserver_codec_decodes_real_link_browse() {
     ] {
         assert!(kinds.contains(&k), "missing {k:#06x} in {kinds:x?}");
     }
+}
+
+/// 011-T5.2 / T5.3 on real traffic: S04 is the Mac pulling export.pdb off a
+/// live CDJ-2000NXS over NFS (842 READs, 1 077 248 bytes; the lab notes
+/// counted 692 tracks and 329 artists). Rebuild the file from the READ
+/// replies with the NFS codec, then parse it with the PDB reader.
+#[test]
+fn nfs_pull_rebuilds_export_pdb_and_parses() {
+    use rmap::djlink::nfs::{self, XdrRead};
+    use rmap::djlink::pcap::Transport;
+    use std::collections::{BTreeMap, HashMap};
+    let fs = frames("S04-media-insert");
+    // READ calls: xid → (file handle, offset).
+    let mut calls: HashMap<u32, (Vec<u8>, u32)> = HashMap::new();
+    let mut files: HashMap<Vec<u8>, BTreeMap<u32, Vec<u8>>> = HashMap::new();
+    for f in &fs {
+        let Transport::Udp { sport, dport } = f.transport else {
+            continue;
+        };
+        if dport == 2049 {
+            let mut r = XdrRead::new(&f.payload);
+            let (Ok(xid), Ok(0), Ok(2), Ok(prog), Ok(_v), Ok(proc_)) =
+                (r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32())
+            else {
+                continue;
+            };
+            if prog != nfs::NFS_PROG || proc_ != nfs::PROC_READ {
+                continue;
+            }
+            let _ = (r.u32(), r.opaque(), r.u32(), r.opaque());
+            let (Ok(fh), Ok(off)) = (r.fixed(nfs::FHSIZE).map(|x| x.to_vec()), r.u32()) else {
+                continue;
+            };
+            calls.insert(xid, (fh, off));
+        } else if sport == 2049 {
+            let Ok((xid, body)) = nfs::rpc_reply(&f.payload) else {
+                continue;
+            };
+            let Some((fh, off)) = calls.get(&xid) else {
+                continue;
+            };
+            if let Ok((_size, data)) = nfs::read_reply(body) {
+                files
+                    .entry(fh.clone())
+                    .or_default()
+                    .insert(*off, data.to_vec());
+            }
+        }
+    }
+    let (_, chunks) = files
+        .iter()
+        .max_by_key(|(_, c)| c.len())
+        .expect("an NFS file transfer");
+    let mut pdb = Vec::new();
+    for (off, data) in chunks {
+        assert_eq!(*off as usize, pdb.len(), "contiguous READs");
+        pdb.extend_from_slice(data);
+    }
+    assert_eq!(pdb.len(), 1_077_248);
+    let lib = rmap::djlink::library::parse_pdb(&pdb).expect("parses");
+    assert_eq!(lib.tracks.len(), 692, "tracks");
+    assert_eq!(lib.artists.len(), 329, "artists");
+    let with_title = lib.tracks.values().filter(|t| !t.title.is_empty()).count();
+    assert_eq!(with_title, 692, "every track has a title");
+    let with_anlz = lib
+        .tracks
+        .values()
+        .filter(|t| t.analyze_path.ends_with(".DAT"))
+        .count();
+    assert!(with_anlz > 600, "{with_anlz} analysis paths");
+    let t = lib.tracks.values().next().unwrap();
+    let info = lib.track_info(t.id).unwrap();
+    assert!(!info.title.is_empty());
+    assert!(info.bpm > 50.0 && info.bpm < 250.0, "{}", info.bpm);
 }
