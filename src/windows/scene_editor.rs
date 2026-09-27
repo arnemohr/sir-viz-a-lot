@@ -2633,6 +2633,7 @@ mod tests {
             muted: false,
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         }
     }
 
@@ -2842,6 +2843,7 @@ mod tests {
             muted: false,
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         };
         mutate_transform_effect(&mut layer, |t, _r, _sx, _sy| {
             *t = [0.25, 0.0];

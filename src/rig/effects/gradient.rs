@@ -16,6 +16,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 8.0,
         default: 1.0,
         unit: "x",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "scroll",
@@ -24,6 +25,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 4.0,
         default: 0.1,
         unit: "cyc/s",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "offset",
@@ -32,6 +34,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 1.0,
         default: 0.0,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "sync_bpm",
@@ -40,6 +43,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 1.0,
         default: 0.0,
         unit: "bool",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "bars",
@@ -48,6 +52,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 8.0,
         default: 1.0,
         unit: "bars",
+        ..ParamDesc::BASE
     },
 ];
 
@@ -106,6 +111,7 @@ mod tests {
             bpm,
             audio: None,
             seed: 1,
+            ..crate::rig::effects::EffectInput::STILL
         }
     }
 

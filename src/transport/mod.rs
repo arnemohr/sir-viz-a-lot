@@ -161,7 +161,7 @@ impl TransportState {
 
         // --- P6.5.3: BPM quantize pending cue check ---
         if let Some(pending_idx) = self.quantize_pending_cue {
-            if let Some(fire_idx) = self.check_quantize_boundary(pending_idx, bpm, cues) {
+            if let Some(fire_idx) = self.check_quantize_boundary(pending_idx, bpm, cues, delta_s) {
                 self.quantize_pending_cue = None;
                 self.fire_cue(fire_idx);
                 return Some(fire_idx);
@@ -256,7 +256,13 @@ impl TransportState {
 
     /// P6.5.3 — Check whether the BPM-quantize boundary has been crossed for
     /// the pending cue. Returns `Some(cue_idx)` when it's time to fire.
-    fn check_quantize_boundary(&self, pending_idx: usize, bpm: f32, cues: &[Cue]) -> Option<usize> {
+    fn check_quantize_boundary(
+        &self,
+        pending_idx: usize,
+        bpm: f32,
+        cues: &[Cue],
+        delta_s: f32,
+    ) -> Option<usize> {
         if bpm <= 0.0 {
             return None;
         }
@@ -279,8 +285,11 @@ impl TransportState {
             return None;
         }
         // Fire when beat_elapsed_s is within one frame of an n-bar boundary.
+        // 009-T5.1 — "one frame" is this tick's musical delta (at least
+        // 1/60 s): at speed 2× or on a slow frame the delta exceeds 1/60 and
+        // a fixed window would step straight over the boundary.
         let phase = self.beat_elapsed_s % n_bar_period_s;
-        let frame_budget_s = 1.0 / 60.0;
+        let frame_budget_s = delta_s.max(1.0 / 60.0);
         if phase < frame_budget_s {
             Some(pending_idx)
         } else {
@@ -685,6 +694,34 @@ mod tests {
         ts.beat_elapsed_s = 8.0 + 1e-4; // Just past the 8s boundary
         let fire_at = ts.tick(0.0, 120.0, &cues); // zero delta_s to not advance
         assert_eq!(fire_at, Some(1), "should fire at 4-bar boundary");
+    }
+
+    /// 009-T5.1 — musical deltas larger than 1/60 s (speed 2×, a slow
+    /// frame) still land in the boundary window instead of stepping over it.
+    #[test]
+    fn bpm_quantize_fires_with_double_speed_deltas() {
+        let mut cue1 = snap_cue("c1");
+        cue1.bpm_quantize = BpmQuantize::Bars(1);
+        let cues = vec![snap_cue("c0"), cue1];
+        let mut ts = TransportState::default();
+        ts.fire_cue(0);
+        assert_eq!(ts.go(1, &cues, 120.0), None);
+        // 1 bar at 120 BPM = 2 s; step at 1/30 s (60 Hz frames at 2×) from
+        // an offset that never lands within 1/60 s after the boundary.
+        ts.beat_elapsed_s = 0.01;
+        let mut fired = None;
+        for _ in 0..120 {
+            if let Some(i) = ts.tick(1.0 / 30.0, 120.0, &cues) {
+                fired = Some((i, ts.beat_elapsed_s));
+                break;
+            }
+        }
+        let (idx, at) = fired.expect("the bar boundary must fire");
+        assert_eq!(idx, 1);
+        assert!(
+            (2.0..2.0 + 1.0 / 30.0 + 1e-4).contains(&at),
+            "fired at {at}"
+        );
     }
 
     /// P6.5.3 — timecode trigger fires the matching cue.

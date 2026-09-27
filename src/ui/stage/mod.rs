@@ -19,6 +19,7 @@
 //! [`overlays`]. Adding one (rig pixels, bezier handles, a draw-polygon
 //! interaction) is a new file plus one line — the shell never learns about it.
 
+pub mod led_only;
 pub mod mask_draw;
 pub mod overlay;
 pub mod rig;
@@ -37,6 +38,9 @@ use crate::windows::theme;
 pub fn overlays() -> Vec<Box<dyn StageOverlay>> {
     vec![
         Box::new(overlay::LayerOutlines),
+        // 009-T4.3 (F10) — LED-only layers are absent from the stage image
+        // (the projector composite); mark their outline hatched.
+        Box::new(led_only::LedOnlyOutlines),
         Box::new(overlay::MaskOverlay),
         Box::new(overlay::WarpGrid),
         Box::new(overlay::SceneInput),

@@ -29,7 +29,7 @@ fn modulator_row(
     node_idx: usize,
     layer_idx: usize,
 ) -> Option<EffectChange> {
-    let learn = LearnTarget {
+    let learn = LearnTarget::Effect {
         layer_idx,
         effect_idx: node_idx,
         field,

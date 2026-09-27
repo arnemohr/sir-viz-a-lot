@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = 20;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Transform2D {
@@ -142,6 +142,39 @@ pub enum LayerKind {
     Ndi {
         source_name: String,
     },
+    /// 009-T2.3 (spec D7, schema v17) — a GPU pattern: one WGSL
+    /// `pattern()` function from the `render::patterns` registry, drawn
+    /// full-frame into the layer texture and then through the same Look
+    /// chain / warp / composite path as `FxLayer`.
+    ///
+    /// Distinct from `FxLayer` on purpose: each Pattern layer owns its
+    /// uniform buffer and palette texture, so two layers on one
+    /// `pattern_id` never share params. An unknown `pattern_id` (a user
+    /// pattern that is not installed) renders transparent.
+    Pattern {
+        /// Registry id (`// @pattern <id>` in the `.wgsl`).
+        pattern_id: String,
+        /// Param values by manifest key; missing keys use the manifest
+        /// default, values are clamped to the declared range at upload.
+        /// 009-T5.4a (v19): each value is a [`Modulator`] (resolved per
+        /// frame against the show clock); a bare v18 number still loads
+        /// as `Static` (`modulators::mod_params_serde`).
+        #[serde(default, with = "crate::modulators::mod_params_serde")]
+        params: crate::modulators::ModParams,
+        /// Folded to `u32` (`rig::effects::seed32`) for the uniform.
+        #[serde(default)]
+        seed: u64,
+        /// `rig::effects::palettes` id. Empty = the pattern's `@palette`.
+        #[serde(default)]
+        palette: String,
+        /// 009-T3.5 — `render::patterns::user::source_hash` of a **user**
+        /// pattern's source when it was picked (or accepted); the inspector
+        /// and the audit warn when the file on disk differs. Empty for
+        /// built-ins (they ship with the binary) and for older v17 files;
+        /// not written when empty, so built-in layers' JSON is unchanged.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        source_hash: String,
+    },
 }
 
 impl LayerKind {
@@ -155,7 +188,7 @@ impl LayerKind {
             LayerKind::Svg { svg_path } => Some(svg_path.as_path()),
             LayerKind::Image { path, .. } => Some(path.as_path()),
             LayerKind::Video { path, .. } => Some(path.as_path()),
-            LayerKind::FxLayer { .. } | LayerKind::Ndi { .. } => None,
+            LayerKind::FxLayer { .. } | LayerKind::Ndi { .. } | LayerKind::Pattern { .. } => None,
         }
     }
 }
@@ -240,6 +273,57 @@ pub struct Treatment {
     pub collage_paths: Vec<PathBuf>,
 }
 
+/// 009-T4.1 (spec D9, schema v18) — which outputs a layer composites into.
+///
+/// `projector` feeds `warp_rt` (the projector outputs, the stage image and
+/// every thumbnail); `leds` feeds the canvas tap that `CanvasSample`
+/// fixtures read. Both default to `true` — the serde identity, so every
+/// pre-v18 layer (and a partial `{"projector": false}` object) keeps its
+/// behaviour. When no enabled, visible layer differs the renderer adds no
+/// pass: the tap samples `warp_rt` exactly as before. A layer with both
+/// `false` reaches no output at all and is treated like a muted layer by
+/// the UI (dimmed row); `muted` / solo still apply on top of this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerOutputs {
+    #[serde(default = "default_true")]
+    pub projector: bool,
+    #[serde(default = "default_true")]
+    pub leds: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for LayerOutputs {
+    fn default() -> Self {
+        Self::BOTH
+    }
+}
+
+impl LayerOutputs {
+    /// Both outputs — the default for every layer.
+    pub const BOTH: Self = Self {
+        projector: true,
+        leds: true,
+    };
+    /// Composited into the canvas tap only (the stage draws a hatched outline).
+    pub const LEDS_ONLY: Self = Self {
+        projector: false,
+        leds: true,
+    };
+    /// Projector only — invisible to `CanvasSample` fixtures.
+    pub const PROJECTOR_ONLY: Self = Self {
+        projector: true,
+        leds: false,
+    };
+
+    /// `true` when the layer reaches neither output.
+    pub fn none(self) -> bool {
+        !self.projector && !self.leds
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerConfig {
     pub id: String,
@@ -300,6 +384,10 @@ pub struct LayerConfig {
     /// the neutral value that renders identical to "no mask".
     #[serde(default)]
     pub mask_graph: Option<MaskGraph>,
+    /// 009-T4.1 (schema v18) — which outputs this layer composites into.
+    /// Serde default is both-on (identity); see [`LayerOutputs`].
+    #[serde(default)]
+    pub outputs: LayerOutputs,
 }
 
 impl LayerConfig {
@@ -1632,6 +1720,19 @@ impl Project {
             None => !layer.muted,
         }
     }
+
+    /// 009-T4.2 (spec D9) — `true` when the projector composite and the LED
+    /// composite would contain different layers: some enabled, visible
+    /// layer is on exactly one of the two outputs. Only then does the
+    /// renderer record the second composite into `led_rt` and point the
+    /// canvas tap at it; otherwise the tap samples `warp_rt` and no pass is
+    /// added. A layer on neither output is in neither composite, so it
+    /// never forces the split on its own.
+    pub fn led_composite_needed(&self) -> bool {
+        self.layers.iter().enumerate().any(|(idx, l)| {
+            l.enabled && l.outputs.projector != l.outputs.leds && self.layer_is_visible(idx)
+        })
+    }
 }
 
 /// P3.3.1 — convert a `ZoneRole` to its u32 discriminant for the WGSL uniform.
@@ -1745,6 +1846,7 @@ pub fn layer_from_svg_path(id: impl Into<String>, svg_path: PathBuf) -> LayerCon
 
         bezier_mesh: None,
         mask_graph: None,
+        outputs: Default::default(),
     }
 }
 
@@ -1780,6 +1882,7 @@ pub fn layer_from_video_path(id: impl Into<String>, path: PathBuf) -> LayerConfi
 
         bezier_mesh: None,
         mask_graph: None,
+        outputs: Default::default(),
     }
 }
 
@@ -1817,6 +1920,43 @@ pub fn layer_from_fx_preset(
 
         bezier_mesh: None,
         mask_graph: None,
+        outputs: Default::default(),
+    }
+}
+
+/// 009-T2.3 — a `Pattern` layer on `pattern_id`. Full-canvas warp
+/// ([`WarpMesh::identity`]) and no mask: a pattern is a full-frame field,
+/// unlike the SDF-driven FX presets which need a mask to show anything.
+/// `params` / `palette` are the caller's (the picker passes the manifest
+/// defaults and its `@palette`).
+pub fn layer_from_pattern(
+    id: impl Into<String>,
+    pattern_id: impl Into<String>,
+    params: crate::modulators::ModParams,
+    seed: u64,
+    palette: impl Into<String>,
+) -> LayerConfig {
+    LayerConfig {
+        id: id.into(),
+        name: None,
+        kind: LayerKind::Pattern {
+            pattern_id: pattern_id.into(),
+            params,
+            seed,
+            palette: palette.into(),
+            source_hash: String::new(),
+        },
+        enabled: true,
+        transform: Transform2D::default(),
+        effects: crate::effects::default_effect_chain(),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+        warp: WarpMesh::identity(),
+        muted: false,
+
+        bezier_mesh: None,
+        mask_graph: None,
+        outputs: Default::default(),
     }
 }
 
@@ -1846,6 +1986,7 @@ pub fn layer_from_image_path(id: impl Into<String>, path: PathBuf) -> LayerConfi
 
         bezier_mesh: None,
         mask_graph: None,
+        outputs: Default::default(),
     }
 }
 
@@ -2124,6 +2265,23 @@ mod tests {
             "FxLayer constructor must produce a 4-vertex mask polygon, got {}",
             layer.warp.mask_polygon.len()
         );
+    }
+
+    /// 009-T2.3 — `layer_from_pattern`: Pattern kind, full-canvas warp
+    /// (not the half-size default placement), no mask, coherent mesh.
+    #[test]
+    fn layer_from_pattern_is_full_canvas_and_unmasked() {
+        let l = layer_from_pattern("p", "amber_swirl", HashMap::new(), 9, "amber");
+        assert!(matches!(
+            &l.kind,
+            LayerKind::Pattern { pattern_id, seed: 9, palette, .. }
+                if pattern_id == "amber_swirl" && palette == "amber"
+        ));
+        assert_eq!(l.warp.grid, WarpMesh::identity().grid);
+        assert!(l.warp.mask_polygon.is_empty());
+        assert!(l.mask_graph.is_none());
+        assert!(l.mesh_is_coherent());
+        assert!(l.kind.asset_path().is_none());
     }
 
     /// P2 follow-up — `layer_from_fx_preset` sets `LayerKind::FxLayer` with

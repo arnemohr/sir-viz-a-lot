@@ -41,7 +41,15 @@ pub mod fx_compute;
 pub mod fx_fluid;
 pub mod fx_presets;
 pub mod gamma;
+pub mod led_composite;
+// 009-T3.0 — uncaptured-error handler (log + toast, never the default panic).
+pub mod gpu_errors;
 pub mod overlay;
+// 009-T2.1 — GPU pattern layers (spec D5–D7). Parts of its surface are
+// used only by the library consumers (headless tests, perf) and by Phase 3
+// (user patterns), so the binary sees them as dead.
+#[allow(dead_code, unused_imports)]
+pub mod patterns;
 pub mod pipeline;
 pub mod sdf;
 pub mod texture_upload;
@@ -108,15 +116,22 @@ impl GpuContext {
         }))
         .map_err(|_| RenderError::NoAdapter)?;
 
+        // 009-T3.4b (spec F13) — per-pattern GPU timing needs
+        // TIMESTAMP_QUERY; request it only when the adapter offers it, so a
+        // device without it still starts (and the timing chip is absent).
+        let optional_features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rmap"),
-            required_features: wgpu::Features::empty(),
+            required_features: optional_features,
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::default(),
         }))
         .map_err(|e| RenderError::Surface(format!("request device: {e}")))?;
+        // 009-T3.0 (spec F4) — before anything can raise an error: wgpu's
+        // default handler panics, and `release-show` aborts on panic.
+        gpu_errors::install(&device);
 
         Ok(Self {
             instance,
@@ -238,7 +253,10 @@ impl Renderer {
         // `Err(e)` arm already logs at `error!` (egui overlay wired in T-M2-10).
         crate::show_day::panic_restore::run_frame_assert_unwind_safe(|| {
             let frame = match output.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(f) => f,
+                wgpu::CurrentSurfaceTexture::Success(f) => {
+                    output.acquired.set(true);
+                    f
+                }
                 wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
                     return Err(RenderError::SurfaceSuboptimal);
                 }

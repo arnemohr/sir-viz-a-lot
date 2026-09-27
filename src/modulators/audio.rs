@@ -11,9 +11,42 @@
 //! bands smoothed with a one-pole low-pass is intentionally simple, far from
 //! a generic spectrum-analyser; that's the right side of "supports scene
 //! design" for the event-scale target.
+//!
+//! ## Onset / flux / kick features (010-T0.4)
+//!
+//! The booth effects ported from WLED need more than a band magnitude: they
+//! need to know when something *happened*. [`crate::modulators::onset`]
+//! adds a pure [`OnsetDetector`] that the FFT worker feeds **once per hop**
+//! (one 1024-sample window, ~43 Hz at 44.1 kHz) with the **raw**, pre-
+//! smoothing bands — a low-passed difference is not an onset function — and
+//! the result is published as [`AudioFeatures`] beside the band table.
+//!
+//! Three things about that contract are easy to get wrong:
+//!
+//! - **Events are wrapping counters, not booleans.** The worker runs at
+//!   ~43 Hz, the rig ticks at 60 Hz: a boolean flag would be read twice, or
+//!   not at all. Consumers keep a [`crate::modulators::SeqTracker`] and
+//!   read the delta. `kick` is a *level*, so it stays a `bool`.
+//! - **`bass` comes from FFT bins `1..=4`, not band 0.** Band 0 is bins
+//!   `0..4`, and bin 0 is the DC term — any input offset or slow drift in
+//!   the capture chain lands there and would sit permanently under the kick
+//!   detector. Skipping DC costs one bin and removes the whole failure mode.
+//! - **The thresholds need a bench retune.** They came from WLED's 16 FFT
+//!   bins scaled `0..255` on an ESP32 PDM mic; rmap has 8 log-spaced bands
+//!   in `0..1` off a laptop input. They live as `pub const` in `onset` for
+//!   that reason.
+//!
+//! `smoothed` in [`AudioFeatures`] is still the existing `0.7/0.3` table,
+//! written *after* the smoothing pass, so `AudioBands::from_features` folds
+//! exactly what `from_fft_bands` always folded and no existing effect or
+//! GPU pattern changes feel.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+use super::onset::AudioFeatures;
+#[cfg(feature = "audio")]
+use super::onset::OnsetDetector;
 
 #[cfg(feature = "audio")]
 use std::sync::RwLock;
@@ -66,6 +99,23 @@ pub trait AudioProvider: Send + Sync {
             *slot = self.band(i as u8);
         }
     }
+
+    /// 010-T0.4: the onset / flux / kick snapshot for this frame.
+    ///
+    /// The default fills `smoothed` and `raw` from [`AudioProvider::bands`]
+    /// and leaves every derived feature at `Default` — a provider with no
+    /// FFT worker (test stubs, future line-in-less sources) reports
+    /// "bands, and nothing ever happened", which is exactly right and
+    /// keeps them compiling unchanged. `CpalAudioProvider` overrides it.
+    fn features(&self, out: &mut AudioFeatures) {
+        let mut b = [0.0f32; NUM_BANDS];
+        self.bands(&mut b);
+        *out = AudioFeatures {
+            smoothed: b,
+            raw: b,
+            ..AudioFeatures::default()
+        };
+    }
 }
 
 /// Process-wide audio provider, set once at app startup. `Modulator::Audio`
@@ -103,6 +153,20 @@ pub fn current_bands_snapshot() -> [f32; NUM_BANDS] {
             buf
         })
         .unwrap_or([0.0; NUM_BANDS])
+}
+
+/// 010-T0.4 — snapshot of the full feature set, the `current_bands_snapshot`
+/// twin. Returns `AudioFeatures::default()` (silence, no events) when no
+/// provider is installed.
+///
+/// One read per frame per consumer: `AudioFeatures` is `Copy`, so the rig
+/// tick takes it once and hands the same value to every fixture.
+pub fn current_features_snapshot() -> AudioFeatures {
+    let mut out = AudioFeatures::default();
+    if let Some(p) = PROVIDER.get() {
+        p.features(&mut out);
+    }
+    out
 }
 
 /// Returns `true` when an [`AudioProvider`] is installed.
@@ -166,6 +230,15 @@ mod cpal_impl {
     /// separate handle the caller stores on the main thread.
     pub struct CpalAudioProvider {
         bands: Arc<RwLock<[f32; NUM_BANDS]>>,
+        /// 010-T0.4: a **second** lock, not extra fields on the band one.
+        /// The band table is read every frame by the modulator dispatch,
+        /// the performbar meter and the bands strip — three readers that
+        /// want 32 bytes and nothing else. Widening that lock to ~90 bytes
+        /// would make every one of them pay for features they never read,
+        /// and the two are written back-to-back by the same worker thread,
+        /// so there is no consistency to lose. `features.smoothed` carries
+        /// the post-smoothing table for the consumer that wants both.
+        features: Arc<RwLock<AudioFeatures>>,
     }
 
     impl AudioProvider for CpalAudioProvider {
@@ -182,6 +255,14 @@ mod cpal_impl {
                 *out = *guard;
             }
             // If poisoned, `out` keeps its caller-provided default ([0.0; 8]).
+        }
+
+        /// Override: one read-lock take for the whole `Copy` snapshot.
+        fn features(&self, out: &mut AudioFeatures) {
+            if let Ok(guard) = self.features.read() {
+                *out = *guard;
+            }
+            // If poisoned, `out` keeps the caller's default (silence).
         }
     }
 
@@ -208,6 +289,11 @@ mod cpal_impl {
             .ok_or_else(|| anyhow::anyhow!("no default input device"))?;
         let supported = device.default_input_config()?;
         let bands: Arc<RwLock<[f32; NUM_BANDS]>> = Arc::new(RwLock::new([0.0; NUM_BANDS]));
+        let features: Arc<RwLock<AudioFeatures>> = Arc::new(RwLock::new(AudioFeatures::default()));
+        // 010-T0.4: the detector's time base. The worker consumes fixed
+        // 1024-sample windows, so the hop period is `fft_size / sample_rate`
+        // (~23.2 ms at 44.1 kHz) — known here, not on the worker thread.
+        let sample_rate = supported.sample_rate().0;
 
         // Bounded channel: cpal callback drops if worker can't keep up.
         // Audio-quality is best-effort here; the goal is scene-driving
@@ -215,9 +301,10 @@ mod cpal_impl {
         let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(8);
 
         let bands_for_worker = bands.clone();
+        let features_for_worker = features.clone();
         thread::Builder::new()
             .name("rmap-audio-fft".into())
-            .spawn(move || run_worker(rx, bands_for_worker))?;
+            .spawn(move || run_worker(rx, bands_for_worker, features_for_worker, sample_rate))?;
 
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => {
@@ -241,7 +328,10 @@ mod cpal_impl {
             }
         };
         stream.play()?;
-        Ok((CpalAudioProvider { bands }, AudioCaptureGuard { stream }))
+        Ok((
+            CpalAudioProvider { bands, features },
+            AudioCaptureGuard { stream },
+        ))
     }
 
     /// 007-T0.6: non-blocking entry point. Spawns a dedicated
@@ -293,7 +383,18 @@ mod cpal_impl {
     /// FFT worker: drains the channel, accumulates samples up to a 1024
     /// window, runs `rustfft`, computes log-spaced band magnitudes,
     /// one-pole-smooths into the shared bands table.
-    fn run_worker(rx: crossbeam_channel::Receiver<Vec<f32>>, bands: Arc<RwLock<[f32; NUM_BANDS]>>) {
+    ///
+    /// 010-T0.4: also runs the [`OnsetDetector`] on the **raw** bands of
+    /// every window, *before* the `0.7/0.3` smoothing, and publishes the
+    /// result (with `smoothed` set to the post-smoothing table) into the
+    /// features lock. The smoothing pass itself is untouched, so
+    /// `current_bands_snapshot` behaves exactly as before.
+    fn run_worker(
+        rx: crossbeam_channel::Receiver<Vec<f32>>,
+        bands: Arc<RwLock<[f32; NUM_BANDS]>>,
+        features: Arc<RwLock<AudioFeatures>>,
+        sample_rate: u32,
+    ) {
         let fft_size = 1024usize;
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(fft_size);
@@ -303,6 +404,16 @@ mod cpal_impl {
         // log-ish; half-octave below 4 kHz, octave above. Adjust per taste.
         let half = fft_size / 2;
         let edges: [usize; NUM_BANDS + 1] = [0, 4, 8, 16, 32, 64, 128, 256, half];
+
+        // 010-T0.4. Hop period: the worker consumes exactly `fft_size`
+        // samples per iteration (no overlap), so one window == one hop.
+        let dt_secs = fft_size as f32 / (sample_rate.max(1) as f32);
+        // Sub-bass bins for the kick detector. Band 0 is `edges[0]..edges[1]`
+        // = bins 0..4, and **bin 0 is DC** — a capture-chain offset would
+        // otherwise sit permanently under the Schmitt trigger. Bins 1..=4 at
+        // 44.1 kHz / 1024 are ~43-215 Hz: the kick, not a bassline.
+        let bass_bins = 1usize..(5usize.min(half.max(1)));
+        let mut detector = OnsetDetector::new();
 
         // Hann window, precomputed (no allocation in the hot loop).
         let mut hann = vec![0f32; fft_size];
@@ -339,12 +450,32 @@ mod cpal_impl {
                     // clamp covers the rest.
                     new_bands[b] = (avg / (fft_size as f32).sqrt()).clamp(0.0, 1.0);
                 }
+                // 010-T0.4: same magnitude + normalisation + clamp as the
+                // bands above, over the DC-skipping sub-bass slice.
+                let bass = if bass_bins.is_empty() {
+                    0.0
+                } else {
+                    let mut sum = 0.0;
+                    for c in &buf[bass_bins.clone()] {
+                        sum += (c.re * c.re + c.im * c.im).sqrt();
+                    }
+                    let avg = sum / bass_bins.len() as f32;
+                    (avg / (fft_size as f32).sqrt()).clamp(0.0, 1.0)
+                };
+                // Flux is a difference of *raw* spectra: run the detector
+                // before the smoothing pass touches anything.
+                let mut feat = detector.push(&new_bands, bass, dt_secs);
+
                 if let Ok(mut g) = bands.write() {
                     // One-pole low-pass per band; constant chosen for
                     // ~80 ms response at 44.1 kHz audio.
                     for b in 0..NUM_BANDS {
                         g[b] = g[b] * 0.7 + new_bands[b] * 0.3;
                     }
+                    feat.smoothed = *g;
+                }
+                if let Ok(mut f) = features.write() {
+                    *f = feat;
                 }
                 acc.drain(0..fft_size);
             }
@@ -364,6 +495,7 @@ mod cpal_impl {
             let known: [f32; NUM_BANDS] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
             let provider = CpalAudioProvider {
                 bands: Arc::new(RwLock::new(known)),
+                features: Arc::new(RwLock::new(AudioFeatures::default())),
             };
 
             // Per-band reads.
@@ -456,6 +588,32 @@ mod tests {
                 "band({i}) must match canned[{i}]"
             );
         }
+    }
+
+    /// 010-T0.4: `current_features_snapshot` is all-default (silence, no
+    /// events) when no provider is installed — same reasoning as
+    /// `snapshot_zeros_when_no_provider`.
+    #[test]
+    fn features_snapshot_default_when_no_provider() {
+        assert_eq!(current_features_snapshot(), AudioFeatures::default());
+    }
+
+    /// 010-T0.4: the trait's default `features` impl fills `smoothed` and
+    /// `raw` from `bands()` and leaves the derived features at `Default`,
+    /// so a stub provider keeps working without knowing about onsets.
+    #[test]
+    fn default_features_impl_fills_bands_only() {
+        let canned: [f32; NUM_BANDS] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        let mut out = AudioFeatures::default();
+        StubProvider(canned).features(&mut out);
+
+        assert_eq!(out.smoothed, canned);
+        assert_eq!(out.raw, canned);
+        assert_eq!(out.flux, 0.0);
+        assert_eq!(out.flux_norm, 0.0);
+        assert_eq!(out.onset_seq, 0);
+        assert_eq!(out.kick_seq, 0);
+        assert!(!out.kick);
     }
 
     /// 007-T0.6: `take_pending_notice` starts empty, returns a queued

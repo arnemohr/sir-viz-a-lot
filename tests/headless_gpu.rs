@@ -85,6 +85,8 @@ impl Headless {
             experimental_features: wgpu::ExperimentalFeatures::default(),
         }))
         .context("request_device for headless tests")?;
+        // 009-T3.0 — the app's handler, not wgpu's panicking default.
+        rmap::render::gpu_errors::install(&device);
 
         Ok(Self {
             instance,

@@ -19,7 +19,25 @@ pub struct MigrationOutcome {
     pub previous_warp_count: usize,
 }
 
-pub fn migrate(mut value: Value) -> Result<(Value, MigrationOutcome), ProjectError> {
+/// Whether the v15 → v16 step migrates cue snapshots through the chain.
+/// `Migrate` for a real project file; `Skip` for a snapshot being migrated
+/// on behalf of its parent, so the walk stops at depth 1 (a snapshot's own
+/// nested `cues` are never restored — `restore_scene` keeps the live list —
+/// and they grow with every save).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotPolicy {
+    Migrate,
+    Skip,
+}
+
+pub fn migrate(value: Value) -> Result<(Value, MigrationOutcome), ProjectError> {
+    migrate_with(value, SnapshotPolicy::Migrate)
+}
+
+fn migrate_with(
+    mut value: Value,
+    snapshots: SnapshotPolicy,
+) -> Result<(Value, MigrationOutcome), ProjectError> {
     let version = value
         .get("schema_version")
         .and_then(|v| v.as_u64())
@@ -45,7 +63,7 @@ pub fn migrate(mut value: Value) -> Result<(Value, MigrationOutcome), ProjectErr
         // layer's new `warp` field. `Project.warps` is preserved during
         // T3.0a so the renderer + audit + mutations keep compiling; T3.0b
         // deletes it once the render graph reads per-layer warps.
-        0..=14 => {
+        0..=19 => {
             if version <= 2 {
                 migrate_v2_to_v3_layers(&mut value);
             }
@@ -154,6 +172,43 @@ pub fn migrate(mut value: Value) -> Result<(Value, MigrationOutcome), ProjectErr
             if version <= 14 {
                 migrate_v14_to_v15_canvas_sample_params(&mut value);
             }
+            // v15 → v16 (009-T1.5):
+            //   • `Patch.transfer: Transfer { gamma }` — LED transfer curve
+            //     at pack time. Written as identity (`gamma 1.0`) on every
+            //     existing fixture so migrated shows keep their exact DMX
+            //     bytes; only fixtures created afterwards get 2.2.
+            //   • First step whose cue-snapshot half runs through the chain
+            //     itself instead of a hand patch (008-T1.10's open defect).
+            if version <= 15 {
+                migrate_v15_to_v16_patch_transfer(&mut value, snapshots);
+            }
+            // v16 → v17 (009-T2.3): `LayerKind::Pattern` — a new variant
+            // of an externally-tagged enum, so no existing JSON changes
+            // shape and there is nothing to rewrite (live layers or cue
+            // snapshots). The step exists so a v17 file is refused by an
+            // older build (`UnsupportedVersion`) instead of failing deep in
+            // serde on the unknown `Pattern` tag.
+            // v17 → v18 (009-T4.1, spec D9): `LayerConfig.outputs:
+            //   LayerOutputs { projector, leds }`, written as both-on
+            //   (identity) on every layer of the live project and of every
+            //   cue snapshot (through the chain, depth 1, like v16).
+            if version <= 17 {
+                migrate_v17_to_v18_layer_outputs(&mut value, snapshots);
+            }
+            // v18 → v19 (009-T5.4a): `LayerKind::Pattern.params` and
+            //   `FixtureContent::Effect.params` become `Modulator` maps —
+            //   every bare number is rewritten `{"Static": x}`, on the live
+            //   project and every cue snapshot (through the chain, depth 1).
+            if version <= 18 {
+                migrate_v18_to_v19_modulator_params(&mut value, snapshots);
+            }
+            // v19 → v20 (010-T0.3, spec 010 §A2): `FixtureKind::Rows` — a
+            // new variant of an externally-tagged enum, so no existing JSON
+            // changes shape and there is nothing to rewrite (live fixtures
+            // or cue snapshots). Stamp-only, exactly like v16 → v17: the
+            // step exists so an older build refuses a v20 file with
+            // `UnsupportedVersion` instead of failing deep in serde on the
+            // unknown `Rows` tag.
             value["schema_version"] = serde_json::json!(CURRENT_SCHEMA_VERSION);
             Ok((value, outcome))
         }
@@ -965,6 +1020,222 @@ fn migrate_v14_to_v15_canvas_sample_params(value: &mut Value) {
     }
 }
 
+/// 009-T1.5 — write `transfer: {"gamma": 1.0}` into every fixture's patch
+/// that lacks one (live rig), and bring every top-level cue snapshot up to
+/// date.
+///
+/// A snapshot that carries a `schema_version` runs through the real chain
+/// ([`migrate_with`] with [`SnapshotPolicy::Skip`], so its own nested cues
+/// are left alone); one without the field — or one the chain refuses (a
+/// future version) — gets the same hand patch as the live rig, which is
+/// what every earlier step did. Idempotent: a present `transfer` is kept.
+fn migrate_v15_to_v16_patch_transfer(value: &mut Value, snapshots: SnapshotPolicy) {
+    add_legacy_transfer(value);
+    if snapshots == SnapshotPolicy::Skip {
+        return;
+    }
+    let Some(cues) = value.get_mut("cues").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for cue in cues.iter_mut() {
+        let Some(snapshot) = cue.get_mut("snapshot") else {
+            continue;
+        };
+        if snapshot
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .is_some()
+        {
+            let original = snapshot.clone();
+            match migrate_with(snapshot.take(), SnapshotPolicy::Skip) {
+                Ok((migrated, _)) => *snapshot = migrated,
+                Err(_) => {
+                    *snapshot = original;
+                    add_legacy_transfer(snapshot);
+                }
+            }
+        } else {
+            add_legacy_transfer(snapshot);
+        }
+    }
+}
+
+/// 009-T4.1 — schema v17 → v18: write `outputs = {"projector": true,
+/// "leds": true}` on every layer that lacks it, on the live project and on
+/// every top-level cue snapshot.
+///
+/// The serde default is the same identity, so this is belt-and-braces for
+/// the typed load; it exists so a saved v18 file states the field and so
+/// cue snapshots carry the same shape as the live layers they will replace
+/// (`restore_scene` deserialises them without `migrate()`). Snapshot
+/// handling mirrors v15 → v16: a versioned snapshot runs through
+/// `migrate_with(.., Skip)` (depth 1 — its own nested cues are left
+/// alone), an unversioned one or one the chain refuses gets the hand
+/// patch. Idempotent; an authored `outputs` object is never touched.
+fn migrate_v17_to_v18_layer_outputs(value: &mut Value, snapshots: SnapshotPolicy) {
+    add_default_layer_outputs(value);
+    if snapshots == SnapshotPolicy::Skip {
+        return;
+    }
+    let Some(cues) = value.get_mut("cues").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for cue in cues.iter_mut() {
+        let Some(snapshot) = cue.get_mut("snapshot") else {
+            continue;
+        };
+        if snapshot
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .is_some()
+        {
+            let original = snapshot.clone();
+            match migrate_with(snapshot.take(), SnapshotPolicy::Skip) {
+                Ok((migrated, _)) => *snapshot = migrated,
+                Err(_) => {
+                    *snapshot = original;
+                    add_default_layer_outputs(snapshot);
+                }
+            }
+        } else {
+            add_default_layer_outputs(snapshot);
+        }
+    }
+}
+
+/// 009-T5.4a — schema v18 → v19: every bare-number value in a Pattern
+/// layer's `params` and in a strip effect's (`FixtureContent::Effect`)
+/// `params` becomes `{"Static": x}` — the externally-tagged
+/// `Modulator::Static` — on the live project and on every top-level cue
+/// snapshot.
+///
+/// The typed load also accepts a bare number (`mod_params_serde`), so this
+/// is the canonicalising half: a saved v19 file and its cue snapshots carry
+/// one shape, and `interpolate` blends `{"Static": a}` → `{"Static": b}`
+/// like any number. Written as an `f64` JSON number so an integer-looking
+/// v18 value (`2`) still blends instead of snapping. Snapshot handling
+/// mirrors v15 → v16 / v17 → v18 (versioned → `migrate_with(.., Skip)`, else
+/// hand patch). Idempotent: object-shaped values are left alone, and so is
+/// every other params map (`FxLayer`, `Treatment`, `CanvasSample` stay
+/// plain `f32`).
+fn migrate_v18_to_v19_modulator_params(value: &mut Value, snapshots: SnapshotPolicy) {
+    wrap_static_params(value);
+    if snapshots == SnapshotPolicy::Skip {
+        return;
+    }
+    let Some(cues) = value.get_mut("cues").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for cue in cues.iter_mut() {
+        let Some(snapshot) = cue.get_mut("snapshot") else {
+            continue;
+        };
+        if snapshot
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .is_some()
+        {
+            let original = snapshot.clone();
+            match migrate_with(snapshot.take(), SnapshotPolicy::Skip) {
+                Ok((migrated, _)) => *snapshot = migrated,
+                Err(_) => {
+                    *snapshot = original;
+                    wrap_static_params(snapshot);
+                }
+            }
+        } else {
+            wrap_static_params(snapshot);
+        }
+    }
+}
+
+/// `{"k": 0.5}` → `{"k": {"Static": 0.5}}` for one params object.
+fn wrap_static_map(params: &mut Value) {
+    let Some(map) = params.as_object_mut() else {
+        return;
+    };
+    for v in map.values_mut() {
+        if let Some(x) = v.as_f64() {
+            *v = serde_json::json!({ "Static": x });
+        }
+    }
+}
+
+/// Apply [`wrap_static_map`] to every Pattern layer's and every
+/// `Effect`-content fixture's params in one project-shaped JSON value.
+fn wrap_static_params(project_value: &mut Value) {
+    if let Some(layers) = project_value
+        .get_mut("layers")
+        .and_then(Value::as_array_mut)
+    {
+        for layer in layers.iter_mut() {
+            if let Some(params) = layer
+                .get_mut("kind")
+                .and_then(|k| k.get_mut("Pattern"))
+                .and_then(|p| p.get_mut("params"))
+            {
+                wrap_static_map(params);
+            }
+        }
+    }
+    if let Some(fixtures) = project_value
+        .get_mut("rig")
+        .and_then(|rig| rig.get_mut("fixtures"))
+        .and_then(Value::as_array_mut)
+    {
+        for fixture in fixtures.iter_mut() {
+            if let Some(params) = fixture
+                .get_mut("content")
+                .and_then(|c| c.get_mut("Effect"))
+                .and_then(|e| e.get_mut("params"))
+            {
+                wrap_static_map(params);
+            }
+        }
+    }
+}
+
+/// Insert `outputs = {"projector": true, "leds": true}` on every layer of
+/// one project-shaped JSON value that lacks it.
+fn add_default_layer_outputs(project_value: &mut Value) {
+    let Some(layers) = project_value
+        .get_mut("layers")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for layer in layers.iter_mut() {
+        if let Some(obj) = layer.as_object_mut() {
+            obj.entry("outputs")
+                .or_insert_with(|| serde_json::json!({"projector": true, "leds": true}));
+        }
+    }
+}
+
+/// Insert `patch.transfer = {"gamma": 1.0}` on every fixture of one
+/// project-shaped JSON value that lacks it (creating an empty `patch`
+/// object if the fixture has none, whose other fields serde-default).
+fn add_legacy_transfer(project_value: &mut Value) {
+    let Some(fixtures) = project_value
+        .get_mut("rig")
+        .and_then(|rig| rig.get_mut("fixtures"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for fixture in fixtures.iter_mut() {
+        let Some(obj) = fixture.as_object_mut() else {
+            continue;
+        };
+        let patch = obj.entry("patch").or_insert_with(|| serde_json::json!({}));
+        if let Some(patch) = patch.as_object_mut() {
+            patch
+                .entry("transfer")
+                .or_insert_with(|| serde_json::json!({"gamma": 1.0}));
+        }
+    }
+}
+
 /// Rewrite `rig.fixtures[*].content == "CanvasSample"` (bare string) into
 /// `{"CanvasSample": {"params": {}}}` in place, for one project-shaped
 /// JSON value (either the top-level project or a cue's snapshot — both
@@ -1598,12 +1869,13 @@ mod tests {
 
     // --- P3.2.2 schema migration v7 → v8 tests ---
 
-    /// 008-T1.2 — `CURRENT_SCHEMA_VERSION == 15` (bumped from 14 by 008-T1.2).
+    /// 010-T0.3 — `CURRENT_SCHEMA_VERSION == 20` (bumped from 19 by
+    /// `FixtureKind::Rows`).
     #[test]
-    fn current_schema_version_is_15() {
+    fn current_schema_version_is_20() {
         assert_eq!(
-            CURRENT_SCHEMA_VERSION, 15,
-            "CURRENT_SCHEMA_VERSION must be 15 after 008-T1.2"
+            CURRENT_SCHEMA_VERSION, 20,
+            "CURRENT_SCHEMA_VERSION must be 20 after 010-T0.3"
         );
     }
 
@@ -2243,15 +2515,15 @@ mod tests {
 
     /// 008-T1.2 — Saving a default project produces `schema_version: 15`.
     #[test]
-    fn new_project_saves_with_schema_version_15() {
+    fn new_project_saves_with_current_schema_version() {
         use crate::project::Project;
 
         let project = Project::default();
         let json_value = serde_json::to_value(&project).expect("serialize project");
         assert_eq!(
             json_value["schema_version"],
-            serde_json::json!(15u32),
-            "a freshly created project must serialize with schema_version 15"
+            serde_json::json!(CURRENT_SCHEMA_VERSION),
+            "a freshly created project must serialize with the current schema_version"
         );
     }
 
@@ -2471,10 +2743,12 @@ mod tests {
                 ]
             }
         });
-        let before = v15["rig"].clone();
-        let (migrated, _) = migrate(v15).expect("migrate v15 (no-op)");
+        let before = v15["rig"]["fixtures"][0]["content"].clone();
+        let (migrated, _) = migrate(v15).expect("migrate v15");
+        // Only the content is this step's business; v15 → v16 adds
+        // `patch.transfer` alongside it.
         assert_eq!(
-            migrated["rig"], before,
+            migrated["rig"]["fixtures"][0]["content"], before,
             "object-shaped CanvasSample content must be left untouched"
         );
     }
@@ -2503,10 +2777,21 @@ mod tests {
                 ]
             }
         });
-        let before = v14["rig"]["fixtures"].clone();
-        let (migrated, _) = migrate(v14).expect("migrate v14 → v15");
+        let before: Vec<_> = v14["rig"]["fixtures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["content"].clone())
+            .collect();
+        let (migrated, _) = migrate(v14).expect("migrate v14 → current");
+        let after: Vec<_> = migrated["rig"]["fixtures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["content"].clone())
+            .collect();
         assert_eq!(
-            migrated["rig"]["fixtures"], before,
+            after, before,
             "Solid/Effect content must be untouched by the CanvasSample migration"
         );
     }
@@ -2584,5 +2869,528 @@ mod tests {
         let mut p = drifted_project(false);
         p.layers[0].bezier_mesh = None;
         assert_eq!(migrate_v14_fixup_mesh_coherence(&mut p), 0);
+    }
+
+    // ── 009-T1.5 — v15 → v16: Patch.transfer ─────────────────────────────
+
+    fn v15_with_cue() -> serde_json::Value {
+        let fixtures = serde_json::json!([
+            { "id": 1, "patch": {"universe": 1, "start_channel": 1, "color_order": "Rgb"} },
+            { "id": 2 }
+        ]);
+        serde_json::json!({
+            "schema_version": 15,
+            "layers": [],
+            "rig": { "universes": [], "fixtures": fixtures.clone() },
+            "cues": [
+                { "name": "versioned", "snapshot": {
+                    "schema_version": 15,
+                    "layers": [],
+                    "rig": { "universes": [], "fixtures": fixtures.clone() },
+                    "cues": [ { "name": "nested", "snapshot": {
+                        "schema_version": 15, "layers": [],
+                        "rig": { "universes": [], "fixtures": fixtures.clone() }
+                    } } ]
+                } },
+                { "name": "unversioned", "snapshot": {
+                    "layers": [],
+                    "rig": { "universes": [], "fixtures": fixtures }
+                } }
+            ]
+        })
+    }
+
+    #[test]
+    fn migrate_v15_to_v16_writes_identity_transfer_everywhere_it_matters() {
+        let (m, _) = migrate(v15_with_cue()).expect("migrate v15 → v16");
+        assert_eq!(
+            m["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
+        for fx in m["rig"]["fixtures"].as_array().unwrap() {
+            assert_eq!(fx["patch"]["transfer"]["gamma"], serde_json::json!(1.0));
+        }
+        // Versioned snapshot: ran through the chain (re-stamped) and patched.
+        let snap = &m["cues"][0]["snapshot"];
+        assert_eq!(
+            snap["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            snap["rig"]["fixtures"][0]["patch"]["transfer"]["gamma"],
+            serde_json::json!(1.0)
+        );
+        // …but its own nested cues are left alone (depth 1 only).
+        let nested = &snap["cues"][0]["snapshot"];
+        assert!(
+            nested["rig"]["fixtures"][0]["patch"]
+                .get("transfer")
+                .is_none()
+        );
+        assert_eq!(nested["schema_version"], serde_json::json!(15));
+        // Unversioned snapshot: hand-patched fallback.
+        let un = &m["cues"][1]["snapshot"];
+        assert_eq!(
+            un["rig"]["fixtures"][1]["patch"]["transfer"]["gamma"],
+            serde_json::json!(1.0)
+        );
+    }
+
+    #[test]
+    fn migrate_v15_to_v16_is_idempotent_and_keeps_authored_transfer() {
+        let mut v = v15_with_cue();
+        v["rig"]["fixtures"][0]["patch"]["transfer"] = serde_json::json!({"gamma": 2.4});
+        let (once, _) = migrate(v).unwrap();
+        assert_eq!(
+            once["rig"]["fixtures"][0]["patch"]["transfer"]["gamma"],
+            serde_json::json!(2.4)
+        );
+        let mut again_in = once.clone();
+        again_in["schema_version"] = serde_json::json!(15);
+        let (twice, _) = migrate(again_in).unwrap();
+        assert_eq!(twice["rig"], once["rig"]);
+    }
+
+    #[test]
+    fn migrated_v15_project_deserialises_with_legacy_transfer() {
+        let (m, _) = migrate(v15_with_cue()).unwrap();
+        let p: crate::project::Project = serde_json::from_value(m).expect("typed load");
+        for fx in &p.rig.fixtures {
+            assert_eq!(fx.patch.transfer, crate::rig::schema::Transfer::LEGACY);
+        }
+        // New fixtures in the app get the LED default instead.
+        assert_eq!(
+            crate::rig::schema::Patch::default().transfer,
+            crate::rig::schema::Transfer::LED
+        );
+    }
+
+    // --- 009-T2.3 schema v16 → v17 (LayerKind::Pattern) ---
+
+    /// v16 → v17 is additive: nothing but the stamp changes, on the live
+    /// project and on its cue snapshots (which keep their own stamp — the
+    /// step never walks them, and `restore_scene` keeps the live version).
+    #[test]
+    fn migrate_v16_to_v17_is_additive() {
+        let (v16, _) = migrate(v15_with_cue()).unwrap();
+        let mut v16 = v16;
+        v16["schema_version"] = serde_json::json!(16);
+        let before = v16.clone();
+        let (m, _) = migrate(v16).expect("migrate v16 → v17");
+        assert_eq!(
+            m["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
+        let mut m_unstamped = m.clone();
+        m_unstamped["schema_version"] = serde_json::json!(16);
+        assert_eq!(m_unstamped, before, "only the version stamp changes");
+        let (again, _) = migrate(m.clone()).unwrap();
+        assert_eq!(again, m, "idempotent at the current version");
+    }
+
+    // --- 009-T4.1 schema v17 → v18 (LayerConfig.outputs) ---
+
+    fn v17_with_layers_and_cues() -> serde_json::Value {
+        let layers = serde_json::json!([
+            { "id": "a", "kind": {"Svg": {"svg_path": "a.svg"}} },
+            { "id": "b", "kind": {"Svg": {"svg_path": "b.svg"}},
+              "outputs": {"projector": false, "leds": true} }
+        ]);
+        serde_json::json!({
+            "schema_version": 17,
+            "layers": layers.clone(),
+            "cues": [
+                { "name": "versioned", "snapshot": {
+                    "schema_version": 17,
+                    "layers": layers.clone(),
+                    "cues": [ { "name": "nested", "snapshot": {
+                        "schema_version": 17, "layers": layers.clone()
+                    } } ]
+                } },
+                { "name": "unversioned", "snapshot": { "layers": layers } }
+            ]
+        })
+    }
+
+    #[test]
+    fn migrate_v17_to_v18_writes_both_on_outputs_on_layers_and_cue_snapshots() {
+        let both = serde_json::json!({"projector": true, "leds": true});
+        let authored = serde_json::json!({"projector": false, "leds": true});
+        let (m, _) = migrate(v17_with_layers_and_cues()).expect("migrate v17 → v18");
+        assert_eq!(
+            m["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(m["layers"][0]["outputs"], both);
+        assert_eq!(m["layers"][1]["outputs"], authored, "authored value kept");
+        let snap = &m["cues"][0]["snapshot"];
+        assert_eq!(
+            snap["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(snap["layers"][0]["outputs"], both);
+        assert_eq!(snap["layers"][1]["outputs"], authored);
+        // Depth 1 only: the snapshot's own nested cue is left alone.
+        let nested = &snap["cues"][0]["snapshot"];
+        assert!(nested["layers"][0].get("outputs").is_none());
+        assert_eq!(nested["schema_version"], serde_json::json!(17));
+        // Unversioned snapshot: hand-patched.
+        assert_eq!(m["cues"][1]["snapshot"]["layers"][0]["outputs"], both);
+        // Idempotent.
+        let mut again = m.clone();
+        again["schema_version"] = serde_json::json!(17);
+        let (twice, _) = migrate(again).unwrap();
+        assert_eq!(twice["layers"], m["layers"]);
+        assert_eq!(twice["cues"][0]["snapshot"]["layers"], snap["layers"]);
+    }
+
+    /// A v15 file reaches v18 through the whole chain: its cue snapshot is
+    /// migrated once by the v16 step (to current) and left alone by the
+    /// v18 step's fast path, and ends up with both-on outputs.
+    #[test]
+    fn migrate_v15_file_with_layer_cue_reaches_v18_outputs() {
+        let mut v = v15_with_cue();
+        let layer = serde_json::json!({"id": "a", "kind": {"Svg": {"svg_path": "a.svg"}}});
+        v["layers"] = serde_json::json!([layer.clone()]);
+        v["cues"][0]["snapshot"]["layers"] = serde_json::json!([layer]);
+        let (m, _) = migrate(v).unwrap();
+        let both = serde_json::json!({"projector": true, "leds": true});
+        assert_eq!(m["layers"][0]["outputs"], both);
+        assert_eq!(m["cues"][0]["snapshot"]["layers"][0]["outputs"], both);
+    }
+
+    // --- 009-T5.4a schema v18 → v19 (Modulator params) ---
+
+    fn v18_with_params_and_cues() -> serde_json::Value {
+        let layers = serde_json::json!([
+            { "id": "p", "kind": {"Pattern": {"pattern_id": "amber_swirl",
+                "params": {"speed": 0.5, "arms": 3, "twist": {"Sine": {
+                    "period_s": 2.0, "amp": 1.0, "phase": 0.0, "offset": 0.0}}}}}},
+            { "id": "f", "kind": {"FxLayer": {"preset_id": "x", "params": {"a": 1.0}}}}
+        ]);
+        let rig = serde_json::json!({"universes": [], "fixtures": [
+            { "id": 1, "kind": {"Strip": {"count": 4}},
+              "content": {"Effect": {"effect_id": "chase", "params": {"speed": 2.0}}} },
+            { "id": 2, "kind": {"Strip": {"count": 4}},
+              "content": {"CanvasSample": {"params": {"gain": 1.5}}} }
+        ]});
+        serde_json::json!({
+            "schema_version": 18,
+            "layers": layers.clone(),
+            "rig": rig.clone(),
+            "cues": [
+                { "name": "versioned", "snapshot": {
+                    "schema_version": 18, "layers": layers.clone(), "rig": rig.clone(),
+                    "cues": [ { "name": "nested", "snapshot": {
+                        "schema_version": 18, "layers": layers.clone()
+                    } } ]
+                } },
+                { "name": "unversioned", "snapshot": { "layers": layers, "rig": rig } }
+            ]
+        })
+    }
+
+    #[test]
+    fn migrate_v18_to_v19_wraps_pattern_and_strip_params_incl_cue_snapshots() {
+        let (m, _) = migrate(v18_with_params_and_cues()).expect("migrate v18 → v19");
+        assert_eq!(
+            m["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
+        let check = |p: &serde_json::Value, what: &str| {
+            let params = &p["layers"][0]["kind"]["Pattern"]["params"];
+            assert_eq!(
+                params["speed"],
+                serde_json::json!({"Static": 0.5}),
+                "{what}"
+            );
+            assert_eq!(params["arms"], serde_json::json!({"Static": 3.0}), "{what}");
+            assert!(
+                params["arms"]["Static"].is_f64(),
+                "{what}: f64, so it blends"
+            );
+            assert!(
+                params["twist"].get("Sine").is_some(),
+                "{what}: modulator kept"
+            );
+            // FxLayer / CanvasSample maps stay plain f32.
+            assert_eq!(
+                p["layers"][1]["kind"]["FxLayer"]["params"]["a"], 1.0,
+                "{what}"
+            );
+            if p.get("rig").is_some() {
+                let fx = &p["rig"]["fixtures"];
+                assert_eq!(
+                    fx[0]["content"]["Effect"]["params"]["speed"],
+                    serde_json::json!({"Static": 2.0}),
+                    "{what}"
+                );
+                assert_eq!(
+                    fx[1]["content"]["CanvasSample"]["params"]["gain"], 1.5,
+                    "{what}"
+                );
+            }
+        };
+        check(&m, "live");
+        let snap = &m["cues"][0]["snapshot"];
+        check(snap, "versioned snapshot");
+        assert_eq!(
+            snap["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
+        check(&m["cues"][1]["snapshot"], "unversioned snapshot");
+        // Depth 1 only.
+        let nested = &snap["cues"][0]["snapshot"];
+        assert_eq!(
+            nested["layers"][0]["kind"]["Pattern"]["params"]["speed"],
+            0.5
+        );
+        // Idempotent.
+        let mut again = m.clone();
+        again["schema_version"] = serde_json::json!(18);
+        let (twice, _) = migrate(again).unwrap();
+        assert_eq!(twice["layers"], m["layers"]);
+        assert_eq!(twice["rig"], m["rig"]);
+        assert_eq!(twice["cues"][0]["snapshot"]["layers"], snap["layers"]);
+        // The migrated kind loads typed.
+        let kind: crate::project::schema::LayerKind =
+            serde_json::from_value(m["layers"][0]["kind"].clone()).expect("v19 kind loads");
+        let crate::project::schema::LayerKind::Pattern { params, .. } = &kind else {
+            panic!("pattern layer")
+        };
+        assert_eq!(params["speed"], crate::modulators::Modulator::Static(0.5));
+    }
+
+    /// The lenient reader: an unmigrated v18-shaped params map (scene-pack
+    /// template, hand edit) still deserialises, bare numbers as `Static`,
+    /// and a v19 map round-trips byte-identically.
+    #[test]
+    fn modulator_params_accept_bare_numbers_and_round_trip() {
+        use crate::modulators::Modulator;
+        use crate::rig::schema::FixtureContent;
+        let c: FixtureContent = serde_json::from_value(serde_json::json!(
+            {"Effect": {"effect_id": "chase", "params": {"speed": 2, "width": {"Static": 0.25}}}}
+        ))
+        .unwrap();
+        let FixtureContent::Effect { params, .. } = &c else {
+            panic!()
+        };
+        assert_eq!(params["speed"], Modulator::Static(2.0));
+        assert_eq!(params["width"], Modulator::Static(0.25));
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(
+            v["Effect"]["params"]["speed"],
+            serde_json::json!({"Static": 2.0})
+        );
+        let back: FixtureContent = serde_json::from_value(v).unwrap();
+        assert_eq!(back, c);
+    }
+
+    /// Serde identity: a layer with no `outputs` key, or a partial one,
+    /// deserialises to both-on for the missing half.
+    #[test]
+    fn layer_outputs_serde_defaults_are_identity() {
+        use crate::project::schema::LayerOutputs;
+        let o: LayerOutputs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(o, LayerOutputs::BOTH);
+        let o: LayerOutputs =
+            serde_json::from_value(serde_json::json!({"projector": false})).unwrap();
+        assert_eq!(o, LayerOutputs::LEDS_ONLY);
+        // A real layer saved before v18 (no `outputs` key) loads both-on.
+        let layer = crate::project::schema::layer_from_svg_path("a", "a.svg".into());
+        let mut json = serde_json::to_value(&layer).unwrap();
+        json.as_object_mut().unwrap().remove("outputs");
+        let back: crate::project::schema::LayerConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back.outputs, LayerOutputs::BOTH);
+        assert_eq!(
+            serde_json::to_value(LayerOutputs::default()).unwrap(),
+            serde_json::json!({"projector": true, "leds": true})
+        );
+    }
+
+    /// A v17 Pattern layer round-trips through serde, and a minimal
+    /// hand-written one (`pattern_id` only) loads with empty params,
+    /// seed 0 and the pattern's own palette (`""`).
+    #[test]
+    fn pattern_layer_kind_round_trips_and_defaults() {
+        use crate::project::schema::LayerKind;
+        let k = LayerKind::Pattern {
+            pattern_id: "amber_swirl".into(),
+            params: crate::modulators::statics([("speed", 0.25_f32)]),
+            seed: u64::MAX,
+            palette: "fire".into(),
+            source_hash: "00ff00ff00ff00ff".into(),
+        };
+        let v = serde_json::to_value(&k).unwrap();
+        assert_eq!(v["Pattern"]["source_hash"], "00ff00ff00ff00ff");
+        assert_eq!(v["Pattern"]["seed"], serde_json::json!(u64::MAX));
+        let back: LayerKind = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), v);
+
+        let min: LayerKind =
+            serde_json::from_value(serde_json::json!({"Pattern": {"pattern_id": "plasma"}}))
+                .unwrap();
+        let LayerKind::Pattern {
+            pattern_id,
+            params,
+            seed,
+            palette,
+            source_hash,
+        } = min
+        else {
+            panic!("expected Pattern");
+        };
+        assert_eq!(
+            (pattern_id.as_str(), params.len(), seed, palette.as_str()),
+            ("plasma", 0, 0, "")
+        );
+        assert_eq!(
+            source_hash, "",
+            "009-T3.5: absent hash = built-in / unknown"
+        );
+        // An empty hash is not written, so built-in layers' JSON is unchanged.
+        let v = serde_json::to_value(LayerKind::Pattern {
+            pattern_id: "plasma".into(),
+            params: Default::default(),
+            seed: 0,
+            palette: String::new(),
+            source_hash: String::new(),
+        })
+        .unwrap();
+        assert!(v["Pattern"].get("source_hash").is_none());
+    }
+
+    /// A v16 file carrying a Pattern layer (a hand edit, or a file saved by
+    /// a pre-release build) still migrates and loads.
+    #[test]
+    fn v16_file_with_a_pattern_layer_loads() {
+        let mut p = crate::project::Project::default();
+        p.layers.push(crate::project::schema::layer_from_pattern(
+            "pat",
+            "amber_swirl",
+            Default::default(),
+            7,
+            "",
+        ));
+        let mut v = serde_json::to_value(&p).unwrap();
+        v["schema_version"] = serde_json::json!(16);
+        let (m, _) = migrate(v).unwrap();
+        let loaded: crate::project::Project = serde_json::from_value(m).unwrap();
+        assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(matches!(
+            &loaded.layers.last().unwrap().kind,
+            crate::project::schema::LayerKind::Pattern { seed: 7, .. }
+        ));
+    }
+
+    // --- 010-T0.3 schema v19 → v20 (FixtureKind::Rows) ---
+
+    /// v19 → v20 is additive, exactly like v16 → v17: a new variant of an
+    /// externally-tagged enum changes no existing JSON, so nothing but the
+    /// stamp moves — live rig, cue snapshots and all.
+    #[test]
+    fn migrate_v19_to_v20_is_additive() {
+        let fixtures = serde_json::json!([
+            { "id": 1, "kind": {"Strip": {"count": 60, "reverse": false}} },
+            { "id": 2, "kind": {"Panel": {"cols": 8, "rows": 4,
+                                          "wiring": "Serpentine", "origin": "TopLeft"}} }
+        ]);
+        let v19 = serde_json::json!({
+            "schema_version": 19,
+            "layers": [],
+            "rig": { "universes": [], "fixtures": fixtures.clone() },
+            "cues": [
+                { "name": "versioned", "snapshot": {
+                    "schema_version": 19, "layers": [],
+                    "rig": { "universes": [], "fixtures": fixtures.clone() }
+                } },
+                { "name": "unversioned", "snapshot": {
+                    "layers": [], "rig": { "universes": [], "fixtures": fixtures }
+                } }
+            ]
+        });
+        let before = v19.clone();
+        let (m, _) = migrate(v19).expect("migrate v19 → v20");
+        assert_eq!(
+            m["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
+        let mut unstamped = m.clone();
+        unstamped["schema_version"] = serde_json::json!(19);
+        assert_eq!(unstamped, before, "only the version stamp changes");
+        let (again, _) = migrate(m.clone()).unwrap();
+        assert_eq!(again, m, "idempotent at the current version");
+    }
+
+    /// A v20 file carrying a `Rows` fixture loads, keeps every `RowSpan`
+    /// field, and re-serialises to the same JSON.
+    #[test]
+    fn v20_rows_fixture_round_trips() {
+        use crate::rig::schema::{FixtureKind, RowSpan};
+
+        let mut p = crate::project::Project::default();
+        let id = p.rig.next_fixture_id();
+        p.rig.fixtures.push(crate::rig::schema::RigFixture {
+            id,
+            name: "booth".into(),
+            kind: FixtureKind::booth_rows(),
+            patch: Default::default(),
+            placement: Default::default(),
+            content: Default::default(),
+            enabled: true,
+        });
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["schema_version"], serde_json::json!(20));
+        let (m, _) = migrate(v.clone()).unwrap();
+        assert_eq!(m, v, "already current: nothing to migrate");
+        let loaded: crate::project::Project = serde_json::from_value(m).unwrap();
+        assert_eq!(loaded.rig.fixtures[0].kind, FixtureKind::booth_rows());
+        assert_eq!(loaded.rig.fixtures[0].pixel_count(), 272);
+
+        // An authored span with every field non-default survives too.
+        let odd = FixtureKind::Rows {
+            rows: vec![RowSpan {
+                len: 7,
+                reverse: true,
+                x: -0.25,
+                y: None,
+            }],
+        };
+        let back: FixtureKind =
+            serde_json::from_value(serde_json::to_value(&odd).unwrap()).unwrap();
+        assert_eq!(back, odd);
+    }
+
+    /// A cue snapshot holding a `Rows` fixture survives `restore_scene`,
+    /// which deserialises the snapshot `Value` directly with no `migrate()`
+    /// call of its own (`src/project/CLAUDE.md`, "Scene snapshots").
+    #[test]
+    fn v20_cue_snapshot_with_rows_survives_restore_scene() {
+        use crate::rig::schema::FixtureKind;
+
+        let mut p = crate::project::Project::default();
+        let id = p.rig.next_fixture_id();
+        p.rig.fixtures.push(crate::rig::schema::RigFixture {
+            id,
+            name: "booth".into(),
+            kind: FixtureKind::booth_rows(),
+            patch: Default::default(),
+            placement: Default::default(),
+            content: Default::default(),
+            enabled: true,
+        });
+        let snapshot = crate::project::snapshot(&p);
+
+        // The live project has forgotten the fixture; the cue brings it back.
+        let mut live = p.clone();
+        live.rig.fixtures.clear();
+        crate::project::restore_scene(&mut live, &snapshot)
+            .expect("restore_scene must accept a Rows fixture");
+        assert_eq!(live.rig.fixtures.len(), 1);
+        assert_eq!(live.rig.fixtures[0].kind, FixtureKind::booth_rows());
+        assert_eq!(
+            live.schema_version, CURRENT_SCHEMA_VERSION,
+            "restore_scene keeps the live version stamp"
+        );
     }
 }

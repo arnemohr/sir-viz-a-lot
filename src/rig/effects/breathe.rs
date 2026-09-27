@@ -15,6 +15,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 16.0,
         default: 4.0,
         unit: "beats",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "shape",
@@ -23,6 +24,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: SHAPE_EXP,
         default: SHAPE_SINE,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "hue_drift",
@@ -31,6 +33,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 360.0,
         default: 0.0,
         unit: "deg",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "min_level",
@@ -39,6 +42,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 1.0,
         default: 0.05,
         unit: "",
+        ..ParamDesc::BASE
     },
 ];
 
@@ -111,6 +115,7 @@ mod tests {
             bpm: 120.0,
             audio: None,
             seed: 1,
+            ..crate::rig::effects::EffectInput::STILL
         }
     }
 

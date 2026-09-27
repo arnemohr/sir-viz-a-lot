@@ -244,6 +244,11 @@ pub struct ControlPanelInputs {
     /// Used by the Advanced > Project section to show e.g.
     /// `"Output: BenQ TH685"` instead of the bare index.
     pub monitor_names: Vec<String>,
+    /// Live monitor UUIDs, index-aligned with `monitor_names` (`None` where
+    /// the platform reports none). The Output inspector's display picker
+    /// writes the picked UUID into `OutputTarget.uuid` so the binding
+    /// survives a re-plug on a different port.
+    pub monitor_uuids: Vec<Option<String>>,
     /// V31.7.2 — live BPM telemetry from the clock: current BPM, last tap
     /// source, and last tap timestamp. Used by the toolbar BPM HUD badge.
     pub bpm_telemetry: crate::clock::BpmTelemetry,

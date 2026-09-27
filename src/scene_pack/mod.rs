@@ -24,4 +24,6 @@ pub mod schema;
 // operator UI code).  The binary crate declares this module but has not
 // yet wired every item to a call site; suppress the false-positive lints.
 #[allow(unused_imports)]
-pub use schema::{ScenePackError, ScenePackManifest, ScenePackTemplate};
+pub use schema::{
+    BundledPattern, PatternInstall, ScenePackError, ScenePackManifest, ScenePackTemplate,
+};

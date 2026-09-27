@@ -267,7 +267,7 @@ fn relativize_layer_paths(project: &mut Project, project_dir: &Path) {
                     *path = rel;
                 }
             }
-            LayerKind::FxLayer { .. } | LayerKind::Ndi { .. } => {
+            LayerKind::FxLayer { .. } | LayerKind::Ndi { .. } | LayerKind::Pattern { .. } => {
                 // Procedural / network sources have no asset path to relativize.
             }
             LayerKind::Image { path, .. } => {
@@ -477,6 +477,14 @@ pub fn interpolate(a: &serde_json::Value, b: &serde_json::Value, t: f32) -> serd
 /// vs Image) and any future LayerKind additions — a fade between an SVG
 /// and a JPG layer at the same slot would require a worker / texture
 /// rebuild, so it correctly trips the "snap instantly" gate.
+///
+/// **One exception (009-T2.3, spec F3):** two `Pattern` kinds are
+/// topology-equal when their `pattern_id` matches, whatever their
+/// `params` / `seed` / `palette`. A Pattern layer's GPU state (pipeline per
+/// id, per-layer uniform + palette texture) survives a param change, so
+/// [`interpolate`] may blend the params; it snaps `seed` (integer) and
+/// `palette` (string) at `t = 0.5`, and the renderer re-uploads the palette
+/// texture when the id flips. A different `pattern_id` still snaps.
 pub fn snapshots_share_layer_topology(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     let la = a.get("layers").and_then(|v| v.as_array());
     let lb = b.get("layers").and_then(|v| v.as_array());
@@ -484,9 +492,26 @@ pub fn snapshots_share_layer_topology(a: &serde_json::Value, b: &serde_json::Val
         (Some(la), Some(lb)) if la.len() == lb.len() => la
             .iter()
             .zip(lb.iter())
-            .all(|(x, y)| x.get("kind") == y.get("kind")),
+            .all(|(x, y)| kinds_share_topology(x.get("kind"), y.get("kind"))),
         _ => false,
     }
+}
+
+/// Per-layer half of [`snapshots_share_layer_topology`] (only `kind` is
+/// topology — `outputs`, schema v18, is a composite selection and snaps in
+/// `interpolate` like any boolean): whole-`kind`
+/// equality, except that `Pattern` kinds compare by `pattern_id` only.
+fn kinds_share_topology(a: Option<&serde_json::Value>, b: Option<&serde_json::Value>) -> bool {
+    if a == b {
+        return true;
+    }
+    let pattern_id = |k: Option<&serde_json::Value>| {
+        k.and_then(|k| k.get("Pattern"))
+            .and_then(|p| p.get("pattern_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    matches!((pattern_id(a), pattern_id(b)), (Some(x), Some(y)) if x == y)
 }
 
 #[cfg(test)]
@@ -589,6 +614,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         original
             .cues
@@ -633,6 +659,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         p.cues.push(Cue::new("slot1", serde_json::json!({}), None));
         p.gamma = 2.2;
@@ -686,6 +713,7 @@ mod tests {
             muted: false,
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         p.cues.push(Cue::new("1", serde_json::json!({}), None));
         p.cues[0].snapshot = snapshot(&p);
@@ -739,6 +767,7 @@ mod tests {
             muted: false,
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         // Save slot 0
         p.cues.push(Cue::new("1", serde_json::json!({}), None));
@@ -796,6 +825,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         let mut stack = UndoStack::new();
 
@@ -858,6 +888,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         // Save cue 1 (scenes.len() goes 0 → 1).
         p.cues.push(Cue::new("1", snapshot(&p), None));
@@ -906,6 +937,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         // Save cue 0 with 1 layer.
         let cue0 = snapshot(&p);
@@ -927,6 +959,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
 
         // Recall cue 0 via restore_scene — the freshly added lyr_2 must
@@ -974,6 +1007,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         let a = snapshot(&p);
         // Modify a numeric float field so interpolate has something real to
@@ -1118,6 +1152,133 @@ mod tests {
         assert!(!snapshots_share_layer_topology(&a, &b));
     }
 
+    /// 009-T5.4a — Modulator params crossfade sanely: Static → Static blends
+    /// the number, Static → MidiBound (a different variant) snaps at 0.5,
+    /// and every blend still deserialises; the topology rule is unchanged
+    /// (same `pattern_id` → shared topology whatever the params hold).
+    #[test]
+    fn snapshots_modulator_params_blend_or_snap_and_stay_typed() {
+        use crate::modulators::Modulator;
+        use crate::project::schema::LayerKind;
+        let kind = |speed: serde_json::Value| {
+            serde_json::json!({"Pattern": {
+                "pattern_id": "amber_swirl",
+                "params": {"speed": speed, "arms": {"Static": 2.0}},
+            }})
+        };
+        let a = serde_json::json!({"layers": [{"kind": kind(serde_json::json!({"Static": 0.0}))}]});
+        let b = serde_json::json!({"layers": [{"kind": kind(serde_json::json!({"Static": 1.0}))}]});
+        let c = serde_json::json!({"layers": [{"kind": kind(serde_json::json!(
+            {"MidiBound": {"cc": 21, "channel": 0, "scale": 2.0, "offset": 0.0}}
+        ))}]});
+        assert!(snapshots_share_layer_topology(&a, &b));
+        assert!(snapshots_share_layer_topology(&a, &c));
+        let speed_at = |x: &serde_json::Value, y: &serde_json::Value, t: f32| -> Modulator {
+            let m = interpolate(x, y, t);
+            let k: LayerKind = serde_json::from_value(m["layers"][0]["kind"].clone())
+                .expect("blend stays a LayerKind");
+            let LayerKind::Pattern { params, .. } = k else {
+                panic!("pattern")
+            };
+            params["speed"].clone()
+        };
+        let Modulator::Static(v) = speed_at(&a, &b, 0.25) else {
+            panic!("static blend stays static")
+        };
+        assert!((v - 0.25).abs() < 1e-6);
+        assert_eq!(speed_at(&a, &c, 0.49), Modulator::Static(0.0));
+        assert!(matches!(
+            speed_at(&a, &c, 0.5),
+            Modulator::MidiBound { cc: 21, .. }
+        ));
+    }
+
+    /// 009-T2.3 (spec F3) — two Pattern layers on the same `pattern_id`
+    /// crossfade: params blend, seed and palette snap at 0.5, and the
+    /// blended snapshot still deserialises as a `Pattern` kind. A different
+    /// `pattern_id` snaps, as does Pattern ↔ FxLayer.
+    #[test]
+    fn snapshots_topology_pattern_params_interpolate() {
+        let kind = |id: &str, speed: f64, seed: u64, palette: &str| {
+            serde_json::json!({"Pattern": {
+                "pattern_id": id,
+                "params": {"speed": {"Static": speed}, "arms": {"Static": 2.0}},
+                "seed": seed,
+                "palette": palette,
+            }})
+        };
+        let a = serde_json::json!({"layers": [{"kind": kind("amber_swirl", 0.0, 1, "amber")}]});
+        let b = serde_json::json!({"layers": [{"kind": kind("amber_swirl", 1.0, 9, "fire")}]});
+        assert!(snapshots_share_layer_topology(&a, &b));
+
+        let at = |t: f32| -> LayerKind {
+            let m = interpolate(&a, &b, t);
+            serde_json::from_value(m["layers"][0]["kind"].clone()).expect("still a LayerKind")
+        };
+        let LayerKind::Pattern {
+            pattern_id,
+            params,
+            seed,
+            palette,
+            ..
+        } = at(0.25)
+        else {
+            panic!("blend must stay a Pattern kind");
+        };
+        assert_eq!(pattern_id, "amber_swirl");
+        assert!(
+            (params["speed"].as_static().unwrap() - 0.25).abs() < 1e-6,
+            "params blend"
+        );
+        assert_eq!(params["arms"].as_static(), Some(2.0));
+        assert_eq!((seed, palette.as_str()), (1, "amber"), "snap before 0.5");
+        let LayerKind::Pattern { seed, palette, .. } = at(0.75) else {
+            panic!("blend must stay a Pattern kind");
+        };
+        assert_eq!((seed, palette.as_str()), (9, "fire"), "snap after 0.5");
+
+        let c = serde_json::json!({"layers": [{"kind": kind("plasma", 0.0, 1, "amber")}]});
+        assert!(
+            !snapshots_share_layer_topology(&a, &c),
+            "other pattern snaps"
+        );
+        let fx = serde_json::json!({"layers": [{"kind": {"FxLayer": {
+            "preset_id": "amber_swirl", "params": {}, "seed": 1, "t_layer_added_secs": 0.0
+        }}}]});
+        assert!(
+            !snapshots_share_layer_topology(&a, &fx),
+            "Pattern vs FxLayer snaps"
+        );
+    }
+
+    /// 009-T4.1 (spec D9) — `outputs` is not topology. Which composite a
+    /// layer feeds is a per-frame selection, not per-layer GPU state, so two
+    /// snapshots that differ only in `outputs` still interpolate; the two
+    /// booleans snap at `t = 0.5` like every other categorical field (no
+    /// half-on layer), and the blend deserialises as a `LayerOutputs`.
+    #[test]
+    fn snapshots_topology_ignores_layer_outputs_and_snaps_them() {
+        use crate::project::schema::LayerOutputs;
+        let layer = |projector: bool, leds: bool, opacity: f64| {
+            serde_json::json!({"kind": "Empty", "opacity": opacity,
+                "outputs": {"projector": projector, "leds": leds}})
+        };
+        let a = serde_json::json!({"layers": [layer(true, true, 0.0)]});
+        let b = serde_json::json!({"layers": [layer(false, true, 1.0)]});
+        assert!(snapshots_share_layer_topology(&a, &b));
+        let at = |t: f32| -> (LayerOutputs, f64) {
+            let m = interpolate(&a, &b, t);
+            (
+                serde_json::from_value(m["layers"][0]["outputs"].clone()).expect("LayerOutputs"),
+                m["layers"][0]["opacity"].as_f64().unwrap(),
+            )
+        };
+        let (o, op) = at(0.25);
+        assert_eq!(o, LayerOutputs::BOTH, "snap before 0.5");
+        assert!((op - 0.25).abs() < 1e-6, "numbers still blend");
+        assert_eq!(at(0.75).0, LayerOutputs::LEDS_ONLY, "snap after 0.5");
+    }
+
     /// 003-T2.23 acceptance criterion 1 + 5: an asset that lives in
     /// the project file's parent directory is saved as a relative
     /// path; the round-trip restores the absolute path via
@@ -1163,6 +1324,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
 
         let project_path = dir.join("show.rmap.json");
@@ -1238,6 +1400,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
 
         let project_path = dir.join("show.rmap.json");
@@ -1452,6 +1615,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         assert!(!p.has_absolute_asset_paths());
 
@@ -1474,6 +1638,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         assert!(p.has_absolute_asset_paths());
     }
@@ -1501,6 +1666,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         let snap = snapshot(&p);
         let mut q = Project::default();
@@ -1532,6 +1698,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         let snap2 = snapshot(&p2);
         let mut q2 = Project::default();
@@ -1565,6 +1732,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         let snap = snapshot(&p);
         // restore_scene: saves scenes, restores rest
@@ -1613,6 +1781,7 @@ mod tests {
 
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
 
         p.save(&path).expect("save");

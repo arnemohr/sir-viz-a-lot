@@ -128,6 +128,8 @@ frames when a universe has a destination. Blackout zeroes in-frame via the exist
 `LightSubscriber` path.
 
 ### 5.2 Strip effects (registry)
+> **See `009-generative-patterns.md`** — effects now receive per-pixel stage geometry (`EffectInput.positions/frame/stage_aspect`), share `rig::effects::shared`, and LED gamma is a per-fixture pack-time `Patch.transfer` (schema v16).
+
 `trait StripEffect { id, name, params(): &[ParamDesc], render(&self, t, bpm_phase,
 audio: Option<&Bands>, n: usize, palette, out: &mut [Rgb]) }`. Initial set: Solid,
 Gradient, Rainbow, Chase, Breathe, EnergyGradient (audio-reactive, slow-LFO idle when

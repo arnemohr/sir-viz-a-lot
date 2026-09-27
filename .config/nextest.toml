@@ -1,0 +1,22 @@
+# nextest configuration (https://nexte.st/docs/configuration/).
+#
+# The frame-budget perf gates in tests/perf_frame_budget.rs each measure
+# wall-clock or GPU-timestamp budgets on the one shared GPU. Run in parallel
+# they measure each other (009-T2.7: the four-Pattern-layer gate running
+# beside perf_canvas_tap_overhead_strict pushed the tap's p50 past 150 µs),
+# so they share a single-slot test group. Everything else stays parallel.
+
+[test-groups]
+gpu-perf = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary(perf_frame_budget)'
+test-group = 'gpu-perf'
+
+# 009-T2.7 — the four-Pattern-layer gate measures wall-clock p99 with ~1 ms
+# of headroom on an M-series dev machine whose GPU is shared with the
+# desktop compositor; one retry absorbs a desktop hiccup. A real regression
+# fails both attempts (nextest reports a pass-on-retry as FLAKY).
+[[profile.default.overrides]]
+filter = 'test(=perf_four_pattern_layers_within_budget)'
+retries = 1

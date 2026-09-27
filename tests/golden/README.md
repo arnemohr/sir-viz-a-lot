@@ -13,6 +13,13 @@ with `UPDATE_GOLDEN=1 cargo nextest run --features gpu-tests`.
 | `zone_edge_ripple_edge.png` | `zone_edge_ripple_edge_tag_golden` | concentric warm rings radiating from the circle's centre |
 | `zone_portal_drift_portal.png` | `zone_portal_drift_portal_tag_golden` | two soft warm smudges where the drift displacement pulls the rim inward |
 | `canvas_tap.png` | `canvas_tap_golden` | 192×108 canvas tap: red/green/blue/white quadrants, a mid-grey (188) band across rows 50–58, and a grey square at (10–30, 70–90) where the box filter averaged a 1-px checker |
+| `pattern_amber_swirl.png` | `tests/pattern_gpu.rs::builtin_pattern_goldens` (all `pattern_*.png`: 256×144, `t = 0.5`, defaults, seed 1, audio off) | two-arm spiral, true black against #FFB000 amber, soft edges — the GPU twin of `amber_swirl_panel.png` |
+| `pattern_noise_field.png` | ″ | soft teal/navy fbm clouds (ocean palette), no grid or tiling |
+| `pattern_plasma.png` | ″ | liquid magenta field with a warm gold blob right of centre (magenta_gold) |
+| `pattern_palette_orbit.png` | ″ | full spectrum wheel spiralling out from the centre, **no seam** where magenta meets red (the wrapping palette row) |
+| `pattern_bar_wander.png` | ″ | amber vertical bar with soft edges near the left edge, **straddling the wrap** — a sliver shows at the right edge; everything else true black |
+| `pattern_energy_swirl.png` | ″ | three soft ember arms fading to black at the edges — the idle-LFO level (audio off) |
+| `amber_swirl_panel.png` | `tests/pattern_golden.rs::amber_swirl_panel_golden` (CPU, ungated — rewrite with `UPDATE_GOLDEN=1 cargo nextest run --test pattern_golden`) | 64×36 panel, `amber_swirl` defaults at phase 0: a centred two-arm spiral, true black against #FFB000 amber, soft edges |
 
 The three `zone_*` baselines record P3.6.2's zone-tag dispatch against
 `make_circular_sdf` with warm preset params (`base = 1.0, 0.85, 0.55`), which
@@ -29,3 +36,57 @@ behaviour preservation for the ripple-wash preset is validated by:
 1. The `demo_loads_fx_ripple_wash` unit test (project shape + audit clean).
 2. Manual visual inspection after `make build` (or `make build-release`).
 3. `make test-gpu` smoke via `tests/headless_gpu.rs`.
+
+## Booth goldens (010-T2.3a / T2.3b)
+
+`booth_aurora.png`, `booth_comet.png`, `booth_embers.png`, `booth_strokes.png`,
+`booth_riser.png` and `booth_core.png` are **time × pixel** plots, not
+pictures of a surface: 272 px wide (the booth wire, `FixtureKind::booth_rows()`
+= 150 centre / 88 bottom / 34 top, in wire order) by 465 rows, one row per
+frame — 16 beats at 124 BPM sampled at 60 Hz through the real
+`RigRuntime::tick`. A vertical stripe is a pixel that stays lit, a diagonal is
+something travelling along the strip, and the row seams sit at x = 150 and
+x = 238. Written by `tests/pattern_golden.rs`'s sibling
+`tests/booth_golden.rs` (CPU, ungated, tolerance 2, `.actual.png` on failure),
+one `#[test]` per child so a failure names the effect.
+
+Every child sees the same scripted audio track — a pure function of the frame
+index, so the images reproduce on any machine: frames 0–119 **silence**
+(`audio: None`), 120–299 a **steady groove** (`level`/`level_slow` 0.35, a
+low-weighted band table, `flux_norm` 1.0, `kick` for the first three frames of
+each beat, `kick_seq` +1 per beat), 300–319 a **drop** (`level` 0.9,
+`level_slow` still 0.35, `flux_norm` 3.0, `bass_env` 0.8, one `onset_seq`
+increment at frame 300), then the groove again to the end. The silent lead-in
+is load-bearing: Embers and Strokes must be pure black there, while Aurora,
+Comet, Core and Riser must not be — pinned by sanity tests that do not read
+the PNGs at all.
+
+Rewrite them with:
+
+```text
+UPDATE_GOLDEN=1 cargo nextest run --test booth_golden
+```
+
+`booth_riser_build.png` (010-T2.3b) is the seventh, and the only one that
+does not run at its effect's defaults: 272 × **581** — the same fixture and
+the same scripted track, but `phrase_bars` set to "4 bars" (16 beats) and the
+run extended to **20 beats**. Riser's default phrase is 8 bars = 32 beats, so
+`booth_riser.png` shows the first half of one climb and never a boundary;
+this one holds the whole centre-out climb, the warm-white bloom on the "1" at
+beat 16 (frame 465) and the release tail that covers the collapse, with a bar
+of rest field after it. Two sanity tests beside the PNG pin what it is for —
+the row-0 centre is brighter the frame before the boundary than eight beats
+earlier, and `min(r, g, b)` there jumps at the boundary (amber has no blue;
+white does).
+
+The two **directors** (VJ 2, Night Arc) deliberately have no pixel golden
+here. Their mode machines hang on onset/flux thresholds that still need the
+8-band bench retune (plan §B), so a golden would churn on every tuning commit;
+until then they are covered by structural tests (mode sequence, cut lands on
+the `q` grid, `dim ≥ 0.55`, `mix(0) = 0` / `mix(1) = 1`) plus a perf phase:
+`rig_tick_1000px_under_1ms` (release, `--ignored`) runs both directors over a
+1000-px `Rows [400,300,200,100]` fixture and times every tick across two laps
+— VJ 2 (`rotate_bars 8`, `dissolve_beats 6`) ≈ 106 µs mean / 112 µs in its
+worst second, Night Arc (`night_pos 0.6`) ≈ 116 / 123 µs, i.e. a dissolve
+(two children plus the snapshot blend) costs about 6 % on top, nowhere near
+the 1 ms budget.

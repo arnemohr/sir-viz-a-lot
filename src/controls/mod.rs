@@ -50,6 +50,12 @@ pub enum GoLiveTarget {
 #[derive(Debug, Clone)]
 pub enum Command {
     TapTempo(TapSource),
+    /// 009-T5.1 — pause / resume the show clock's musical time (`P`, the
+    /// top bar's pause button). See `specs/009-clock-time-decision.md`.
+    ToggleClockPause,
+    /// 009-T5.1 — set the show clock's musical-time speed multiplier
+    /// (clamped by `Clock::set_speed`).
+    SetClockSpeed(f32),
     SceneRecall(usize),
     Blackout,
     Freeze,

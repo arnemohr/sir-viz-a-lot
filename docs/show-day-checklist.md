@@ -48,6 +48,7 @@ Use this top-to-bottom before doors; aim for under five minutes once you know yo
     `L` or `⌘.` swaps between **Build** and **Perform**. Rehearse the whole
     group once on the actual rig, not just in Build.
 14. **Hot reload** — SVG saves and JPG/PNG saves on disk refresh layers that watch those paths; avoid editing paths mid-cue without a fallback cue.
+14a. **Pattern reloads are frozen during the show** (009) — saves to user pattern files (`~/Library/Application Support/rmap/patterns/`) do **not** reload in GoLive or the Perform workspace; they queue (the Source inspector says "Reload queued") and apply when you go back to Build. Finish pattern edits in Build, check every Pattern layer renders (no red error line under its pattern combo, no "not installed" note), then go live. A broken save never blanks a layer — it keeps its last good version.
 15. **Layer mute / solo** — Hover any layer row in the browser's **Layers**
     section for its **M** (mute, drop from output silently mid-cue) and
     **S** (solo one layer at a time, project-scoped) buttons. Both survive
@@ -476,6 +477,22 @@ Phase 5 adds DMX light output via Art-Net. If your show does NOT use DMX fixture
           the canvas within **5 minutes** on a fresh setup.
     - **Pass:** fixture colour is visually correlated with the sampled canvas region.
 
+17a. **LED gamma matches the node** (009)
+    - [ ] Each fixture's `LED gamma` (Fixture inspector, under Colour order) is **2.2** for WS2812-class strips, unless the node applies its own gamma — WLED ships with realtime gamma *disabled*, so rmap's 2.2 is the right one; set rmap to **1.0** only if you tick WLED's gamma on.
+    - [ ] Side-by-side check: a warm amber on the stage simulator reads warm amber on the strip, not pale yellow-white. Shows migrated from v15 keep 1.0 until you change it.
+
+17b. **Pattern GPU time** (009) — on a machine whose GPU offers timestamp queries, each Pattern layer's Source inspector shows a `GPU x.xx ms` chip; amber means over the 2 ms per-pattern budget. With several heavy patterns, check the chips (and the fps badge) on the show machine, not the laptop you authored on. No chip = the adapter has no timestamp queries; judge by the fps badge.
+
+17c. **Show clock running at 1×** (009) — the top bar's clock button shows ⏸ (running), not an accent ▶ (paused), and the speed menu reads `1×`. `P` pauses patterns, strip effects, modulators and quantised cues; an armed quantised cue waits while paused. If strips show visible low-end steps at LED gamma 2.2, turn on **Temporal dither** for those fixtures and check the fade on the strip for flicker.
+
+17d. **Display sleep keeps the LEDs running** (009) — with the projector display asleep or the output window hidden, the log shows `frame pacing: no output presented … pacing to 60 Hz` once and no `canvas tap: readback ring full` warning; the strips keep animating. Waking the display logs `back to vsync`.
+
+17e. **Booth effects** (010) — for the 272-px booth run on a `Rows` fixture:
+    - [ ] Patching is by **universe + start channel**, not per row. One `Rows [150, 88, 34]` fixture is 272 px on one wire: at start universe `N` channel 1 that is **universe `N` ch 1..510** (170 px) **+ universe `N+1` ch 1..306** (the remaining 102 px). A pixel never straddles the boundary. The rows describe where the wire went; data order *is* wire order.
+    - [ ] For an A/B against the WLED node, set the fixture's `Transfer` **LED gamma to 1.0** and leave WLED's realtime gamma off too. Two gamma stages are the one thing that makes a correct port look wrong. For the show itself, 2.2 with no node gamma (17a).
+    - [ ] **20:30 — confirm the log shows `night arc: running p=0.00`** (not `night arc: standby`) if a fixture is running `booth_night_arc`. Standby is *silent on the strip* — it holds a calm warm anchor, which looks like a working arc — so the log is the only tell. If it says standby: check the laptop's time zone, the fixture's `window_start_min` / `window_end_min`, and that `night_pos` is **0** (anything above 0 is a manual scrub, which logs `night arc: manual scrub`).
+    - [ ] With **no audio device**, `booth_embers` and `booth_strokes` are **dark by design** — they spawn on level, and the level is zero. That is not a fault. For a never-dark idle use a director (its QUIET interrupt cuts to Aurora) or `Breathe`; `booth_aurora` also runs in silence.
+
 18. **Show-day frame budget — 16 universes active**
     - [ ] With 16 DMX universes configured and active (or as many as your show
           uses), open the Diagnostics section and check the fps badge.
@@ -499,6 +516,11 @@ Phase 5 adds DMX light output via Art-Net. If your show does NOT use DMX fixture
   frame as the projector.
 - **Identify each fixture** — before doors, select each physical fixture in
   the browser's Rig section and click **Identify** to confirm wiring order.
+- **Rows fixtures** — a `Rows` fixture (Kind → Rows) is one wire split into
+  several runs; the row lengths and their order in the list **are the wire**
+  (the booth default is 150 / 88 / 34 = centre, bottom, top). Identify it
+  before doors: if a row lights out of order, fix the row list, not the
+  patch.
 - **Perform-bar meter** — the `DMX n/m` chip (n = universes sent within the
   last 2 s, m = universes configured) is your at-a-glance activity check
   once you're live; it should read `m/m` within a couple of frames of GO.

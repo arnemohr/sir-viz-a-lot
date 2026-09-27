@@ -11,6 +11,10 @@
 //! [`crate::rig::effects::render_content`] and requests a repaint so it
 //! actually animates rather than only updating on input — this section is
 //! the one place in the inspector that keeps the UI redrawing on its own.
+//! Two contents skip `render_content` and draw the runtime's *actual*
+//! colours out of `cx.inputs.rig_frame` instead (see
+//! [`prefers_live_preview`]): the canvas tap, and — since 010-T0.7 — any
+//! stateful effect, whose state lives on `RigRuntime`, not here.
 
 use std::collections::HashMap;
 
@@ -66,8 +70,7 @@ impl InspectorSection for ContentSection {
         }
 
         ui.add_space(theme::SP_2);
-        let live: Option<&[Rgb]> = if matches!(fixture.content, FixtureContent::CanvasSample { .. })
-        {
+        let live: Option<&[Rgb]> = if prefers_live_preview(&fixture.content) {
             cx.inputs
                 .rig_frame
                 .as_ref()
@@ -149,12 +152,25 @@ fn solid_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, rgb: [u8; 3]) {
     }
 }
 
+/// 010-T0.7 — muted marker beside a stateful effect in the picker.
+const STATEFUL_GLYPH: &str = "\u{27F3}"; // ⟳
+
+const STATEFUL_HOVER: &str =
+    "Keeps state between frames; reset by switching effect or changing pixel count.";
+
+/// 010-T3.3 — shown in place of the palette combo for an effect whose
+/// `uses_fixture_palette()` is `false` (the two booth directors).
+const DIRECTOR_PALETTE_NOTE: &str = "palette: driven by the director (each child uses its own)";
+
+const DIRECTOR_PALETTE_HOVER: &str = "A director picks a child effect and runs it through that child's own palette, \
+     so this fixture's palette setting has no effect while a director is selected.";
+
 fn effect_rows(
     ui: &mut Ui,
     cx: &mut SectionCx,
     id: RigFixtureId,
     effect_id: &str,
-    params: &HashMap<String, f32>,
+    params: &crate::modulators::ModParams,
     palette_id: &str,
 ) {
     let mut staged_effect: Option<String> = None;
@@ -169,22 +185,37 @@ fn effect_rows(
                 .selected_text(current_name)
                 .show_ui(ui, |ui| {
                     for e in effects::registry() {
-                        let resp = ui
-                            .selectable_label(e.id() == effect_id, e.name())
-                            .on_hover_text(e.description());
-                        if resp.clicked() {
-                            staged_effect = Some(e.id().to_string());
-                        }
+                        // 010-T0.7 — the glyph marks a `StepEffect`: it
+                        // carries per-fixture state across frames, so
+                        // switching effect or resizing the fixture is a
+                        // hard cut, not a continuation.
+                        ui.horizontal(|ui| {
+                            let resp = ui
+                                .selectable_label(e.id() == effect_id, e.name())
+                                .on_hover_text(e.description());
+                            if e.is_stateful() {
+                                ui.weak(STATEFUL_GLYPH).on_hover_text(STATEFUL_HOVER);
+                            }
+                            if resp.clicked() {
+                                staged_effect = Some(e.id().to_string());
+                            }
+                        });
                     }
                 });
         });
     });
     if let Some(new_id) = staged_effect {
         if new_id != effect_id {
+            // 009 — a pattern may name the palette it was designed for
+            // (`amber_swirl` → `amber`); otherwise keep the fixture's.
+            let palette = effects::find(&new_id)
+                .and_then(|e| e.default_palette())
+                .unwrap_or(palette_id)
+                .to_string();
             let new = FixtureContent::Effect {
                 effect_id: new_id,
-                params: HashMap::new(),
-                palette: palette_id.to_string(),
+                params: crate::modulators::ModParams::new(),
+                palette,
             };
             if let Some(m) = cx.project.set_fixture_content_mutation(id, new) {
                 cx.push_mutation(m);
@@ -193,30 +224,60 @@ fn effect_rows(
         }
     }
 
+    // 009-T5.4a/b — strip-effect params are `Modulator`s: a slider with a
+    // binding chip (right-click the label → MIDI-learn). Static choice
+    // params stay a combo (009-T5.2). Every commit goes through
+    // `bind_param_mutation` (whole-content Reverse).
     if let Some(descriptors) = effects::find(effect_id).map(|e| e.params()) {
         for d in descriptors {
-            let cur = params.get(d.key).copied().unwrap_or(d.default);
-            let Some(new_v) = primitives::slider_row(
-                ui,
-                &format!("rig_fx_{}_{}", id.0, d.key),
-                d.label,
-                cur,
-                d.min..=d.max,
-                d.unit,
-                Some(d.default),
-                None,
-            ) else {
+            let m = params
+                .get(d.key)
+                .cloned()
+                .unwrap_or(crate::modulators::Modulator::Static(d.default));
+            let target = crate::controls::midi_learn::LearnTarget::FixtureParam {
+                fixture_id: id,
+                key: d.key.to_string(),
+            };
+            let picked = match (m.as_static(), d.choices.is_empty()) {
+                (Some(v), false) => {
+                    let cur_i = d.choice_index(v).unwrap_or(0);
+                    let options: Vec<(usize, &str)> =
+                        d.choices.iter().copied().enumerate().collect();
+                    primitives::combo_row(
+                        ui,
+                        &format!("rig_fx_{}_{}", id.0, d.key),
+                        d.label,
+                        cur_i,
+                        &options,
+                        None,
+                    )
+                    .map(|i| crate::modulators::Modulator::Static(d.choice_value(i)))
+                }
+                _ => {
+                    let shown = match m {
+                        crate::modulators::Modulator::Static(v) => {
+                            crate::modulators::Modulator::Static(v.clamp(d.min, d.max))
+                        }
+                        other => other,
+                    };
+                    primitives::modulator_row(
+                        ui,
+                        &format!("rig_fx_{}_{}", id.0, d.key),
+                        d.label,
+                        &shown,
+                        d.min..=d.max,
+                        d.unit,
+                        Some(d.default),
+                        None,
+                        target.clone(),
+                    )
+                }
+            };
+            let Some(new_m) = picked else {
                 continue;
             };
-            let mut next = params.clone();
-            next.insert(d.key.to_string(), new_v);
-            let new = FixtureContent::Effect {
-                effect_id: effect_id.to_string(),
-                params: next,
-                palette: palette_id.to_string(),
-            };
-            if let Some(m) = cx.project.set_fixture_content_mutation(id, new) {
-                cx.push_mutation(m);
+            if let Some(mutation) = cx.project.bind_param_mutation(&target, new_m) {
+                cx.push_mutation(mutation);
             }
             // One commit per frame: the remaining descriptors would compare
             // against the now-stale `params` reference.
@@ -228,6 +289,16 @@ fn effect_rows(
         ui.set_min_height(theme::ROW_H);
         ui.label(egui::RichText::new("Palette").color(theme::TEXT_SECONDARY));
     });
+    // 010-T3.3 — a director drives each child through the child's own
+    // palette (spec 010 D6), so the fixture's palette never reaches a
+    // pixel. Say so instead of drawing a combo whose every setting looks
+    // the same on the strip.
+    let palette_reaches_pixels = effects::find(effect_id).is_none_or(|e| e.uses_fixture_palette());
+    if !palette_reaches_pixels {
+        ui.weak(DIRECTOR_PALETTE_NOTE)
+            .on_hover_text(DIRECTOR_PALETTE_HOVER);
+        return;
+    }
     let mut staged_palette: Option<String> = None;
     egui::ComboBox::from_id_salt(("rig_content_palette", id.0))
         .selected_text(
@@ -395,10 +466,37 @@ fn palette_swatch(ui: &mut Ui, pal: &Palette) {
     }
 }
 
+/// Which contents the preview strip draws from the runtime's live frame
+/// (`cx.inputs.rig_frame`) rather than from
+/// [`effects::render_content`]:
+///
+/// - `CanvasSample` (spec 008 "truthful preview") — the tap lives on
+///   `RigRuntime`, so `render_content` only knows the grey-pulse fallback.
+/// - 010-T0.7 — an effect the registry reports as
+///   [`effects::EffectRef::Stateful`]. `render_content` steps a *fresh*
+///   state each frame, which is a one-step still: no trail, no particle
+///   pool, no mode machine. `RigRuntime` already carries the real state per
+///   fixture and publishes the result, so the live frame *is* the preview.
+///
+/// Both fall back to `render_content` when the fixture is absent from the
+/// frame — disabled, or no tick yet. That fallback is deliberately silent:
+/// the `CanvasSample` path has no hint either, and a hover text on a 64-px
+/// strip is noise.
+fn prefers_live_preview(content: &FixtureContent) -> bool {
+    match content {
+        FixtureContent::Solid { .. } => false,
+        FixtureContent::Effect { effect_id, .. } => {
+            effects::find(effect_id).is_some_and(|e| e.is_stateful())
+        }
+        FixtureContent::CanvasSample { .. } => true,
+    }
+}
+
 /// Nearest-index resample of `colors` into `out` (`i * colors.len() /
 /// out.len()`), pure and allocation-free — used to preview a
 /// `CanvasSample` fixture's *actual* simulated colours instead of the
-/// no-tap grey-pulse fallback (spec 008 "truthful preview").
+/// no-tap grey-pulse fallback (spec 008 "truthful preview"), and a
+/// stateful effect's live colours instead of a still (010-T0.7).
 fn preview_cells(colors: &[Rgb], out: &mut [Rgb]) {
     if colors.is_empty() || out.is_empty() {
         out.fill(Rgb::default());
@@ -411,9 +509,11 @@ fn preview_cells(colors: &[Rgb], out: &mut [Rgb]) {
 }
 
 /// 64 px \u{00D7} 12 px painter-drawn preview strip, re-rendered every
-/// frame. `live` is `Some` only for `CanvasSample` fixtures with at least
-/// one simulated pixel this frame (`cx.inputs.rig_frame`); when present it
-/// wins over `render_content`'s grey-pulse fallback.
+/// frame. `live` is `Some` only for the contents
+/// [`prefers_live_preview`] names, and only when that fixture carried at
+/// least one simulated pixel this frame (`cx.inputs.rig_frame`); when
+/// present it wins over `render_content`'s grey-pulse fallback / one-step
+/// still.
 fn preview_strip(
     ui: &mut Ui,
     content: &FixtureContent,
@@ -446,6 +546,7 @@ fn preview_strip(
                 bpm,
                 audio: None,
                 seed,
+                ..crate::rig::effects::EffectInput::STILL
             };
             effects::render_content(content, 64, &input, &mut pixels);
         }
@@ -511,6 +612,53 @@ mod tests {
         let mut out = vec![Rgb::default(); 64];
         preview_cells(&colors, &mut out);
         assert_eq!(out.len(), 64);
+    }
+
+    fn effect_content(effect_id: &str) -> FixtureContent {
+        FixtureContent::Effect {
+            effect_id: effect_id.to_string(),
+            params: crate::modulators::ModParams::new(),
+            palette: "amber".to_string(),
+        }
+    }
+
+    /// 010-T0.7 — the preview asks the registry, not a hardcoded list, so a
+    /// stateful effect added by one `REGISTRY` line previews live without
+    /// touching this file.
+    #[test]
+    fn prefers_live_preview_follows_the_registry() {
+        for e in effects::registry() {
+            assert_eq!(
+                prefers_live_preview(&effect_content(e.id())),
+                e.is_stateful(),
+                "{} previews from the wrong source",
+                e.id()
+            );
+        }
+    }
+
+    #[test]
+    fn prefers_live_preview_canvas_sample_and_never_solid() {
+        assert!(prefers_live_preview(&FixtureContent::CanvasSample {
+            params: HashMap::new(),
+        }));
+        assert!(!prefers_live_preview(&FixtureContent::Solid {
+            rgb: [255, 255, 255],
+        }));
+    }
+
+    /// An unknown id renders through `render_effect`'s `rainbow` fallback,
+    /// which is stateless — so it must not wait for a live frame that will
+    /// never name it.
+    #[test]
+    fn prefers_live_preview_unknown_effect_is_not_live() {
+        assert!(!prefers_live_preview(&effect_content("no_such_effect")));
+    }
+
+    #[test]
+    fn stateful_hint_copy_is_present() {
+        assert!(!STATEFUL_GLYPH.is_empty());
+        assert!(STATEFUL_HOVER.contains("state"));
     }
 
     #[test]

@@ -17,7 +17,7 @@
 //! — no `horizontal_wrapped` anywhere in this file. Two thresholds, checked
 //! against that one measurement:
 //!
-//! * below [`TRANSPORT_COLLAPSE_W`] (1100 pt) the transport group (BPM / Tap /
+//! * below [`TRANSPORT_COLLAPSE_W`] (1180 pt; +80 for 009-T5.1's clock pause/speed) the transport group (BPM / Tap /
 //!   Quantize / Cue) collapses into a single `♩124 ▾` menu button that opens
 //!   the same widgets, stacked, in a menu;
 //! * below [`OUTPUT_COLLAPSE_W`] (900 pt) the output and Art-Net chips
@@ -74,7 +74,7 @@ use crate::windows::theme;
 
 /// Below this available width the transport group collapses to a menu button
 /// (spec §3.2).
-pub const TRANSPORT_COLLAPSE_W: f32 = 1100.0;
+pub const TRANSPORT_COLLAPSE_W: f32 = 1180.0;
 /// Below this available width output / Art-Net chips collapse to dots.
 pub const OUTPUT_COLLAPSE_W: f32 = 900.0;
 
@@ -364,6 +364,10 @@ fn transport_widgets(
             crate::clock::TapSource::Keyboard,
         )));
     }
+
+    // 009-T5.1 — show-clock pause + speed (musical time; see
+    // `specs/009-clock-time-decision.md`).
+    clock_controls(ui, inputs, action);
 
     ui.add_space(theme::SP_1);
     ui.label("Q:").on_hover_text(
@@ -716,5 +720,82 @@ mod tests {
             selection_for_mode(Selection::None, EditMode::Warp),
             Selection::None
         );
+    }
+}
+
+/// 009-T5.1 — speed presets the top bar's clock menu offers.
+pub const CLOCK_SPEEDS: [f32; 7] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0];
+
+/// Label for a clock speed multiplier (`1×`, `0.5×`, `1.5×`).
+pub fn speed_label(speed: f32) -> String {
+    let s = format!("{speed:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}\u{d7}")
+}
+
+fn clock_controls(ui: &mut egui::Ui, inputs: &ControlPanelInputs, action: &mut Option<UiAction>) {
+    let t = &inputs.bpm_telemetry;
+    let tip = format!(
+        "Show clock \u{2014} patterns, strip effects, modulators and quantise run on \
+         it. Video, crossfades and the Art-Net send keep real time.\n\
+         Musical {:.1} s \u{b7} wall {:.1} s. Press P to pause.",
+        t.musical_secs, t.wall_secs
+    );
+    let (glyph, color) = if t.paused {
+        ("\u{25b6}", Some(theme::ACCENT))
+    } else {
+        ("\u{23f8}", None)
+    };
+    let mut text = egui::RichText::new(glyph);
+    if let Some(c) = color {
+        text = text.color(c).strong();
+    }
+    let resp = ui.button(text).on_hover_text(tip);
+    if resp.clicked() {
+        resp.surrender_focus();
+        *action = Some(UiAction::EmitCommand(
+            crate::controls::Command::ToggleClockPause,
+        ));
+    }
+    let speed_text = if t.paused {
+        egui::RichText::new("paused").color(theme::ACCENT)
+    } else if (t.speed - 1.0).abs() > 1e-3 {
+        egui::RichText::new(speed_label(t.speed)).color(theme::ACCENT)
+    } else {
+        egui::RichText::new(speed_label(t.speed))
+    };
+    egui::ComboBox::from_id_salt("clock_speed")
+        .selected_text(speed_text)
+        .width(52.0)
+        .show_ui(ui, |ui| {
+            for s in CLOCK_SPEEDS {
+                if ui
+                    .selectable_label((t.speed - s).abs() < 1e-3, speed_label(s))
+                    .clicked()
+                {
+                    *action = Some(UiAction::EmitCommand(
+                        crate::controls::Command::SetClockSpeed(s),
+                    ));
+                }
+            }
+        })
+        .response
+        .on_hover_text("Show-clock speed (musical time). 1\u{d7} is real time.");
+}
+
+#[cfg(test)]
+mod clock_control_tests {
+    use super::*;
+
+    #[test]
+    fn speed_labels_are_trimmed() {
+        assert_eq!(speed_label(1.0), "1\u{d7}");
+        assert_eq!(speed_label(0.5), "0.5\u{d7}");
+        assert_eq!(speed_label(0.25), "0.25\u{d7}");
+        assert_eq!(speed_label(2.0), "2\u{d7}");
+        assert!(CLOCK_SPEEDS.contains(&1.0));
+        for s in CLOCK_SPEEDS {
+            assert!((crate::clock::SPEED_MIN..=crate::clock::SPEED_MAX).contains(&s));
+        }
     }
 }

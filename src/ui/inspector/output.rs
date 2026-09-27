@@ -95,21 +95,45 @@ impl InspectorSection for OutputSection {
     }
 }
 
+/// Monitor picker + resolution readout. The picker lists the *live*
+/// monitors (`inputs.monitor_names`, re-enumerated every frame, so a
+/// projector plugged in after launch appears without a restart). Picking
+/// one does two things, deliberately split per `src/ui/CLAUDE.md`:
+/// `Mutation::SetOutputTargetMonitor` re-binds the project's target (index +
+/// UUID, undoable) and `UiAction::MoveOutputToMonitor` asks `app.rs` to move
+/// the window — a section must never touch windows itself.
 fn monitor_row(ui: &mut Ui, cx: &mut SectionCx, i: usize) {
     let fallback = cx.project.output_targets[i].fallback_index;
-    let name = cx
-        .inputs
-        .monitor_names
-        .get(fallback)
-        .cloned()
-        .unwrap_or_else(|| format!("Display {fallback}"));
-    ui.horizontal(|ui| {
-        ui.set_min_height(theme::ROW_H);
-        ui.label(egui::RichText::new("Monitor").color(theme::TEXT_SECONDARY));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(name).color(theme::TEXT_PRIMARY));
+    // Copy the `&ControlPanelInputs` out so `options` borrows the inputs,
+    // not `cx` — `push_mutation` / `act` below need `&mut cx`.
+    let inputs = cx.inputs;
+    let names = &inputs.monitor_names;
+    let missing = format!("Display {fallback} (not connected)");
+    let mut options: Vec<(usize, &str)> = names
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| (idx, n.as_str()))
+        .collect();
+    if fallback >= names.len() {
+        options.push((fallback, missing.as_str()));
+    }
+    let picked = crate::ui::primitives::combo_row(
+        ui,
+        &format!("rmap_output_monitor_{i}"),
+        "Monitor",
+        fallback,
+        &options,
+        None,
+    );
+    if let Some(idx) = picked {
+        let uuid = inputs.monitor_uuids.get(idx).cloned().flatten();
+        let m = cx.project.set_output_target_monitor_mutation(i, idx, uuid);
+        cx.push_mutation(m);
+        cx.act(crate::ui::UiAction::MoveOutputToMonitor {
+            output: i,
+            monitor: idx,
         });
-    });
+    }
     let (w, h) = cx
         .project
         .output_resolution

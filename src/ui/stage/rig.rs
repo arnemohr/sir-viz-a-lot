@@ -82,6 +82,13 @@ pub enum FixtureHandle {
     Rotate,
 }
 
+/// Wrap an angle into `[-180, 180)` degrees. Rotation is periodic, so this
+/// changes no geometry; it keeps the stored value inside the inspector's
+/// `-180..=180` Rotation range.
+fn wrap_degrees(deg: f32) -> f32 {
+    (deg + 180.0).rem_euclid(360.0) - 180.0
+}
+
 /// One frame of a fixture drag: `start`/`start_pointer`/`current_pointer`
 /// are all stage-normalised. `shift` requests the per-handle constraint
 /// (Corner → keep aspect ratio, Rotate → snap to 15°; `Body` ignores it —
@@ -119,7 +126,10 @@ pub fn placement_from_drag(
                 rotation_deg = (rotation_deg / 15.0).round() * 15.0;
             }
             Placement {
-                rotation_deg,
+                // Wrap into [-180, 180) — the Fixture inspector's Rotation
+                // row range. Unwrapped, a few turns of the handle stored
+                // 274° and the inspector row saw an out-of-range value.
+                rotation_deg: wrap_degrees(rotation_deg),
                 ..start.clone()
             }
         }
@@ -161,8 +171,9 @@ pub fn placement_from_drag(
     }
 }
 
-/// Screen-px diameter of one drawn pixel: strip thickness or panel cell
-/// size, clamped to `[3, 14]` px (spec §5.3's "small rounded rects").
+/// Screen-px diameter of one drawn pixel: strip thickness, panel cell size
+/// or `Rows` row pitch, clamped to `[3, 14]` px (spec §5.3's "small rounded
+/// rects").
 pub fn pixel_screen_size(kind: &FixtureKind, placement_size: [f32; 2], frame_size: Vec2) -> f32 {
     match kind {
         FixtureKind::Strip { .. } => (placement_size[1] * frame_size.y).clamp(3.0, 14.0),
@@ -172,6 +183,17 @@ pub fn pixel_screen_size(kind: &FixtureKind, placement_size: [f32; 2], frame_siz
             let w = placement_size[0] * frame_size.x / cols;
             let h = placement_size[1] * frame_size.y / rows;
             w.min(h).clamp(3.0, 14.0)
+        }
+        // 010-T0.3 — like a panel, but the horizontal extent is the shared
+        // pixel pitch (from the longest row) rather than a regular grid,
+        // and the vertical one is the row spacing.
+        FixtureKind::Rows { rows } => {
+            let count = rows.len().max(1) as f32;
+            let max_len = rows.iter().map(|r| r.len).max().unwrap_or(1).max(1);
+            let pitch_px =
+                placement_size[0] * frame_size.x / f32::from(max_len.saturating_sub(1)).max(1.0);
+            let h = placement_size[1] * frame_size.y / count;
+            pitch_px.min(h).clamp(3.0, 14.0)
         }
         FixtureKind::Group { .. } => 6.0,
     }
@@ -796,6 +818,38 @@ mod tests {
         // clockwise quarter turn in this y-down space.
         let out = placement_from_drag(&start, [0.6, 0.5], [0.5, 0.6], FixtureHandle::Rotate, false);
         assert!((out.rotation_deg - 90.0).abs() < 1e-3);
+    }
+
+    /// Regression: rotating past 180° used to store the unwrapped angle
+    /// (274°), outside the inspector's −180..180 row, which then emitted a
+    /// phantom edit that crashed the undo stack (`SetFixturePlacement stale
+    /// Reverse`). The handle now always stores a wrapped angle.
+    #[test]
+    fn placement_from_drag_rotate_wraps_past_180() {
+        let start = placement([0.5, 0.5], [0.2, 0.1], 170.0);
+        // Pointer right of centre → below centre: +90° on top of 170°.
+        let out = placement_from_drag(&start, [0.6, 0.5], [0.5, 0.6], FixtureHandle::Rotate, false);
+        assert!(
+            (out.rotation_deg - (-100.0)).abs() < 1e-3,
+            "{}",
+            out.rotation_deg
+        );
+        assert!((-180.0..180.0).contains(&out.rotation_deg));
+    }
+
+    #[test]
+    fn wrap_degrees_keeps_angles_in_range() {
+        for (input, want) in [
+            (0.0, 0.0),
+            (180.0, -180.0),
+            (274.70853, -85.29147),
+            (-190.0, 170.0),
+            (720.0 + 45.0, 45.0),
+        ] {
+            let got = wrap_degrees(input);
+            assert!((got - want).abs() < 1e-3, "{input} → {got}, want {want}");
+            assert!((-180.0..180.0).contains(&got));
+        }
     }
 
     #[test]

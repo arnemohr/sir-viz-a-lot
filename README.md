@@ -395,6 +395,57 @@ pixel changes to de-flicker a fast cue crossfade. The sample is one
 frame old (it reads the previous frame's composited canvas), and `B`
 blacks out the LEDs in the same frame as the projector.
 
+### Patterns and LED gamma
+
+Effects are *patterns*: code evaluated at each LED's stage position, so
+a strip shows the slice of the picture it sits on. **Amber swirl** is a
+centred spiral that turns one way forever (speed, or locked to 1/2/4/8
+bars; arms, twist, edge softness, optional slow distortion). Its
+**space** param picks whether each fixture is its own picture or all
+fixtures share one field across the stage. Adding a pattern is one file
+plus one registry line in `src/rig/effects/` (see `src/rig/CLAUDE.md`).
+
+LEDs are linear; screens are not. Each fixture's **LED gamma** (under
+Colour order) curves the bytes at pack time so the strip matches the
+stage simulator — 2.2 for WS2812-class strips (the default for new
+fixtures), 1.0 if the node applies its own gamma. Shows saved before
+v16 keep 1.0 and send exactly the bytes they always did.
+
+**Pattern layers** put a pattern on the projector canvas instead: `+ Add
+layer ▾ → Pattern…` picks one of the built-ins (Amber swirl, Noise field,
+Plasma, Palette orbit, Energy swirl), and the Source inspector tunes it —
+pattern, one slider per parameter, palette. It renders on the GPU across
+the whole frame and composites like any other layer, so a strip set to
+**Canvas sample** under it shows the slice it sits on (one frame late).
+Energy swirl follows the music's energy when audio input is on and drifts
+on a slow idle LFO when it is not. A built-in is one `.wgsl` file in
+`src/render/shaders/patterns/` (see `src/render/CLAUDE.md`). Your own
+patterns live in `~/Library/Application Support/rmap/patterns/`: **New
+pattern file…** in the picker writes a commented template and opens it in
+your editor, and every save reloads it — a broken save keeps the last good
+version and shows the error line in the inspector. Reloads wait while you
+are in GoLive / Perform. See [`docs/patterns.md`](docs/patterns.md).
+
+Every pattern and strip-effect parameter can be **bound** like an effect
+slider: click the chip at the end of the row to drive it from an LFO, BPM,
+audio, OSC or MIDI, or right-click the label and move a MIDI control to
+learn it. Bindings are saved with the show and undoable, and the Bindings
+section lists them for the selected layer or fixture. Parameters with a
+fixed set of values (Amber swirl's Sync and Space, a pattern's
+`choices=`) are a dropdown instead of a slider.
+
+The **show clock** drives all of it. The top bar's ⏸ button (or `P`)
+pauses patterns, strip effects, modulators and quantised cues on the
+frame they are showing — the LEDs keep sending that frame — and the speed
+menu next to it runs them at 0.25×–4×. Video, crossfades and tap-tempo
+timing stay in real time. See
+[`specs/009-clock-time-decision.md`](specs/009-clock-time-decision.md).
+
+For strips whose low end steps visibly at LED gamma 2.2, turn on
+**Temporal dither** under LED gamma: the fixture alternates between the
+two nearest levels over four frames so fades stay smooth. It never lifts
+black and is off by default.
+
 Everything the stage draws for a fixture — pixel positions, colours, DMX
 packing — is the same computation that goes out over the wire, so what
 you see in Build is what the strip will show. `Blackout` (`B`) zeroes
@@ -417,6 +468,7 @@ The dozen you'll actually use:
 | `Esc` | Cancel a draw or MIDI-learn, then deselect, then back to Layer mode — **never quits** |
 | `Space` | GO — fire the next cue |
 | `⇧Space` | Tap tempo |
+| `P` | Pause / resume the show clock |
 | `B` | Blackout (projector + Rig, same frame) |
 | `F` | Freeze |
 | `T` | Cycle the per-output test pattern |

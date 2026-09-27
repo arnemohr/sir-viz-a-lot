@@ -7,6 +7,13 @@
 
 pub mod calibration;
 pub mod clock;
+/// Partial `controls` stub for the library crate: only the process-wide
+/// MIDI-learn slot, because `project::command::Project::bind_param_mutation`
+/// (009-T5.4b) takes its `LearnTarget`. The sources / keyboard / MIDI / OSC
+/// listeners stay binary-only.
+pub mod controls {
+    pub mod midi_learn;
+}
 pub mod effects;
 #[cfg(feature = "lighting")]
 pub mod lighting;
@@ -40,6 +47,11 @@ pub mod render {
     pub mod fx_compute;
     pub mod fx_fluid;
     pub mod fx_presets;
+    // 009-T3.0 — uncaptured-error handler, installed by the test harnesses too.
+    pub mod gpu_errors;
+    // 009-T2.1 — GPU pattern layers; public so headless tests and the perf
+    // sibling drive the real pipelines without `app.rs` (spec F19).
+    pub mod patterns;
     pub mod sdf;
     // PCleanup.2.4 — Treatment-owned particle compute infrastructure.
     // Added here so that treatments.rs (which references TreatmentParticlePipeline)

@@ -22,6 +22,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 4.0,
         default: 1.6,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "band",
@@ -30,6 +31,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 3.0,
         default: 0.0,
         unit: "", // 0=level, 1=low, 2=mid, 3=high
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "gate",
@@ -38,6 +40,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 1.0,
         default: 0.05,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "idle_level",
@@ -46,6 +49,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 1.0,
         default: 0.15,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "idle_speed",
@@ -54,6 +58,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 2.0,
         default: 0.1,
         unit: "Hz",
+        ..ParamDesc::BASE
     },
 ];
 
@@ -136,6 +141,7 @@ mod tests {
             bpm: 120.0,
             audio,
             seed: 1,
+            ..crate::rig::effects::EffectInput::STILL
         }
     }
 
@@ -162,6 +168,7 @@ mod tests {
             mid: 0.4,
             high: 0.5,
             level: 0.6,
+            ..Default::default()
         };
         let mut a = vec![Rgb::default(); 60];
         let mut b = vec![Rgb::default(); 60];
@@ -196,12 +203,14 @@ mod tests {
             mid: 1.0,
             high: 1.0,
             level: 1.0,
+            ..Default::default()
         };
         let quiet = AudioBands {
             low: 0.2,
             mid: 0.2,
             high: 0.2,
             level: 0.2,
+            ..Default::default()
         };
 
         let mut out_loud = vec![Rgb::default(); 60];
@@ -231,6 +240,7 @@ mod tests {
             mid: 0.1,
             high: 0.1,
             level: 0.1,
+            ..Default::default()
         };
         let mut with_gate = vec![Rgb::default(); 30];
         let mut idle = vec![Rgb::default(); 30];

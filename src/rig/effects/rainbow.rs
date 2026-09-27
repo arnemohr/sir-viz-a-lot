@@ -12,6 +12,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 8.0,
         default: 1.0,
         unit: "x",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "speed",
@@ -20,6 +21,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 4.0,
         default: 0.15,
         unit: "cyc/s",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "saturation",
@@ -28,6 +30,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 1.0,
         default: 1.0,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "brightness",
@@ -36,6 +39,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 1.0,
         default: 1.0,
         unit: "",
+        ..ParamDesc::BASE
     },
 ];
 
@@ -86,6 +90,7 @@ mod tests {
             bpm: 120.0,
             audio: None,
             seed: 1,
+            ..crate::rig::effects::EffectInput::STILL
         }
     }
 

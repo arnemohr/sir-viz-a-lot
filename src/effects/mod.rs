@@ -1190,6 +1190,7 @@ mod tests {
             muted: false,
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         }
     }
 }

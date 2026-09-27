@@ -13,6 +13,10 @@ pub struct Compositor {
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
+    /// 009-T4.2 — render passes recorded by [`Self::composite`] over this
+    /// compositor's life. Diagnostic only: the render-graph test asserts
+    /// that a project with no LED-only layer adds no pass.
+    passes_recorded: std::sync::atomic::AtomicU64,
 }
 
 impl Compositor {
@@ -129,7 +133,17 @@ impl Compositor {
             width,
             height,
             format,
+            passes_recorded: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// 009-T4.2 — total render passes [`Self::composite`] has recorded
+    /// (one clear + one per layer; one clear-only pass for an empty list).
+    // Read by the render-graph test in `app.rs`; the binary never reports it.
+    #[allow(dead_code)]
+    pub fn passes_recorded(&self) -> u64 {
+        self.passes_recorded
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -170,6 +184,10 @@ impl Compositor {
         target_view: &wgpu::TextureView,
         layers: &[(&wgpu::TextureView, BlendMode, f32, &wgpu::Buffer)],
     ) {
+        self.passes_recorded.fetch_add(
+            1 + layers.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // No layers: clear the target to the background colour and
         // bail. Skips the ping clear too — there is nothing to read.
         if layers.is_empty() {

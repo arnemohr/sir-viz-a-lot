@@ -16,7 +16,7 @@
 use egui::{Rect, Sense, Ui, Vec2};
 
 use crate::project::command::{Mutation, SetLayerName};
-use crate::project::schema::{self, LayerConfig};
+use crate::project::schema::{self, LayerConfig, LayerOutputs};
 use crate::ui::browser::{BrowserSection, empty_state};
 use crate::ui::primitives::kind_glyph;
 use crate::ui::{SectionCx, Selection};
@@ -72,7 +72,7 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
     // mutably (SectionCx borrowing rule #1/#2 — `push_mutation`/`select`
     // need `&mut cx`, so no field of `cx.project` may still be borrowed
     // when we call them).
-    let (kind_str, enabled, muted, display_name, name) = {
+    let (kind_str, enabled, muted, display_name, name, outputs) = {
         let layer: &LayerConfig = &cx.project.layers[idx];
         (
             kind_glyph(&layer.kind),
@@ -80,8 +80,12 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
             layer.muted,
             layer.display_name().to_string(),
             layer.name.clone(),
+            layer.outputs,
         )
     };
+    // 009-T4.3 — a layer on neither output reaches nothing, so it reads
+    // like a muted one (dimmed); the M icon still shows the real flag.
+    let dimmed = muted || outputs.none();
     let is_selected = matches!(cx.selection, Selection::Layer(i) if i == idx);
     let is_solo = cx.project.solo == Some(idx);
 
@@ -114,7 +118,7 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         egui::pos2(rect.left() + 4.0, rect.center().y - THUMB_H * 0.5),
         Vec2::new(THUMB_W, THUMB_H),
     );
-    let thumb_dim = if muted { 0.4 } else { 1.0 };
+    let thumb_dim = if dimmed { 0.4 } else { 1.0 };
     painter.rect_filled(
         thumb_rect,
         egui::CornerRadius::same(2),
@@ -127,6 +131,17 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         egui::FontId::proportional(13.0),
         theme::TEXT_SECONDARY.linear_multiply(thumb_dim),
     );
+    // 009-T4.3 — output badge in the thumb block's lower-right corner
+    // (neutral: state, not affordance). Both-on layers show nothing.
+    if let Some(badge) = output_badge(outputs) {
+        painter.text(
+            thumb_rect.right_bottom() + Vec2::new(-2.0, 0.0),
+            egui::Align2::RIGHT_BOTTOM,
+            badge,
+            egui::FontId::proportional(8.0),
+            theme::TEXT_PRIMARY.linear_multiply(thumb_dim.max(0.7)),
+        );
+    }
 
     // ── icon zone (right-aligned, fixed width) ──────────────────────────
     let icons_right = rect.right() - 6.0;
@@ -259,7 +274,7 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         // has no sense of its own, so it doesn't shadow `row_resp`, and the
         // single interact below now sees clicks anywhere on the row,
         // name text included.
-        let text_color = if muted {
+        let text_color = if dimmed {
             theme::TEXT_TERTIARY
         } else {
             theme::TEXT_PRIMARY
@@ -270,11 +285,15 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         // hover is the escape hatch for any name too long for the column,
         // whatever the operator called it; the demos additionally carry
         // real `LayerConfig.name`s now so the common case doesn't need it.
+        let hover = match output_badge_hover(outputs) {
+            Some(note) => format!("{display_name}\n{note}"),
+            None => display_name.clone(),
+        };
         ui.put(
             name_rect,
             egui::Label::new(egui::RichText::new(&display_name).color(text_color)).truncate(),
         )
-        .on_hover_text(&display_name);
+        .on_hover_text(hover);
     }
 
     // ── drag payload ─────────────────────────────────────────────────────
@@ -322,6 +341,27 @@ fn layer_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
             ui.close();
         }
     });
+}
+
+/// 009-T4.3 — the browser row's output badge: `None` for the default
+/// (projector + LEDs), otherwise a 3-letter tag for where the layer goes.
+pub(crate) fn output_badge(o: LayerOutputs) -> Option<&'static str> {
+    match o {
+        LayerOutputs::BOTH => None,
+        LayerOutputs::LEDS_ONLY => Some("LED"),
+        LayerOutputs::PROJECTOR_ONLY => Some("PRJ"),
+        _ => Some("OFF"),
+    }
+}
+
+/// The hover line that explains [`output_badge`].
+fn output_badge_hover(o: LayerOutputs) -> Option<&'static str> {
+    match o {
+        LayerOutputs::BOTH => None,
+        LayerOutputs::LEDS_ONLY => Some("LEDs only — not on the projector"),
+        LayerOutputs::PROJECTOR_ONLY => Some("Projector only — LEDs don't see it"),
+        _ => Some("On no output — treated as muted"),
+    }
 }
 
 /// One thin strip between (or above/below) rows that accepts a dropped
@@ -390,6 +430,12 @@ fn add_layer_menu(ui: &mut Ui, cx: &mut SectionCx) {
             ui.close();
             crate::ui::fx_picker::open(ui);
         }
+        // 009-T2.5 — same "create only after choice" modal, over the
+        // pattern registry.
+        if ui.button("Pattern\u{2026}").clicked() {
+            ui.close();
+            crate::ui::pattern_picker::open(ui);
+        }
         ui.separator();
         if ui.button("Scene wizard\u{2026}").clicked() {
             ui.close();
@@ -398,6 +444,7 @@ fn add_layer_menu(ui: &mut Ui, cx: &mut SectionCx) {
     });
 
     crate::ui::fx_picker::show(ui, cx);
+    crate::ui::pattern_picker::show(ui, cx);
 }
 
 fn add_image_or_svg(cx: &mut SectionCx, path: std::path::PathBuf) {
@@ -560,6 +607,24 @@ pub fn adjacent_swaps(from: usize, to: usize) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── 009-T4.3 output badge ───────────────────────────────────────────
+
+    #[test]
+    fn output_badge_marks_every_non_default_combination() {
+        assert_eq!(output_badge(LayerOutputs::BOTH), None);
+        assert_eq!(output_badge(LayerOutputs::LEDS_ONLY), Some("LED"));
+        assert_eq!(output_badge(LayerOutputs::PROJECTOR_ONLY), Some("PRJ"));
+        let none = LayerOutputs {
+            projector: false,
+            leds: false,
+        };
+        assert_eq!(output_badge(none), Some("OFF"));
+        for o in [LayerOutputs::LEDS_ONLY, LayerOutputs::PROJECTOR_ONLY, none] {
+            assert!(output_badge_hover(o).is_some());
+        }
+        assert!(output_badge_hover(LayerOutputs::BOTH).is_none());
+    }
 
     // ── resolve_row_click (007-T1.7 name-click-doesn't-select fix) ───────
 

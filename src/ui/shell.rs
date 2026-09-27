@@ -437,6 +437,7 @@ fn apply_key_action(action: KeyAction, cx: &mut SectionCx, ctx: &egui::Context, 
         KeyAction::TapTempo => cx.act(UiAction::EmitCommand(Command::TapTempo(
             crate::clock::TapSource::Keyboard,
         ))),
+        KeyAction::ToggleClockPause => cx.act(UiAction::EmitCommand(Command::ToggleClockPause)),
         KeyAction::FireCue(n) => {
             if let Some(idx) = crate::ui::cues::fire_index_for_key(n, cx.project.cues.len()) {
                 cx.act(UiAction::EmitCommand(Command::SceneRecall(idx)));

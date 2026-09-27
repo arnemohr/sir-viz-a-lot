@@ -436,6 +436,21 @@ struct EditingState {
     /// and shared across all FxLayer layers in the scene (the pipeline
     /// itself is stateless; per-layer state lives in `LayerState.fx_texture`).
     fx_pipelines: crate::render::fx_presets::FxPipelines,
+    /// 009-T2.4 — one render pipeline per `pattern_id` in use, built
+    /// lazily from `render::patterns::registry::global()`. Per-layer
+    /// uniform + palette live in `LayerState.pattern_gpu`.
+    pattern_pipelines: crate::render::patterns::PatternPipelines,
+    /// 009-T3.2 — user pattern folder: watcher + validating worker, drained
+    /// between frames by `tick_user_patterns`.
+    user_patterns: crate::render::patterns::user::UserPatternHost,
+    /// 009-T3.4a (spec F12) — `true` while in GoLive or the Perform
+    /// workspace: pattern reloads queue and apply on Stop (show-day rule).
+    pattern_reloads_frozen: bool,
+    /// 009-T3.4b — per-pattern GPU time; `None` unless the device has
+    /// `TIMESTAMP_QUERY` (then the inspector shows no chip).
+    pattern_timer: Option<crate::render::patterns::PatternTimer>,
+    /// When `pattern_timer`'s numbers last went to the registry.
+    pattern_timing_published: std::time::Instant,
     /// P1.2.2 — Treatment preset pipelines. Runs before the effect chain
     /// for Image / Video layers that carry a `LayerConfig.treatment`. v0.4
     /// ships only the identity preset; W3 grows the registry into the
@@ -532,7 +547,13 @@ struct EditingState {
     /// blackout / freeze / test-pattern frames included — or the readback
     /// ring wedges with no free slot. `rebind` after `warp_rt_view` is
     /// recreated (`resize_m5_gpu`). Ungated: the tap is not lighting-gated.
+    /// 009-T4.2: its source is `warp_rt` unless some layer is on one output
+    /// only, then `led_composite`'s target — see `led_composite`.
     canvas_tap: crate::render::canvas_tap::CanvasTapPass,
+    /// 009-T4.2 (spec D9) — `led_rt` (allocated and resized with `warp_rt`)
+    /// and which of the two the tap samples. The second composite is
+    /// recorded only while `Project::led_composite_needed()`.
+    led_composite: crate::render::led_composite::LedComposite,
     /// 007-T2.4 — one background Art-Net sender per configured universe
     /// destination. Created lazily on first send, dropped (and joined) when
     /// no universe names that destination any more.
@@ -572,6 +593,9 @@ struct EditingState {
     /// control-window redraw request that frame so the preview runs at
     /// roughly half the output's vsync rate (T-M9-03).
     control_redraw_skip: bool,
+    /// 009 Phase 5 — paces the loop to ~60 Hz while no output presents
+    /// (occluded surfaces / Freeze); see `show_day::frame_pacer`.
+    frame_pacer: crate::show_day::frame_pacer::FramePacer,
     /// Direct-manipulation editor state (selection, drag session) for the
     /// Scene tab (T-M10-01). Lives on EditingState because the Scene tab
     /// mutates `project` based on it; control_panel borrows both per frame.
@@ -866,20 +890,10 @@ impl EditingState {
         let bpm = self.clock.bpm().max(1.0);
         let beats = t_secs * bpm / 60.0;
         // Bars are 4/4 here, matching `crate::clock::bar_index`.
-        let bands = if crate::modulators::audio::is_audio_active() {
-            let b = crate::modulators::audio::current_bands_snapshot();
-            // 8 log-spaced FFT bands → the low/mid/high/level shape
-            // `rig::effects::AudioBands` exposes (energy_gradient, sparkle).
-            let mean = |s: &[f32]| s.iter().sum::<f32>() / s.len() as f32;
-            Some(crate::rig::effects::AudioBands {
-                low: mean(&b[0..3]),
-                mid: mean(&b[3..6]),
-                high: mean(&b[6..8]),
-                level: mean(&b[..]),
-            })
-        } else {
-            None
-        };
+        // 8 log-spaced FFT bands → the low/mid/high/level shape
+        // `rig::effects::AudioBands` exposes (energy_gradient, sparkle); the
+        // same fold feeds the GPU pattern uniform (009-T2.4).
+        let bands = current_audio_bands();
         let input = crate::rig::effects::EffectInput {
             t_secs,
             beat_phase: beats.fract(),
@@ -888,6 +902,36 @@ impl EditingState {
             audio: bands.as_ref(),
             // Per-fixture seeding happens inside `RigRuntime::tick`.
             seed: 0,
+            // 009-T1.2 — per-fixture positions and frame are filled in by
+            // `RigRuntime::tick`; the stage aspect is the output canvas's,
+            // since `PixelPos` is canvas UV 1:1 (spec 008).
+            positions: &[],
+            frame: crate::rig::effects::FixtureFrame::UNIT,
+            // 010-T0.1 — the per-fixture step clock. `RigRuntime::tick`
+            // overrides `dt_secs`/`prev_t_secs` per stateful fixture from
+            // its own slot (010-T0.2); the values here are the "no
+            // previous frame" case, so no edge helper fires off them.
+            // `rows` is likewise per-fixture — `RigRuntime::tick` fills it
+            // from the positions cache (010-T0.3), so the empty slice here
+            // is only what a fixture-less input would see. `wall_clock_sod`
+            // *is* filled here, by `Clock::wall_seconds_of_day`
+            // (010-T0.5): it is wall time, one value for the whole frame,
+            // and it keeps advancing while the show clock is paused.
+            dt_secs: 0.0,
+            prev_t_secs: t_secs,
+            rows: &[],
+            wall_clock_sod: self.clock.wall_seconds_of_day(),
+            stage_aspect: {
+                let (w, h) = self.project.output_resolution.unwrap_or((
+                    self.primary_output().config.width,
+                    self.primary_output().config.height,
+                ));
+                if w == 0 || h == 0 {
+                    crate::rig::effects::DEFAULT_STAGE_ASPECT
+                } else {
+                    w as f32 / h as f32
+                }
+            },
         };
 
         self.rig_runtime.set_blackout(self.output_state.blackout);
@@ -908,6 +952,65 @@ impl EditingState {
     /// is still turning: `seq` must keep advancing across a window resize
     /// (`rebind` deliberately leaves in-flight slots alone), `in_flight`
     /// must stay below `SLOTS`, and `skipped` must fall back to 0.
+    /// 009-T3.2 / T3.3 / T3.4 — once per frame, before the render: drain
+    /// the pattern worker, apply reloads (error-scoped builds, last good
+    /// kept) unless frozen, build startup pipelines, publish GPU timings.
+    fn tick_user_patterns(&mut self, is_go_live: bool) {
+        let registry = crate::render::patterns::registry::global();
+        // F12: GoLive or the Perform workspace. Derived every frame rather
+        // than toggled at each transition site, so no path into Perform
+        // (keybind, top bar, GoLive entry/exit) can miss it.
+        let frozen = is_go_live || self.ui_state.workspace == crate::ui::Workspace::Perform;
+        if frozen != self.pattern_reloads_frozen {
+            tracing::info!(
+                frozen,
+                queued = self.user_patterns.queued_len(),
+                "pattern reloads {}",
+                if frozen {
+                    "frozen (GoLive / Perform)"
+                } else {
+                    "resumed"
+                }
+            );
+            if !frozen && self.user_patterns.queued_len() > 0 {
+                self.toast_queue.push(crate::windows::toast::Toast::new(
+                    crate::windows::toast::ToastKind::Info,
+                    format!(
+                        "Applying {} pattern reload(s) queued during the show",
+                        self.user_patterns.queued_len()
+                    ),
+                ));
+            }
+            self.pattern_reloads_frozen = frozen;
+        }
+        let device = &self.renderer.gpu.device;
+        let events = self.user_patterns.poll(frozen, registry);
+        let mut notices = self.user_patterns.apply(
+            events,
+            registry,
+            Some((device, &mut self.pattern_pipelines)),
+        );
+        notices.extend(
+            self.user_patterns
+                .prebuild(registry, device, &mut self.pattern_pipelines),
+        );
+        for n in notices {
+            self.toast_queue.push(pattern_notice_toast(n));
+        }
+        if let Some(timer) = self.pattern_timer.as_mut() {
+            let fresh = timer.collect(device);
+            if !fresh.is_empty()
+                && self.pattern_timing_published.elapsed() >= std::time::Duration::from_millis(250)
+            {
+                self.pattern_timing_published = std::time::Instant::now();
+                let mut reg = registry.write().unwrap_or_else(|p| p.into_inner());
+                for (id, ms) in fresh {
+                    reg.set_gpu_ms(&id, ms);
+                }
+            }
+        }
+    }
+
     fn trace_canvas_tap(&self, tap: Option<&crate::rig::tap::CanvasTap>) {
         use std::cell::Cell;
         thread_local! {
@@ -1197,6 +1300,24 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             // the projector to change what it is showing.
             state.clock.tap(source);
             tracing::debug!(bpm = state.clock.bpm(), ?source, "tap tempo");
+            SideEffect::None
+        }
+        Command::ToggleClockPause => {
+            state.clock.toggle_pause();
+            tracing::info!(
+                target: "rmap::ux",
+                event = "clock_pause",
+                paused = state.clock.is_paused()
+            );
+            SideEffect::None
+        }
+        Command::SetClockSpeed(speed) => {
+            state.clock.set_speed(speed);
+            tracing::info!(
+                target: "rmap::ux",
+                event = "clock_speed",
+                speed = state.clock.speed()
+            );
             SideEffect::None
         }
         // P6.4.2 — explicit CueGo (MIDI / OSC). 007-T4.5c routes it through
@@ -1515,25 +1636,6 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             scale,
             offset,
         } => {
-            // Validate that the target layer + effect are still in range.
-            let layer_ok = state
-                .project
-                .layers
-                .get(target.layer_idx)
-                .map(|l| target.effect_idx < l.effects.len())
-                .unwrap_or(false);
-            if !layer_ok {
-                tracing::warn!(
-                    layer_idx = target.layer_idx,
-                    effect_idx = target.effect_idx,
-                    "MidiLearnCapture: target out of range; dropping",
-                );
-                state.toast_queue.push(crate::windows::toast::Toast::new(
-                    crate::windows::toast::ToastKind::Warn,
-                    "Couldn't bind (layer no longer exists).",
-                ));
-                return SideEffect::None;
-            }
             // `scale` and `offset` were captured at arm-time from the row's
             // range, so the CC's 0..1 sweep maps to the parameter's full
             // range — same shape `modulator_for_source(BindingSource::Midi,
@@ -1544,12 +1646,17 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
                 scale,
                 offset,
             };
-            let mutation = state.project.set_modulator_mutation(
-                target.layer_idx,
-                target.effect_idx,
-                target.field,
-                new_mod,
-            );
+            // 009-T5.4b — one builder for every `LearnTarget` variant
+            // (effect field, pattern param, strip-effect param). `None`: the
+            // target vanished (undo, delete, kind change) since arm-time.
+            let Some(mutation) = state.project.bind_param_mutation(&target, new_mod) else {
+                tracing::warn!(target = %target.describe(), "MidiLearnCapture: target gone; dropping");
+                state.toast_queue.push(crate::windows::toast::Toast::new(
+                    crate::windows::toast::ToastKind::Warn,
+                    "Couldn't bind (the parameter no longer exists).",
+                ));
+                return SideEffect::None;
+            };
             state.undo_stack.push(mutation, &mut state.project);
             state.dirty = true;
             // Channels are 0-indexed internally; operator-facing label is 1-indexed.
@@ -1560,8 +1667,7 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             tracing::info!(
                 target: "rmap::ux",
                 event = "midi_learn_captured",
-                layer_idx = target.layer_idx,
-                effect_idx = target.effect_idx,
+                target = %target.describe(),
                 channel,
                 cc,
             );
@@ -1763,6 +1869,13 @@ struct LayerState {
     /// this texture each frame, after which the layer flows through
     /// the normal effect chain + warp pipeline unchanged.
     fx_texture: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// 009-T2.4 — per-layer uniform buffer + palette texture of a
+    /// `LayerKind::Pattern` layer (spec D7: never shared between layers,
+    /// so two layers on one pattern keep their own params). Created lazily
+    /// on the layer's first rendered frame, because it binds the shared
+    /// `PatternPipelines` layout; `None` for every other kind. The pattern
+    /// renders into `fx_texture`, which a Pattern layer also allocates.
+    pattern_gpu: Option<crate::render::patterns::PatternLayerGpu>,
     /// P0.4.2 — for `LayerKind::Video` layers, the texture that the
     /// video worker's frames are uploaded into. Allocated at layer
     /// init at output size in `make_video_texture`. The per-frame
@@ -2065,6 +2178,10 @@ struct RenderGraph {
     /// P0.5.3/P2.4.3 — FX preset pipelines. All registered preset pipelines
     /// live here; per-layer output lives in `LayerState.fx_texture`.
     fx_pipelines: crate::render::fx_presets::FxPipelines,
+    /// 009-T2.4 — pattern pipeline cache (see `EditingState`).
+    pattern_pipelines: crate::render::patterns::PatternPipelines,
+    /// 009-T3.4b — see `EditingState::pattern_timer`.
+    pattern_timer: Option<crate::render::patterns::PatternTimer>,
     /// P1.2.2 — treatment pipelines (shared across all layers that carry a
     /// `LayerConfig.treatment`).
     treatment_pipeline: crate::render::treatments::TreatmentPipeline,
@@ -2073,6 +2190,8 @@ struct RenderGraph {
     /// 008-T1.6 — built here (right after the warp render target, whose
     /// view it binds) so `EditingState.canvas_tap` arrives fully formed.
     canvas_tap: crate::render::canvas_tap::CanvasTapPass,
+    /// 009-T4.2 — `led_rt`, built beside `warp_rt` (same size / format).
+    led_composite: crate::render::led_composite::LedComposite,
     layers: Vec<LayerState>,
     /// P0.4.2 — texture-upload queue for video workers and future NDI receivers.
     /// Allocated here so it outlives the individual layer states; moved into
@@ -2108,6 +2227,14 @@ fn init_render_graph(
     // P0.5.3/P2.4.3 — build all FX preset pipelines against the same surface
     // format as every other intermediate texture in the graph.
     let fx_pipelines = crate::render::fx_presets::FxPipelines::new(device, surface_format);
+    // 009-T2.4 — pattern layers render into surface-format textures too.
+    let pattern_pipelines = crate::render::patterns::PatternPipelines::new(device, surface_format);
+    // 009-T3.4b — only when the device was created with TIMESTAMP_QUERY.
+    let pattern_timer = crate::render::patterns::PatternTimer::new(device, queue);
+    crate::render::patterns::registry::global()
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .set_timing_available(pattern_timer.is_some());
     // P1.2.2 — treatment pipelines (identity for v0.4; W3 will grow the registry).
     let treatment_pipeline =
         crate::render::treatments::TreatmentPipeline::new(device, surface_format);
@@ -2120,6 +2247,10 @@ fn init_render_graph(
         (w, h),
         &warp_rt_view,
     );
+    // 009-T4.2 — `led_rt` is allocated with `warp_rt` so a layer toggled to
+    // LEDs-only mid-show never allocates; it costs a pass only while used.
+    let (led_rt, led_rt_view) = make_warp_render_target(device, w, h, surface_format);
+    let led_composite = crate::render::led_composite::LedComposite::new(led_rt, led_rt_view);
     // P0.4.2 — create the shared texture-upload queue before rebuild_layers
     // so we can hand a sender clone to each Video worker.
     let upload_queue = crate::render::texture_upload::TextureUploadQueue::new();
@@ -2145,10 +2276,13 @@ fn init_render_graph(
         edge_blend,
         overlay,
         fx_pipelines,
+        pattern_pipelines,
+        pattern_timer,
         treatment_pipeline,
         warp_rt,
         warp_rt_view,
         canvas_tap,
+        led_composite,
         layers,
         upload_queue,
         image_texture_cache,
@@ -2476,6 +2610,10 @@ fn assemble_editing_state(
     if let Some(ref p) = project_file_path {
         control_panel.project_save_path = p.display().to_string();
     }
+    // 009-T3.2 — the host that loaded the folder before the audit; start
+    // watching (creates the folder on first use).
+    let (mut user_patterns, boot_notices) = take_user_pattern_host();
+    let watch_error = user_patterns.watch().err();
 
     let mut state = EditingState {
         // Invariant: outputs is always non-empty. Length equals the number
@@ -2492,12 +2630,18 @@ fn assemble_editing_state(
         compositor: graph.compositor,
         gamma: graph.gamma,
         fx_pipelines: graph.fx_pipelines,
+        pattern_pipelines: graph.pattern_pipelines,
+        user_patterns,
+        pattern_reloads_frozen: false,
+        pattern_timer: graph.pattern_timer,
+        pattern_timing_published: std::time::Instant::now(),
         treatment_pipeline: graph.treatment_pipeline,
         edge_blend: graph.edge_blend,
         overlay: graph.overlay,
         warp_rt: graph.warp_rt,
         warp_rt_view: graph.warp_rt_view,
         canvas_tap: graph.canvas_tap,
+        led_composite: graph.led_composite,
         control_panel,
         ui_state: crate::ui::UiState::default(),
         clock: Clock::new(),
@@ -2536,6 +2680,7 @@ fn assemble_editing_state(
         crossfade: None,
         scene_texture_id: None,
         control_redraw_skip: false,
+        frame_pacer: crate::show_day::frame_pacer::FramePacer::new(),
         scene_editor: crate::windows::scene_editor::SceneEditorState::default(),
         undo_stack: crate::project::undo::UndoStack::new(),
         modifiers: ModifiersState::empty(),
@@ -2609,7 +2754,109 @@ fn assemble_editing_state(
     // empty-project case (Show state, correctly) is pinned by a test.
     state.scene_editor.selected = initial_selection(state.project.layers.len());
 
+    // 009-T3.2 — startup problems in the patterns folder (a broken file, a
+    // shadowed built-in id) are toasts; plain "loaded" lines only log.
+    for n in boot_notices {
+        if n.level != crate::render::patterns::user::NoticeLevel::Info {
+            state.toast_queue.push(pattern_notice_toast(n));
+        }
+    }
+    if let Some(e) = watch_error {
+        tracing::warn!(error = %e, "patterns folder not watched; user patterns will not hot-reload");
+        state.toast_queue.push(crate::windows::toast::Toast::new(
+            crate::windows::toast::ToastKind::Warn,
+            format!(
+                "Patterns folder not watched ({e}) \u{2014} user patterns will not hot-reload."
+            ),
+        ));
+    }
+
     state
+}
+
+/// 009-T3.6 — `open <path>` (macOS: the default app for `.wgsl`, usually
+/// the operator's editor). Failure is a toast, never a panic.
+fn open_in_default_app(toasts: &mut crate::windows::toast::ToastQueue, path: &std::path::Path) {
+    match std::process::Command::new("open").arg(path).spawn() {
+        Ok(_) => toasts.push(crate::windows::toast::Toast::new(
+            crate::windows::toast::ToastKind::Info,
+            format!(
+                "Opened {} \u{2014} save it and rmap reloads the pattern",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("the pattern file")
+            ),
+        )),
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "open failed");
+            toasts.push(crate::windows::toast::Toast::new(
+                crate::windows::toast::ToastKind::Warn,
+                format!(
+                    "Could not open {} ({e}); it is in the patterns folder",
+                    path.display()
+                ),
+            ));
+        }
+    }
+}
+
+/// 009-T3.2 — the user-pattern host between "load the folder" (before the
+/// first project audit, so user pattern ids are known to it) and "start
+/// watching" (`assemble_editing_state`).
+static USER_PATTERN_BOOT: std::sync::Mutex<
+    Option<(
+        crate::render::patterns::user::UserPatternHost,
+        Vec<crate::render::patterns::user::Notice>,
+    )>,
+> = std::sync::Mutex::new(None);
+
+fn boot_user_pattern_host() -> (
+    crate::render::patterns::user::UserPatternHost,
+    Vec<crate::render::patterns::user::Notice>,
+) {
+    use crate::render::patterns::user;
+    let dir = user::default_dir().unwrap_or_else(|| std::env::temp_dir().join("rmap-patterns"));
+    let mut host = user::UserPatternHost::new(dir);
+    let notices = host.load_all(crate::render::patterns::registry::global());
+    tracing::info!(
+        dir = %host.dir().display(),
+        problems = notices.iter().filter(|n| n.level != user::NoticeLevel::Info).count(),
+        loaded = notices.iter().filter(|n| n.level == user::NoticeLevel::Info).count(),
+        "user patterns folder loaded"
+    );
+    (host, notices)
+}
+
+/// Load the patterns folder into the registry once (idempotent). Called
+/// before every project audit.
+fn ensure_user_patterns_loaded() {
+    let mut g = USER_PATTERN_BOOT.lock().unwrap_or_else(|p| p.into_inner());
+    if g.is_none() {
+        *g = Some(boot_user_pattern_host());
+    }
+}
+
+/// The loaded host (loading it now if no audit ran first).
+fn take_user_pattern_host() -> (
+    crate::render::patterns::user::UserPatternHost,
+    Vec<crate::render::patterns::user::Notice>,
+) {
+    let taken = USER_PATTERN_BOOT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    taken.unwrap_or_else(boot_user_pattern_host)
+}
+
+fn pattern_notice_toast(n: crate::render::patterns::user::Notice) -> crate::windows::toast::Toast {
+    use crate::render::patterns::user::NoticeLevel;
+    use crate::windows::toast::{Toast, ToastKind};
+    let kind = match n.level {
+        NoticeLevel::Info => ToastKind::Info,
+        NoticeLevel::Warn => ToastKind::Warn,
+        NoticeLevel::Error => ToastKind::Error,
+    };
+    Toast::new(kind, n.msg)
 }
 
 /// 007-T4.5g — what a freshly assembled `EditingState` should have
@@ -2779,6 +3026,9 @@ fn apply_launch_command(
     // route to Failed; Info / Warn become toasts on the new
     // EditingState below.
     let audit_findings = {
+        // 009-T3.2 — user patterns must be registered before the audit
+        // decides which Pattern layers are missing.
+        ensure_user_patterns_loaded();
         let live_monitors = crate::monitors::list(event_loop);
         let env = crate::project::audit::AuditEnv {
             monitor_count: live_monitors.len() as u32,
@@ -3040,7 +3290,15 @@ fn rebuild_layers(
 
         // P0.5.3 — FxLayer branch: allocate fx_texture; no raster worker
         // or file watcher needed.
-        if let schema::LayerKind::FxLayer { .. } = &lc.kind {
+        // 009-T2.4 — Pattern layers take the same branch (output-sized
+        // procedural texture, same effect / warp / composite path) and it
+        // runs for every Pattern layer, known `pattern_id` or not (spec
+        // F15): the frame loop zips `project.layers` with these states, so
+        // skipping one would shift every later layer onto the wrong state.
+        if matches!(
+            lc.kind,
+            schema::LayerKind::FxLayer { .. } | schema::LayerKind::Pattern { .. }
+        ) {
             let effect_pipeline =
                 EffectPipeline::new(device, width.max(1), height.max(1), surface_format);
             let (intermediate_texture, intermediate_view) =
@@ -3096,6 +3354,7 @@ fn rebuild_layers(
                 _warp_texture: warp_texture,
                 warp_view,
                 fx_texture: Some((fx_texture, fx_view)),
+                pattern_gpu: None,
                 // P0.4.2 — not a video layer.
                 video_texture: None,
                 video_control: None,
@@ -3178,7 +3437,9 @@ fn rebuild_layers(
                     "video worker spawned (P0.4.2b; AVFoundation decoder)",
                 );
             }
-            schema::LayerKind::FxLayer { .. } | schema::LayerKind::Ndi { .. } => {
+            schema::LayerKind::FxLayer { .. }
+            | schema::LayerKind::Ndi { .. }
+            | schema::LayerKind::Pattern { .. } => {
                 // Unreachable: handled above before the asset_path guard.
                 // Kept for exhaustiveness.
             }
@@ -3259,6 +3520,7 @@ fn rebuild_layers(
             _warp_texture: warp_texture,
             warp_view,
             fx_texture: None,
+            pattern_gpu: None,
             // P0.4.2 — populated above for Video layers; None for all others.
             video_texture,
             video_control,
@@ -3341,9 +3603,16 @@ fn resize_m5_gpu(state: &mut EditingState) {
     // replacement. Only the bind group and the recorded source size change —
     // the tap texture and any in-flight readback slots survive, so `seq` keeps
     // advancing straight through a resize.
-    state
-        .canvas_tap
-        .rebind(&state.renderer.gpu.device, (w, h), &state.warp_rt_view);
+    // 009-T4.2 — `led_rt` is replaced alongside, and the rebind goes to
+    // whichever of the two the tap currently samples.
+    let (led_tex, led_view) = make_warp_render_target(device, w, h, fmt);
+    state.led_composite.resize(
+        device,
+        led_tex,
+        led_view,
+        &mut state.canvas_tap,
+        &state.warp_rt_view,
+    );
     for (i, layer) in state.layers.iter_mut().enumerate() {
         if i >= state.project.layers.len() {
             break;
@@ -3511,7 +3780,11 @@ fn acquire_frame(
     output: &OutputWindow,
 ) -> std::result::Result<Option<wgpu::SurfaceTexture>, RenderError> {
     match output.surface.get_current_texture() {
-        wgpu::CurrentSurfaceTexture::Success(f) => Ok(Some(f)),
+        wgpu::CurrentSurfaceTexture::Success(f) => {
+            // 009 Phase 5 — feeds `show_day::frame_pacer`.
+            output.acquired.set(true);
+            Ok(Some(f))
+        }
         wgpu::CurrentSurfaceTexture::Suboptimal(_) => Err(RenderError::SurfaceSuboptimal),
         wgpu::CurrentSurfaceTexture::Timeout => {
             tracing::warn!("surface acquire timed out; dropping frame");
@@ -3792,6 +4065,93 @@ fn render_m5_passes_5_6(
     Ok(())
 }
 
+/// 009-T2.4 — the live audio fold, `None` while no audio provider runs.
+/// Shared by `tick_rig` (CPU strip effects) and the Pattern-layer uniform.
+fn current_audio_bands() -> Option<crate::rig::effects::AudioBands> {
+    if crate::modulators::audio::is_audio_active() {
+        // 010-T0.4: the full feature fold. `low`/`mid`/`high`/`level` are
+        // still the smoothed 009-T2.4 fold (pinned by
+        // `from_features_folds_exactly_like_from_fft_bands`), so the GPU
+        // uniform below and every existing effect are unchanged; the onset /
+        // flux / kick fields ride along for the booth family.
+        Some(crate::rig::effects::AudioBands::from_features(
+            &crate::modulators::audio::current_features_snapshot(),
+        ))
+    } else {
+        None
+    }
+}
+
+/// 009-T2.4 — the Pattern-layer fields `render_pattern_layer` reads.
+struct PatternLayerRef<'a> {
+    pattern_id: &'a str,
+    params: &'a crate::modulators::ModParams,
+    seed: u64,
+    palette: &'a str,
+}
+
+/// 009-T2.4 — record one Pattern layer's pattern pass into its
+/// `fx_texture` (passed as split field borrows of `LayerState`) and
+/// return that view, or `None` (layer skipped, renders
+/// transparent) when the id is not in the registry or the layer has no
+/// texture. Builds the id's pipeline on first use and the layer's own
+/// uniform + palette state lazily; the palette texture is re-uploaded only
+/// when the resolved palette id changes (a crossfade snap, spec F3).
+///
+/// Resize needs no rebind here: the bind group holds only the layer's
+/// uniform + palette, and the resolution is read off `fx_texture` (which
+/// `resize_m5_gpu` recreates) every frame.
+#[allow(clippy::too_many_arguments)]
+fn render_pattern_layer<'l>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    pipelines: &mut crate::render::patterns::PatternPipelines,
+    fx_texture: Option<&'l (wgpu::Texture, wgpu::TextureView)>,
+    pattern_gpu: &mut Option<crate::render::patterns::PatternLayerGpu>,
+    layer: PatternLayerRef<'_>,
+    frame: crate::render::patterns::PatternFrame,
+    timer: Option<&mut crate::render::patterns::PatternTimer>,
+) -> Option<&'l wgpu::TextureView> {
+    let registry = crate::render::patterns::registry::read_global();
+    let entry = registry.find(layer.pattern_id)?;
+    let (tex, view) = fx_texture?;
+    // Error-scoped; a failure keeps the last good pipeline (T3.3). User
+    // patterns are normally built by `tick_user_patterns` before this.
+    if let Err(e) = pipelines.ensure(device, entry) {
+        if e.fresh_failure {
+            tracing::warn!(pattern = layer.pattern_id, error = %e.msg, "pattern pipeline failed; last good kept");
+        }
+    }
+    let palette_id =
+        crate::render::patterns::resolve_palette(layer.palette, entry.def.palette.as_deref());
+    let lg = pattern_gpu.get_or_insert_with(|| {
+        crate::render::patterns::PatternLayerGpu::new(device, queue, pipelines, palette_id)
+    });
+    let values = crate::render::patterns::PatternUniformValues {
+        frame,
+        resolution: [tex.width(), tex.height()],
+        seed: layer.seed,
+        // 009-T5.4a — Modulator params resolved at this frame's musical
+        // time, straight into the uniform's 16 slots.
+        params: entry
+            .def
+            .param_array_mod(layer.params, frame.time, frame.bpm),
+    };
+    let timestamps = timer.and_then(|t| t.pass_writes(layer.pattern_id));
+    lg.render_timed(
+        queue,
+        encoder,
+        pipelines,
+        layer.pattern_id,
+        palette_id,
+        view,
+        &values,
+        timestamps,
+    )
+    .then_some(view)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_m5_pipeline(
     renderer: &Renderer,
@@ -3811,6 +4171,9 @@ fn render_m5_pipeline(
     // comes from `ToneParams::master_of(project)`, computed inside so the
     // call site stays a plain `&mut state.canvas_tap`.
     canvas_tap: &mut crate::render::canvas_tap::CanvasTapPass,
+    // 009-T4.2 — `led_rt` + the tap-source switch. Written (and the tap
+    // pointed at it) only while `project.led_composite_needed()`.
+    led_composite: &mut crate::render::led_composite::LedComposite,
     color: &ColorPipeline,
     blur: &BlurPipeline,
     transform: &TransformPipeline,
@@ -3821,6 +4184,8 @@ fn render_m5_pipeline(
     _surface_format: wgpu::TextureFormat,
     clock: &Clock,
     fx_pipelines: &crate::render::fx_presets::FxPipelines,
+    pattern_pipelines: &mut crate::render::patterns::PatternPipelines,
+    mut pattern_timer: Option<&mut crate::render::patterns::PatternTimer>,
     treatment_pipeline: &crate::render::treatments::TreatmentPipeline,
     image_texture_cache: &crate::image_layer::ImageTextureCache,
     ab_compare: bool,
@@ -3838,6 +4203,16 @@ fn render_m5_pipeline(
 
         let mut composite_inputs: Vec<(&wgpu::TextureView, schema::BlendMode, f32, &wgpu::Buffer)> =
             Vec::with_capacity(project.layers.len());
+        // 009-T4.2 (spec D9) — the LED subset, filled only when some layer
+        // is on one output only; otherwise the tap samples `warp_rt` and
+        // this stays empty (no allocation: `Vec::new` does not allocate).
+        let led_split = project.led_composite_needed();
+        let mut led_inputs: Vec<(&wgpu::TextureView, schema::BlendMode, f32, &wgpu::Buffer)> =
+            if led_split {
+                Vec::with_capacity(project.layers.len())
+            } else {
+                Vec::new()
+            };
 
         if project.layers.len() != layers.len() {
             tracing::warn!(
@@ -3845,6 +4220,19 @@ fn render_m5_pipeline(
                 gpu_layers = layers.len(),
                 "project.layers and GPU LayerState count differ; rebuild layers (render uses zipped pairs only)",
             );
+        }
+
+        // 009-T2.4 — show-clock inputs every Pattern layer shares this
+        // frame: time and BPM from the same `Clock` the FX presets and
+        // `tick_rig` read, audio from the one shared fold.
+        let pattern_frame = crate::render::patterns::PatternFrame::new(
+            clock.elapsed().as_secs_f32(),
+            clock.bpm(),
+            current_audio_bands().map(crate::rig::effects::AudioBands::to_array),
+        );
+        // 009-T3.4b — claim a timestamp slot for this frame's pattern passes.
+        if let Some(t) = pattern_timer.as_deref_mut() {
+            t.begin_frame();
         }
 
         // T3.0b: per-layer pipeline. Each enabled layer
@@ -3863,6 +4251,11 @@ fn render_m5_pipeline(
             }
             // V31.6.1: solo'd layer renders even if muted; non-solo'd layers hide when any solo is active.
             if !project.layer_is_visible(idx) {
+                continue;
+            }
+            // 009-T4.2 — a layer on neither output reaches nothing; skip its
+            // passes like a muted layer's.
+            if cfg.outputs.none() {
                 continue;
             }
 
@@ -3926,6 +4319,34 @@ fn render_m5_pipeline(
                     // a warning. Skip rendering this layer.
                     None
                 }
+            } else if let schema::LayerKind::Pattern {
+                pattern_id,
+                params,
+                seed,
+                palette,
+                ..
+            } = &cfg.kind
+            {
+                // 009-T2.4 — Pattern: one pattern pass into fx_texture with
+                // this layer's own uniform + palette, then the FxLayer path
+                // below. Unknown `pattern_id` → nothing rendered → the layer
+                // is skipped (transparent) but keeps its LayerState slot.
+                render_pattern_layer(
+                    &renderer.gpu.device,
+                    &renderer.gpu.queue,
+                    &mut encoder,
+                    pattern_pipelines,
+                    ls.fx_texture.as_ref(),
+                    &mut ls.pattern_gpu,
+                    PatternLayerRef {
+                        pattern_id,
+                        params,
+                        seed: *seed,
+                        palette,
+                    },
+                    pattern_frame,
+                    pattern_timer.as_deref_mut(),
+                )
             } else {
                 None
             };
@@ -3936,9 +4357,12 @@ fn render_m5_pipeline(
             let tex_view: &wgpu::TextureView = match fx_tex_view {
                 Some(v) => v,
                 None => {
-                    if matches!(cfg.kind, schema::LayerKind::FxLayer { .. }) {
-                        // FxLayer with unknown preset or missing fx_texture —
-                        // skip rather than rendering a blank quad.
+                    if matches!(
+                        cfg.kind,
+                        schema::LayerKind::FxLayer { .. } | schema::LayerKind::Pattern { .. }
+                    ) {
+                        // FxLayer / Pattern with unknown id or missing
+                        // fx_texture — skip rather than rendering a blank quad.
                         continue;
                     }
                     // P0.4.2 — Video: bind video_texture as the source view.
@@ -3972,9 +4396,10 @@ fn render_m5_pipeline(
                 // P0.1.2 placeholder — Ndi defaults to Stretch until W6
                 // wires its source-aware fit. FxLayer: Stretch;
                 // output-sized texture maps 1:1.
-                schema::LayerKind::FxLayer { .. } | schema::LayerKind::Ndi { .. } => {
-                    (0u32, [0.5f32, 0.5])
-                }
+                // 009-T2.4 — Pattern: output-sized like FxLayer, 1:1.
+                schema::LayerKind::FxLayer { .. }
+                | schema::LayerKind::Ndi { .. }
+                | schema::LayerKind::Pattern { .. } => (0u32, [0.5f32, 0.5]),
                 // P1.2.4 — Video honours its own fit + focal, parity
                 // with Image.
                 schema::LayerKind::Image { fit, focal, .. }
@@ -4140,12 +4565,18 @@ fn render_m5_pipeline(
                 &cfg.warp,
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
             );
-            composite_inputs.push((
+            let input = (
                 &ls.warp_view,
                 cfg.blend_mode,
                 cfg.opacity,
                 &ls.compositor_uniform,
-            ));
+            );
+            if cfg.outputs.projector {
+                composite_inputs.push(input);
+            }
+            if led_split && cfg.outputs.leds {
+                led_inputs.push(input);
+            }
         }
 
         let c = project.background_color;
@@ -4166,6 +4597,23 @@ fn render_m5_pipeline(
             warp_rt_view,
             &composite_inputs,
         );
+        // 009-T4.2 (spec D9 / F11) — the LED composite: the same compositor
+        // over the `leds` subset into `led_rt`, on this encoder and before
+        // the tap records (and before the submit the pattern timestamps
+        // resolve after). A layer in both lists writes its compositor
+        // uniform twice with the same bytes, so sharing it is safe. The tap
+        // is re-pointed only when the split starts or ends.
+        if led_split {
+            compositor.composite(
+                &renderer.gpu.device,
+                &renderer.gpu.queue,
+                &mut encoder,
+                bg,
+                led_composite.view(),
+                &led_inputs,
+            );
+        }
+        led_composite.select_tap_source(&renderer.gpu.device, led_split, canvas_tap, warp_rt_view);
 
         // 008-T1.6 — pass 4b, the canvas tap: a 192×108 box-filtered,
         // master-tone-mapped downsample of the canvas the compositor just
@@ -4182,6 +4630,10 @@ fn render_m5_pipeline(
 
         // Submit passes 1-4. The warp_rt is now ready for gamma sampling.
         renderer.gpu.queue.submit(std::iter::once(encoder.finish()));
+        // 009-T3.4b — resolve the pattern timestamps in their own submit.
+        if let Some(t) = pattern_timer {
+            t.end_frame(&renderer.gpu.device, &renderer.gpu.queue);
+        }
 
         // --- Passes 5-6: gamma + edge-blend + overlay + present — once per output ---
         // P0.7.2: each output gets its own encoder (its own surface texture).
@@ -4517,6 +4969,10 @@ fn apply_output_window_key_action(
             let _ = apply_command(state, Command::TapTempo(crate::clock::TapSource::Keyboard));
             true
         }
+        KeyAction::ToggleClockPause => {
+            let _ = apply_command(state, Command::ToggleClockPause);
+            true
+        }
         KeyAction::FireCue(n) => {
             match crate::ui::cues::fire_index_for_key(n, state.project.cues.len()) {
                 Some(idx) => {
@@ -4697,6 +5153,9 @@ fn handle_editing_window_event(
                 let device = &state.renderer.gpu.device;
                 let queue = &state.renderer.gpu.queue;
                 let mut panel_action = ControlPanelAction::None;
+                // Live display list, once per frame: names for every
+                // monitor readout, UUIDs for the Output inspector's picker.
+                let live_monitors = crate::monitors::list(event_loop);
                 let inputs = ControlPanelInputs {
                     scene_texture: state.scene_texture_id,
                     output_size: (
@@ -4754,10 +5213,8 @@ fn handle_editing_window_event(
                     // 003-T4.11: human-readable monitor names for Advanced > Project.
                     // crate::monitors::list() resolves NSScreen::localizedName on macOS
                     // so we get "BenQ TH685" instead of winit's "Monitor #41052" placeholders.
-                    monitor_names: crate::monitors::list(event_loop)
-                        .into_iter()
-                        .map(|m| m.name)
-                        .collect(),
+                    monitor_names: live_monitors.iter().map(|m| m.name.clone()).collect(),
+                    monitor_uuids: live_monitors.into_iter().map(|m| m.uuid).collect(),
                     // V31.7.2: live BPM telemetry for the toolbar BPM HUD badge.
                     bpm_telemetry: state.clock.telemetry(),
                     // V31.7.3: pending-quantize cue index for the cue strip
@@ -5172,6 +5629,41 @@ fn handle_editing_window_event(
                         tracing::info!(target: "rmap::ux", event = "workspace_changed", to = ?w);
                         state.ui_state.workspace = w;
                     }
+                    // 009-T3.6 — template into the patterns folder, then the
+                    // default editor. The watcher picks the file up (or, if
+                    // the folder is not watched, it is fed in directly).
+                    ControlPanelAction::NewPatternFile => {
+                        let written = {
+                            let reg = crate::render::patterns::registry::read_global();
+                            crate::render::patterns::user::write_new_pattern(
+                                state.user_patterns.dir(),
+                                &reg,
+                            )
+                        };
+                        match written {
+                            Ok(path) => {
+                                tracing::info!(target: "rmap::ux", event = "new_pattern_file", path = %path.display());
+                                if !state.user_patterns.is_watching() {
+                                    if let Some(ev) =
+                                        crate::render::patterns::user::load_file(&path)
+                                    {
+                                        state.user_patterns.feed(ev);
+                                    }
+                                }
+                                open_in_default_app(&mut state.toast_queue, &path);
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "new pattern file failed");
+                                state.toast_queue.push(crate::windows::toast::Toast::new(
+                                    crate::windows::toast::ToastKind::Error,
+                                    format!("Could not create a pattern file: {e}"),
+                                ));
+                            }
+                        }
+                    }
+                    ControlPanelAction::OpenPatternFile(path) => {
+                        open_in_default_app(&mut state.toast_queue, &path);
+                    }
                     ControlPanelAction::SetNextCue(idx) => {
                         tracing::debug!(?idx, "next cue armed");
                         // 007-T4.5c — one pointer; `transport.armed_cue`
@@ -5184,6 +5676,58 @@ fn handle_editing_window_event(
                     }
                     ControlPanelAction::ZoomStage(factor) => {
                         state.ui_state.zoom_stage(factor);
+                    }
+                    // Output inspector display picker. The project-side
+                    // re-bind (`Mutation::SetOutputTargetMonitor`) has
+                    // already been drained through the undo stack above;
+                    // this moves the actual window. Re-enumerate the live
+                    // list here rather than trusting the index blindly: a
+                    // display unplugged between the click and this frame
+                    // must not move the window to whatever now sits at
+                    // that index.
+                    ControlPanelAction::MoveOutputToMonitor { output, monitor } => {
+                        let handle = event_loop.available_monitors().nth(monitor);
+                        match (state.outputs.get_mut(output), handle) {
+                            (Some(out), Some(mh)) => match out.move_to_monitor(mh) {
+                                Ok(()) => {
+                                    tracing::info!(
+                                        target: "rmap::ux",
+                                        event = "output_moved",
+                                        output,
+                                        monitor,
+                                        "output window moved to monitor"
+                                    );
+                                    // The window's frame changed; the
+                                    // `Resized` event that follows reconfigures
+                                    // the surface, so no GPU work here.
+                                    out.window.request_redraw();
+                                }
+                                Err(e) => {
+                                    tracing::error!(?e, output, monitor, "move_to_monitor failed");
+                                    state.toast_queue.push(crate::windows::toast::Toast::new(
+                                        crate::windows::toast::ToastKind::Error,
+                                        "Couldn't move the output window. Try again.",
+                                    ));
+                                }
+                            },
+                            (None, _) => {
+                                tracing::warn!(
+                                    output,
+                                    "MoveOutputToMonitor: no such output window"
+                                );
+                            }
+                            (_, None) => {
+                                tracing::warn!(
+                                    monitor,
+                                    available = event_loop.available_monitors().count(),
+                                    "MoveOutputToMonitor: monitor index no longer live"
+                                );
+                                state.toast_queue.push(crate::windows::toast::Toast::new(
+                                    crate::windows::toast::ToastKind::Error,
+                                    "That display is no longer connected.",
+                                ));
+                            }
+                        }
                     }
                     ControlPanelAction::FireNextCue => {
                         // 007-T1.6 — fires `ui_state.next_cue` through the
@@ -5348,12 +5892,12 @@ fn handle_editing_window_event(
                     }
                 }
 
-                let delta_s = {
-                    // Use a reasonable per-frame delta; the exact value isn't
-                    // critical for the transport (crossfade precision uses
-                    // started_at.elapsed() in the render path).
-                    1.0_f32 / 60.0
-                };
+                // 009-T5.1 — the transport advances in musical time from
+                // the same `Clock` everything else reads (was a hardcoded
+                // 1/60): pause holds follow chains and quantise windows, speed
+                // scales them. Crossfade *progress* stays wall time
+                // (`started_at.elapsed()` in the render path).
+                let delta_s = state.clock.musical_delta();
                 let bpm = state.clock.bpm();
                 let cues = state.project.cues.clone();
                 if let Some(auto_fire_idx) = state.transport.tick(delta_s, bpm, &cues) {
@@ -5472,7 +6016,9 @@ fn handle_editing_window_event(
                             // through the texture-upload queue (W3.1) once
                             // P0.4.2 lands; no file-watcher hot-reload path.
                         }
-                        schema::LayerKind::FxLayer { .. } | schema::LayerKind::Ndi { .. } => {
+                        schema::LayerKind::FxLayer { .. }
+                        | schema::LayerKind::Ndi { .. }
+                        | schema::LayerKind::Pattern { .. } => {
                             // Unreachable: filtered by the asset_path guard
                             // above. Kept for exhaustiveness.
                         }
@@ -5538,7 +6084,22 @@ fn handle_editing_window_event(
             // Output 0 only: this arm runs once per output window and the
             // rig is global, not per-projector.
             if output_idx == 0 {
+                // 009 Phase 5 — a fresh "did anything present" sample per
+                // frame for the frame pacer (read after the render below).
+                for o in &state.outputs {
+                    o.acquired.set(false);
+                }
                 state.tick_rig();
+                // 009-T3.2/T3.3/T3.4 — user pattern reloads (between frames).
+                state.tick_user_patterns(is_go_live);
+                // 009-T3.0 — uncaptured GPU errors (logged by the handler
+                // installed at device creation) surface as toasts here.
+                for msg in crate::render::gpu_errors::drain() {
+                    state.toast_queue.push(crate::windows::toast::Toast::new(
+                        crate::windows::toast::ToastKind::Error,
+                        format!("GPU error (frame continued): {msg}"),
+                    ));
+                }
             }
 
             // Render-order priority per spec §3.6 / T-M2-09:
@@ -5696,6 +6257,7 @@ fn handle_editing_window_event(
                     overlay_enabled,
                     &state.warp_rt_view,
                     &mut state.canvas_tap,
+                    &mut state.led_composite,
                     &state.color_pipeline,
                     &state.blur_pipeline,
                     &state.transform_pipeline,
@@ -5706,6 +6268,8 @@ fn handle_editing_window_event(
                     surface_format,
                     &state.clock,
                     &state.fx_pipelines,
+                    &mut state.pattern_pipelines,
+                    state.pattern_timer.as_mut(),
                     &state.treatment_pipeline,
                     &state.image_texture_cache,
                     // T1.9 — ab_compare bypasses the effect chain when true.
@@ -5744,6 +6308,27 @@ fn handle_editing_window_event(
                 }
                 Err(e) => {
                     tracing::error!(?e, "render error");
+                }
+            }
+            // 009 Phase 5 — nothing presented (every surface occluded, or
+            // Freeze) → `about_to_wait` paces the next redraw to ~60 Hz
+            // instead of spinning; see `show_day::frame_pacer`.
+            if output_idx == 0 {
+                let presented_any = state.outputs.iter().any(|o| o.acquired.get());
+                if let Some(entered) = state
+                    .frame_pacer
+                    .frame_rendered(std::time::Instant::now(), presented_any)
+                {
+                    tracing::info!(
+                        target: "rmap::show_day",
+                        idle_paced = entered,
+                        "frame pacing: {}",
+                        if entered {
+                            "no output presented (occluded / frozen) — pacing to 60 Hz, LEDs keep running"
+                        } else {
+                            "an output presents again — back to vsync"
+                        }
+                    );
                 }
             }
 
@@ -5857,6 +6442,7 @@ impl ApplicationHandler for App {
         let live_monitors = crate::monitors::list(event_loop);
 
         let audit_findings = {
+            ensure_user_patterns_loaded();
             let env = crate::project::audit::AuditEnv {
                 monitor_count: live_monitors.len() as u32,
                 live_monitor_uuids: live_monitors.iter().map(|m| m.uuid.clone()).collect(),
@@ -6634,10 +7220,18 @@ impl ApplicationHandler for App {
         }
 
         if let Some(state) = self.state.editing_mut() {
-            // P0.7.2: request redraws for all active output windows so each
-            // surface presents a new frame every vsync tick.
-            for output in &state.outputs {
-                output.window.request_redraw();
+            // 009 Phase 5 — when the last frame presented nothing, vsync no
+            // longer throttles the loop: wait until the idle interval is up
+            // instead of requesting a redraw every tick.
+            let paced = state.frame_pacer.next_redraw(std::time::Instant::now());
+            if let Some(due) = paced {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(due));
+            } else {
+                // P0.7.2: request redraws for all active output windows so
+                // each surface presents a new frame every vsync tick.
+                for output in &state.outputs {
+                    output.window.request_redraw();
+                }
             }
             // T-M9-03: throttle the control window to ~30 fps.
             // Output stays at vsync (~60 fps); preview at half rate keeps
@@ -7822,5 +8416,304 @@ mod tests {
             let unmatched = calibration_find_unmatched(&[], &[ot]);
             assert!(unmatched.is_empty(), "no surfaces = no unmatched");
         }
+    }
+}
+
+/// 009-T2.4 — Pattern layers through the real `rebuild_layers` and the
+/// real per-frame Pattern arm helper, on a headless device.
+#[cfg(all(test, feature = "gpu-tests"))]
+mod pattern_layer_gpu_tests {
+    use super::*;
+
+    fn device() -> (wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))
+        .expect("no wgpu adapter for gpu-tests");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("app pattern test device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+        }))
+        .expect("request_device");
+        crate::render::gpu_errors::install(&device);
+        (device, queue)
+    }
+
+    /// Spec F15: an unknown `pattern_id` still gets a `LayerState` (so the
+    /// zip in `render_m5_pipeline` keeps every later layer on its own
+    /// state) and renders nothing (transparent: the layer is skipped),
+    /// while a known one renders into its own texture.
+    #[test]
+    fn unknown_pattern_keeps_its_slot_and_renders_transparent() {
+        let (device, queue) = device();
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut project = Project::default();
+        project.layers.clear();
+        for (i, id) in ["not_installed", "amber_swirl", "amber_swirl"]
+            .iter()
+            .enumerate()
+        {
+            project.layers.push(schema::layer_from_pattern(
+                format!("p{i}"),
+                *id,
+                Default::default(),
+                i as u64,
+                "",
+            ));
+        }
+        let upload_queue = crate::render::texture_upload::TextureUploadQueue::new();
+        let cache = crate::image_layer::ImageTextureCache::new();
+        let mut layers = rebuild_layers(
+            &device,
+            &queue,
+            &project,
+            None,
+            64,
+            36,
+            fmt,
+            &upload_queue,
+            &cache,
+        )
+        .expect("rebuild_layers");
+        assert_eq!(
+            layers.len(),
+            project.layers.len(),
+            "one LayerState per layer"
+        );
+
+        let mut pipelines = crate::render::patterns::PatternPipelines::new(&device, fmt);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let frame = crate::render::patterns::PatternFrame::new(1.0, 120.0, None);
+        let rendered: Vec<bool> = project
+            .layers
+            .iter()
+            .zip(layers.iter_mut())
+            .map(|(cfg, ls)| {
+                let schema::LayerKind::Pattern {
+                    pattern_id,
+                    params,
+                    seed,
+                    palette,
+                    ..
+                } = &cfg.kind
+                else {
+                    unreachable!()
+                };
+                render_pattern_layer(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    &mut pipelines,
+                    ls.fx_texture.as_ref(),
+                    &mut ls.pattern_gpu,
+                    PatternLayerRef {
+                        pattern_id,
+                        params,
+                        seed: *seed,
+                        palette,
+                    },
+                    frame,
+                    None,
+                )
+                .is_some()
+            })
+            .collect();
+        queue.submit(Some(encoder.finish()));
+        assert_eq!(rendered, [false, true, true]);
+        assert!(
+            layers[0].pattern_gpu.is_none(),
+            "unknown id allocates nothing"
+        );
+        assert!(layers[1].pattern_gpu.is_some() && layers[2].pattern_gpu.is_some());
+        assert_eq!(pipelines.len(), 1, "one pipeline shared by both layers");
+        assert_eq!(
+            layers[1].pattern_gpu.as_ref().unwrap().palette_id(),
+            "amber"
+        );
+    }
+}
+
+/// 009-T4.2 (spec D9) — the LED composite through the real
+/// `init_render_graph` + `render_m5_pipeline` on a headless device (no
+/// output windows, so passes 5–6 do not run): with every layer on both
+/// outputs the frame records exactly the passes it did before (no LED
+/// composite, the tap stays on `warp_rt`); with an LED-only layer the tap
+/// reads `led_rt`, whose bytes differ from the projector frame.
+#[cfg(all(test, feature = "gpu-tests"))]
+mod led_composite_gpu_tests {
+    use super::*;
+    use crate::project::schema::LayerOutputs;
+    use crate::render::led_composite::TapSource;
+
+    struct Harness {
+        renderer: Renderer,
+        graph: RenderGraph,
+        color: ColorPipeline,
+        blur: BlurPipeline,
+        transform: TransformPipeline,
+        tint: TintPipeline,
+        feedback: FeedbackPipeline,
+        light_trail: LightTrailPipeline,
+        external: ExternalRegistry,
+        clock: Clock,
+    }
+
+    const FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+    fn static_pattern(id: &str, palette: &str, arms: f32) -> schema::LayerConfig {
+        let params = crate::modulators::statics([("speed", 0.0), ("arms", arms)]);
+        schema::layer_from_pattern(id, "amber_swirl", params, 1, palette)
+    }
+
+    fn harness(project: &Project) -> Harness {
+        let gpu = GpuContext::new().expect("no wgpu adapter for gpu-tests");
+        let renderer = Renderer::new(gpu, FMT).expect("renderer");
+        let graph = init_render_graph(&renderer, project, None, (256, 144), FMT).expect("graph");
+        let d = &renderer.gpu.device;
+        Harness {
+            color: ColorPipeline::new(d, FMT),
+            blur: BlurPipeline::new(d, FMT),
+            transform: TransformPipeline::new(d, FMT),
+            tint: TintPipeline::new(d, FMT),
+            feedback: FeedbackPipeline::new(d, FMT),
+            light_trail: LightTrailPipeline::new(d, FMT),
+            external: ExternalRegistry::new(),
+            clock: Clock::new(),
+            renderer,
+            graph,
+        }
+    }
+
+    /// One frame; returns (compositor passes recorded, the tap it produced).
+    fn frame(
+        h: &mut Harness,
+        project: &Project,
+    ) -> (u64, std::sync::Arc<crate::rig::tap::CanvasTap>) {
+        let before = h.graph.compositor.passes_recorded();
+        let g = &mut h.graph;
+        render_m5_pipeline(
+            &h.renderer,
+            &[],
+            project,
+            &mut g.layers,
+            &g.svg_pipeline,
+            &g.compositor,
+            &g.gamma,
+            &g.edge_blend,
+            &mut g.overlay,
+            None,
+            false,
+            &g.warp_rt_view,
+            &mut g.canvas_tap,
+            &mut g.led_composite,
+            &h.color,
+            &h.blur,
+            &h.transform,
+            &h.tint,
+            &h.feedback,
+            &h.light_trail,
+            &h.external,
+            FMT,
+            &h.clock,
+            &g.fx_pipelines,
+            &mut g.pattern_pipelines,
+            None,
+            &g.treatment_pipeline,
+            &g.image_texture_cache,
+            false,
+        )
+        .expect("frame renders");
+        h.renderer
+            .gpu
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let tap = g
+            .canvas_tap
+            .collect(&h.renderer.gpu.device)
+            .expect("tap readback");
+        (g.compositor.passes_recorded() - before, tap)
+    }
+
+    fn max_diff(a: &crate::rig::tap::CanvasTap, b: &crate::rig::tap::CanvasTap) -> u8 {
+        a.rgba
+            .iter()
+            .zip(&b.rgba)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn led_only_layer_adds_the_led_composite_and_moves_the_tap() {
+        let mut project = Project {
+            layers: vec![
+                static_pattern("base", "amber", 2.0),
+                static_pattern("top", "ice", 5.0),
+            ],
+            ..Project::default()
+        };
+        let mut h = harness(&project);
+        assert_eq!(h.graph.layers.len(), 2);
+
+        // A — both layers on both outputs: 1 clear + 2 layers, tap on warp_rt.
+        let (passes_a, tap_a) = frame(&mut h, &project);
+        assert_eq!(passes_a, 3, "no LED composite when no layer differs");
+        assert_eq!(h.graph.led_composite.tap_source(), TapSource::Projector);
+        // A second identical frame changes nothing and never rebinds.
+        let (passes_a2, _) = frame(&mut h, &project);
+        assert_eq!(passes_a2, passes_a);
+        assert_eq!(h.graph.led_composite.source_switches(), 0);
+
+        // B — `top` LEDs-only: projector gets `base` alone, LEDs get both.
+        project.layers[1].outputs = LayerOutputs::LEDS_ONLY;
+        let (passes_b, tap_b) = frame(&mut h, &project);
+        assert_eq!(passes_b, 2 + 3, "projector (1 + 1) + LED (1 + 2)");
+        assert_eq!(h.graph.led_composite.tap_source(), TapSource::Leds);
+        assert_eq!(h.graph.led_composite.source_switches(), 1);
+        assert!(
+            max_diff(&tap_a, &tap_b) <= 1,
+            "the LEDs still see both layers"
+        );
+
+        // C — `top` projector-only: the tap (still led_rt) sees `base` only,
+        // which is exactly B's projector frame — so B's tap differs from it.
+        project.layers[1].outputs = LayerOutputs::PROJECTOR_ONLY;
+        let (passes_c, tap_c) = frame(&mut h, &project);
+        assert_eq!(passes_c, 3 + 2, "projector (1 + 2) + LED (1 + 1)");
+        assert_eq!(h.graph.led_composite.source_switches(), 1, "no rebind");
+        assert!(
+            max_diff(&tap_b, &tap_c) > 32,
+            "tap bytes with an LED-only layer must differ from the projector frame"
+        );
+
+        // D — back to both: the tap returns to warp_rt, pass count to A's.
+        project.layers[1].outputs = LayerOutputs::BOTH;
+        let (passes_d, tap_d) = frame(&mut h, &project);
+        assert_eq!(passes_d, passes_a);
+        assert_eq!(h.graph.led_composite.tap_source(), TapSource::Projector);
+        assert_eq!(h.graph.led_composite.source_switches(), 2);
+        assert!(max_diff(&tap_a, &tap_d) <= 1);
+
+        // A layer on neither output is in neither composite and never
+        // forces the split.
+        project.layers[1].outputs = LayerOutputs {
+            projector: false,
+            leds: false,
+        };
+        assert!(!project.led_composite_needed());
+        let (passes_e, _) = frame(&mut h, &project);
+        assert_eq!(passes_e, 2, "1 clear + base");
+        assert_eq!(h.graph.led_composite.tap_source(), TapSource::Projector);
     }
 }

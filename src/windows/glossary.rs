@@ -265,6 +265,12 @@ pub enum GlossaryTerm {
     /// frame of latency. The Resolume/Lumiverse idiom: place the fixture,
     /// put a masked layer under it, let pixels drive the light.
     CanvasSample,
+    /// 009-T1.10 — a generative field authored as code (a WGSL `pattern()`
+    /// on a Pattern layer, or a CPU strip pattern), driven by the show clock.
+    Pattern,
+    /// 009-T1.10 — the per-fixture LED gamma applied at pack time
+    /// (`Patch.transfer`), after colour and before colour order.
+    Transfer,
     // -----------------------------------------------------------------------
     // P6.1.1 — Phase 6 show-control and timecode domain terms.
     // -----------------------------------------------------------------------
@@ -1142,6 +1148,23 @@ pub fn entry(t: GlossaryTerm) -> GlossaryEntry {
                    the frame, Extend clamps to the nearest edge pixel and \
                    Black goes dark instead.",
         },
+        GlossaryTerm::Pattern => GlossaryEntry {
+            headline: "Pattern",
+            body: "A generative image written as code and driven by the show \
+                   clock — endless, never a loop point.  A Pattern layer runs \
+                   one pattern on the GPU across the whole canvas; LED strips \
+                   on Canvas sample pick up the slice under them.  Params, \
+                   palette and seed are per layer, so two layers on the same \
+                   pattern stay independent.",
+        },
+        GlossaryTerm::Transfer => GlossaryEntry {
+            headline: "LED gamma (transfer)",
+            body: "The curve applied to a fixture's colour bytes just before \
+                   they go on the wire.  Patterns are authored in display \
+                   space; LEDs are linear, so 2.2 makes a WS2812 strip match \
+                   the stage simulator.  Use 1.0 when the node applies its own \
+                   gamma (WLED: realtime gamma is off by default).",
+        },
         // -------------------------------------------------------------------
         // P6.1.1 — Phase 6 show-control and timecode domain terms.
         // -------------------------------------------------------------------
@@ -1639,6 +1662,9 @@ pub fn all_terms() -> &'static [GlossaryTerm] {
         GlossaryTerm::LightingTap,
         GlossaryTerm::OutputStrategy,
         GlossaryTerm::CanvasSample,
+        // 009 — generative patterns.
+        GlossaryTerm::Pattern,
+        GlossaryTerm::Transfer,
         // P6.1.1 — Phase 6 show-control and timecode domain terms.
         GlossaryTerm::Cue,
         GlossaryTerm::Cuelist,
@@ -1789,7 +1815,7 @@ mod tests {
     #[test]
     fn all_terms_covers_every_variant() {
         // Bump this when you add a new GlossaryTerm variant.
-        const EXPECTED_VARIANT_COUNT: usize = 148;
+        const EXPECTED_VARIANT_COUNT: usize = 150;
         assert_eq!(
             super::all_terms().len(),
             EXPECTED_VARIANT_COUNT,

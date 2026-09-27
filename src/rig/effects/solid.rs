@@ -11,6 +11,7 @@ const PARAMS: [ParamDesc; 2] = [
         max: 360.0,
         default: 0.0,
         unit: "deg",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "use_hue",
@@ -19,6 +20,7 @@ const PARAMS: [ParamDesc; 2] = [
         max: 1.0,
         default: 0.0,
         unit: "bool",
+        ..ParamDesc::BASE
     },
 ];
 
@@ -66,6 +68,7 @@ mod tests {
             bpm: 120.0,
             audio: None,
             seed: 1,
+            ..crate::rig::effects::EffectInput::STILL
         }
     }
 

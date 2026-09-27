@@ -403,6 +403,12 @@ pub struct OutputWindow {
     /// each output.
     #[allow(dead_code)]
     pub monitor: Option<MonitorHandle>,
+    /// 009 Phase 5 — set when a frame acquires this surface
+    /// (`CurrentSurfaceTexture::Success`), cleared at the start of each
+    /// frame by the app. "No output acquired" is what drives
+    /// `show_day::frame_pacer` (occluded surfaces and Freeze present
+    /// nothing, so vsync no longer throttles the loop).
+    pub acquired: std::cell::Cell<bool>,
 }
 
 impl OutputWindow {
@@ -519,6 +525,7 @@ impl OutputWindow {
             surface,
             config,
             monitor,
+            acquired: std::cell::Cell::new(false),
         })
     }
 
@@ -601,6 +608,70 @@ impl OutputWindow {
                     format!("set_fullscreen panicked: {s}")
                 } else {
                     "set_fullscreen panicked (unknown payload)".to_string()
+                };
+                Err(RenderError::Surface(msg))
+            }
+        }
+    }
+
+    /// Move this output onto another live monitor at runtime (the Output
+    /// inspector's display picker), preserving its presentation mode.
+    ///
+    /// - Windowed: reposition to the monitor's origin.
+    /// - macOS simple fullscreen: leave, re-park on the target monitor, re-enter
+    ///   — simple fullscreen takes the frame of whichever screen the window sits
+    ///   on, so the position is what picks the projector (same trick as `new`).
+    /// - Native fullscreen (the fallback path only): `set_fullscreen` with the
+    ///   new monitor.
+    ///
+    /// The wgpu surface stays bound to the same window; the OS fires a
+    /// `Resized` next frame and the App's handler reconfigures it. Wrapped in
+    /// `catch_unwind` for the same reason as [`Self::set_fullscreen`].
+    pub fn move_to_monitor(&mut self, monitor: MonitorHandle) -> Result<(), RenderError> {
+        let window = Arc::clone(&self.window);
+        let target = monitor.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            #[cfg(target_os = "macos")]
+            {
+                if window.fullscreen().is_some() {
+                    window.set_fullscreen(Some(Fullscreen::Borderless(Some(target))));
+                } else if window.simple_fullscreen() {
+                    if !window.set_simple_fullscreen(false) {
+                        tracing::warn!("set_simple_fullscreen(false) refused during move");
+                    }
+                    window.set_outer_position(target.position());
+                    if !window.set_simple_fullscreen(true) {
+                        tracing::warn!(
+                            "set_simple_fullscreen(true) refused after move; \
+                             falling back to native borderless fullscreen"
+                        );
+                        window.set_fullscreen(Some(Fullscreen::Borderless(Some(target))));
+                    }
+                } else {
+                    window.set_outer_position(target.position());
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if window.fullscreen().is_some() {
+                    window.set_fullscreen(Some(Fullscreen::Borderless(Some(target))));
+                } else {
+                    window.set_outer_position(target.position());
+                }
+            }
+        }));
+        match result {
+            Ok(()) => {
+                self.monitor = Some(monitor);
+                Ok(())
+            }
+            Err(e) => {
+                let msg = if let Some(s) = e.downcast_ref::<&str>() {
+                    format!("move_to_monitor panicked: {s}")
+                } else if let Some(s) = e.downcast_ref::<String>() {
+                    format!("move_to_monitor panicked: {s}")
+                } else {
+                    "move_to_monitor panicked (unknown payload)".to_string()
                 };
                 Err(RenderError::Surface(msg))
             }

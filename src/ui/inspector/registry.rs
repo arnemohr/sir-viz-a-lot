@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! Source · Look · Geometry · Mask · Bindings   → Layer / EffectNode / sub-objects
-//! Fixture · Content                            → Fixture
+//! Fixture · Content · Bindings                 → Fixture (Bindings: 009-T5.4b)
 //! Universe                                     → Universe
 //! Cue                                          → Cue
 //! Output                                       → Output
@@ -31,9 +31,12 @@ pub fn sections() -> Vec<Box<dyn InspectorSection>> {
         Box::new(LookSection),
         Box::new(GeometrySection),
         Box::new(MaskSection),
-        Box::new(BindingsSection),
         Box::new(FixtureSection),
         Box::new(ContentSection),
+        // After Content so a fixture reads Fixture · Content · Bindings;
+        // no layer selection matches Fixture/Content, so a layer still
+        // reads Source · Look · Geometry · Mask · Bindings (009-T5.4b).
+        Box::new(BindingsSection),
         Box::new(UniverseSection),
         Box::new(CueSection),
         Box::new(OutputSection),
@@ -68,6 +71,7 @@ mod tests {
                 muted: false,
                 bezier_mesh: None,
                 mask_graph: None,
+                outputs: Default::default(),
             });
         }
         for i in 0..cues {
@@ -187,7 +191,11 @@ mod tests {
             (Selection::Cue(0), &["cue"]),
             (Selection::Output(0), &["output"]),
             // 007-T2.6 — a fixture/universe that actually exists in the rig.
-            (Selection::Fixture(RigFixtureId(1)), &["fixture", "content"]),
+            // 009-T5.4b — strip-effect params are bindable.
+            (
+                Selection::Fixture(RigFixtureId(1)),
+                &["fixture", "content", "bindings"],
+            ),
             (Selection::Universe(1), &["universe"]),
         ];
 

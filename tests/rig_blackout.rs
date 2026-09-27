@@ -44,6 +44,7 @@ fn white_strip_rig(dest: Option<String>, rate_hz: u16) -> Rig {
                 universe: 1,
                 start_channel: 1,
                 color_order: ColorOrder::Rgb,
+                transfer: rmap::rig::schema::Transfer::LEGACY,
             },
             placement: Placement::default(),
             content: FixtureContent::Solid {
@@ -62,6 +63,7 @@ fn input(t_secs: f32) -> EffectInput<'static> {
         bpm: 120.0,
         audio: None,
         seed: 0,
+        ..rmap::rig::effects::EffectInput::STILL
     }
 }
 
@@ -307,5 +309,47 @@ mod wire {
         }
         assert!(!net.active());
         assert!(net.activity().is_empty());
+    }
+
+    /// 009-T1.6 — the LED transfer curve is on the wire: a mid-grey solid
+    /// strip at `gamma 2.2` arrives as 56s, at identity as 128s, and
+    /// blackout is still exact zeros at the curved gamma.
+    #[test]
+    fn rig_artnet_bytes_follow_the_led_transfer() {
+        use rmap::rig::schema::Transfer;
+        for (transfer, expect) in [(Transfer::LED, 56u8), (Transfer::LEGACY, 128u8)] {
+            let listener = UdpSocket::bind("127.0.0.1:0").expect("bind listener");
+            listener
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .expect("set_read_timeout");
+            let addr: SocketAddr = listener.local_addr().expect("local_addr");
+            let mut rig = white_strip_rig(Some(addr.to_string()), 200);
+            rig.fixtures[0].content = FixtureContent::Solid {
+                rgb: [128, 128, 128],
+            };
+            rig.fixtures[0].patch.transfer = transfer;
+            let mut rt = RigRuntime::new();
+            let mut net = RigArtNet::new();
+            for i in 0..8 {
+                let frame = rt.tick(&rig, &input(i as f32 * 0.005), None);
+                net.send(&rig, &frame.report.frames);
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            let got = recv_until(&listener, Duration::from_secs(2), |d| d[0] != 0)
+                .expect("expected a lit Art-Net frame");
+            assert_eq!(&got[0..3], &[expect; 3], "gamma {}", transfer.gamma);
+
+            rt.set_blackout(true);
+            for i in 0..8 {
+                let frame = rt.tick(&rig, &input(0.1 + i as f32 * 0.005), None);
+                net.send(&rig, &frame.report.frames);
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            let dark = recv_until(&listener, Duration::from_secs(2), |d| {
+                d[0..72].iter().all(|&b| b == 0)
+            })
+            .expect("expected an all-zero frame under blackout");
+            assert!(dark[0..72].iter().all(|&b| b == 0));
+        }
     }
 }

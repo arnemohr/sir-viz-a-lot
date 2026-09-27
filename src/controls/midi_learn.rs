@@ -7,19 +7,56 @@
 //!
 //! `LearnTarget` embeds `ModulatorField`, which lives in
 //! `project::command`. The right-click context menu that arms
-//! learn-mode lives in `modulator_slider`.
+//! learn-mode lives in `primitives::modulator_row`.
+//!
+//! 009-T5.4b — `LearnTarget` is an enum: the closed `ModulatorField` still
+//! addresses the effect-chain slots, and two open-keyed variants address
+//! a Pattern layer's params and a strip effect's params (both
+//! `HashMap<String, Modulator>` since schema v19). The key is a `String`,
+//! so the target is `Clone`, not `Copy`.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-/// Identifier for the parameter being learned. Mirrors the address
-/// tuple `SetModulator` uses, so the mutation glue is one
-/// constructor call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LearnTarget {
-    pub layer_idx: usize,
-    pub effect_idx: usize,
-    pub field: crate::project::command::ModulatorField,
+/// Identifier for the parameter being learned. Each variant mirrors the
+/// address its mutation takes, so the capture glue in `apply_command` is
+/// one constructor call per variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LearnTarget {
+    /// An effect-chain node's `Modulator` field (`SetModulator`).
+    Effect {
+        layer_idx: usize,
+        effect_idx: usize,
+        field: crate::project::command::ModulatorField,
+    },
+    /// 009-T5.4b — `LayerKind::Pattern.params[key]`
+    /// (`SetPatternLayerParams`, whole-map Reverse).
+    PatternParam { layer_idx: usize, key: String },
+    /// 009-T5.4b — `FixtureContent::Effect.params[key]` on a rig fixture
+    /// (`SetFixtureContent`, whole-enum Reverse).
+    FixtureParam {
+        fixture_id: crate::rig::schema::RigFixtureId,
+        key: String,
+    },
+}
+
+impl LearnTarget {
+    /// Short operator-facing address for toasts / logs.
+    pub fn describe(&self) -> String {
+        match self {
+            LearnTarget::Effect {
+                layer_idx,
+                effect_idx,
+                field,
+            } => format!("layer {layer_idx} effect {effect_idx} {field:?}"),
+            LearnTarget::PatternParam { layer_idx, key } => {
+                format!("layer {layer_idx} pattern param {key}")
+            }
+            LearnTarget::FixtureParam { fixture_id, key } => {
+                format!("fixture {} param {key}", fixture_id.0)
+            }
+        }
+    }
 }
 
 /// Inner state. `None` when not armed.
@@ -30,7 +67,7 @@ pub struct LearnTarget {
 /// range — matching what the binding picker produces when manually
 /// switched to `BindingSource::Midi`. They're stashed in `LearnInner`
 /// rather than `LearnTarget` to keep `LearnTarget` pure identity
-/// (Copy + PartialEq + Eq for `is_armed_for` comparisons).
+/// (PartialEq + Eq for `is_armed_for` comparisons).
 #[derive(Debug, Clone)]
 struct LearnInner {
     target: LearnTarget,
@@ -69,11 +106,11 @@ pub fn cancel() {
 }
 
 /// Is `target` the active learn target?
-pub fn is_armed_for(target: LearnTarget) -> bool {
+pub fn is_armed_for(target: &LearnTarget) -> bool {
     slot()
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|i| i.target == target))
+        .and_then(|g| g.as_ref().map(|i| i.target == *target))
         .unwrap_or(false)
 }
 
@@ -92,7 +129,7 @@ pub fn poll_timeout() -> Option<LearnTarget> {
     let mut g = slot().lock().ok()?;
     let inner = g.as_ref()?;
     if inner.armed_at.elapsed().as_secs() >= LEARN_TIMEOUT_SECS {
-        let t = inner.target;
+        let t = inner.target.clone();
         *g = None;
         Some(t)
     } else {
@@ -109,9 +146,18 @@ pub fn poll_timeout() -> Option<LearnTarget> {
 pub fn take_target_if_armed() -> Option<(LearnTarget, f32, f32)> {
     let mut g = slot().lock().ok()?;
     let inner = g.as_ref()?;
-    let captured = (inner.target, inner.scale, inner.offset);
+    let captured = (inner.target.clone(), inner.scale, inner.offset);
     *g = None;
     Some(captured)
+}
+
+/// Tests that arm the process-wide learn slot take this lock so the
+/// in-process `cargo test` runner (threads, unlike nextest's processes)
+/// cannot interleave them.
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -125,7 +171,7 @@ mod tests {
     }
 
     fn make_target(layer: usize) -> LearnTarget {
-        LearnTarget {
+        LearnTarget::Effect {
             layer_idx: layer,
             effect_idx: 0,
             field: crate::project::command::ModulatorField::ColorHue,
@@ -135,11 +181,12 @@ mod tests {
     /// P0.2.5-T1: arm, verify active, cancel, verify inactive.
     #[test]
     fn full_state_machine_roundtrip() {
+        let _guard = test_serial();
         clean_slate();
 
         // --- T1: arm_and_cancel_roundtrip ---
         let ta = make_target(0);
-        arm(ta, 1.0, 0.0);
+        arm(ta.clone(), 1.0, 0.0);
         assert!(is_active(), "should be active after arm");
         cancel();
         assert!(!is_active(), "should be inactive after cancel");
@@ -147,16 +194,16 @@ mod tests {
         // --- T2: is_armed_for_matches_target ---
         let ta = make_target(1);
         let tb = make_target(2);
-        arm(ta, 1.0, 0.0);
-        assert!(is_armed_for(ta), "armed for ta");
-        assert!(!is_armed_for(tb), "not armed for tb");
+        arm(ta.clone(), 1.0, 0.0);
+        assert!(is_armed_for(&ta), "armed for ta");
+        assert!(!is_armed_for(&tb), "not armed for tb");
         cancel();
 
         // --- T3: take_target_if_armed_clears_state ---
         let ta = make_target(3);
         // Arm with the full-range mapping the UI computes (span=255, start=0
         // for a typical 8-bit-ish param). The take must return both.
-        arm(ta, 255.0, 0.0);
+        arm(ta.clone(), 255.0, 0.0);
         let taken = take_target_if_armed();
         assert_eq!(
             taken,
@@ -171,7 +218,7 @@ mod tests {
 
         // --- T5: poll_timeout_fires_after_30s ---
         let ta = make_target(4);
-        arm(ta, 1.0, 0.0);
+        arm(ta.clone(), 1.0, 0.0);
         // Backdating armed_at to simulate 31 s elapsed.
         {
             let mut g = slot().lock().unwrap();
@@ -189,10 +236,38 @@ mod tests {
 
         // --- T6: poll_timeout_does_not_fire_before_30s ---
         let ta = make_target(5);
-        arm(ta, 1.0, 0.0);
+        arm(ta.clone(), 1.0, 0.0);
         // Do NOT backdating armed_at — it's fresh.
         let early = poll_timeout();
         assert!(early.is_none(), "poll_timeout returns None before 30 s");
         cancel();
+    }
+
+    /// 009-T5.4b — keyed targets compare by key: arming a pattern param
+    /// does not arm its neighbour, and the key survives the take.
+    #[test]
+    fn keyed_targets_compare_by_key() {
+        let _guard = test_serial();
+        clean_slate();
+        let speed = LearnTarget::PatternParam {
+            layer_idx: 2,
+            key: "speed".into(),
+        };
+        let arms = LearnTarget::PatternParam {
+            layer_idx: 2,
+            key: "arms".into(),
+        };
+        let strip = LearnTarget::FixtureParam {
+            fixture_id: crate::rig::schema::RigFixtureId(7),
+            key: "speed".into(),
+        };
+        arm(speed.clone(), 2.0, 0.0);
+        assert!(is_armed_for(&speed));
+        assert!(!is_armed_for(&arms));
+        assert!(!is_armed_for(&strip), "same key, different address");
+        assert_eq!(take_target_if_armed(), Some((speed, 2.0, 0.0)));
+        arm(strip.clone(), 1.0, 0.5);
+        assert!(strip.describe().contains("fixture 7"));
+        assert_eq!(take_target_if_armed(), Some((strip, 1.0, 0.5)));
     }
 }

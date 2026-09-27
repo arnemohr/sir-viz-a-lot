@@ -202,6 +202,7 @@ pub const PARAM_INSET: ParamDesc = ParamDesc {
     max: 0.5,
     default: 0.0,
     unit: "frame",
+    ..ParamDesc::BASE
 };
 pub const PARAM_EDGE: ParamDesc = ParamDesc {
     key: "edge",
@@ -210,6 +211,7 @@ pub const PARAM_EDGE: ParamDesc = ParamDesc {
     max: 1.0,
     default: 0.0,
     unit: "",
+    choices: &["Extend", "Black"],
 };
 pub const PARAM_OFFSET_X: ParamDesc = ParamDesc {
     key: "offset_x",
@@ -218,6 +220,7 @@ pub const PARAM_OFFSET_X: ParamDesc = ParamDesc {
     max: 1.0,
     default: 0.0,
     unit: "frame",
+    ..ParamDesc::BASE
 };
 pub const PARAM_OFFSET_Y: ParamDesc = ParamDesc {
     key: "offset_y",
@@ -226,6 +229,7 @@ pub const PARAM_OFFSET_Y: ParamDesc = ParamDesc {
     max: 1.0,
     default: 0.0,
     unit: "frame",
+    ..ParamDesc::BASE
 };
 pub const PARAM_SCALE: ParamDesc = ParamDesc {
     key: "scale",
@@ -234,6 +238,7 @@ pub const PARAM_SCALE: ParamDesc = ParamDesc {
     max: 3.0,
     default: 1.0,
     unit: "\u{d7}",
+    ..ParamDesc::BASE
 };
 pub const PARAM_SPREAD: ParamDesc = ParamDesc {
     key: "spread",
@@ -242,6 +247,7 @@ pub const PARAM_SPREAD: ParamDesc = ParamDesc {
     max: 3.0,
     default: 0.0,
     unit: "px",
+    ..ParamDesc::BASE
 };
 pub const PARAM_SATURATION: ParamDesc = ParamDesc {
     key: "saturation",
@@ -250,6 +256,7 @@ pub const PARAM_SATURATION: ParamDesc = ParamDesc {
     max: 2.0,
     default: 1.0,
     unit: "\u{d7}",
+    ..ParamDesc::BASE
 };
 pub const PARAM_GAIN: ParamDesc = ParamDesc {
     key: "gain",
@@ -258,14 +265,20 @@ pub const PARAM_GAIN: ParamDesc = ParamDesc {
     max: 4.0,
     default: 1.0,
     unit: "\u{d7}",
+    ..ParamDesc::BASE
 };
+/// Artistic tone curve, applied as `^(1/gamma)` — so values **above 1
+/// brighten** mid-tones, the reverse of the usual gamma convention. The
+/// label says so (009-T1.7); LED linearisation is the fixture's separate
+/// pack-time `Patch.transfer`, not this.
 pub const PARAM_GAMMA: ParamDesc = ParamDesc {
     key: "gamma",
-    label: "Gamma",
+    label: "Curve (\u{2191} brighter)",
     min: 0.3,
     max: 3.0,
     default: 1.0,
     unit: "",
+    ..ParamDesc::BASE
 };
 pub const PARAM_SMOOTHING: ParamDesc = ParamDesc {
     key: "smoothing",
@@ -274,6 +287,7 @@ pub const PARAM_SMOOTHING: ParamDesc = ParamDesc {
     max: 1.0,
     default: 0.0,
     unit: "",
+    ..ParamDesc::BASE
 };
 
 /// In picker/order-per-pixel order; the inspector's slider loop renders

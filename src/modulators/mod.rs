@@ -3,8 +3,20 @@
 
 pub mod audio;
 pub mod midi;
+pub mod onset;
 pub mod osc;
 pub mod waveforms;
+
+/// 010-T0.4 — onset / flux / kick features, re-exported so consumers say
+/// `modulators::AudioFeatures` rather than reaching into the submodule.
+/// `onset` is pure and ungated: it compiles without `feature = "audio"`.
+pub use onset::AudioFeatures;
+// `OnsetDetector` is constructed only by the FFT worker (`feature = "audio"`)
+// and `SeqTracker` only by the booth effects (spec 010 §A6). Both belong to
+// this module's public surface, so the re-export stands in every feature
+// configuration, including the ones where the binary names neither.
+#[allow(unused_imports)]
+pub use onset::{OnsetDetector, SeqTracker};
 
 use serde::{Deserialize, Serialize};
 
@@ -42,7 +54,7 @@ mod finite_f32_serde {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Modulator {
     /// A constant value.  Serialized with [`finite_f32_serde`] so that
     /// `NaN` / `±∞` are rejected at save time rather than silently written
@@ -111,7 +123,16 @@ pub enum Modulator {
 
 impl Modulator {
     pub fn value(&self, clock: &Clock) -> f32 {
-        let t = clock.elapsed().as_secs_f32();
+        self.value_at(clock.elapsed().as_secs_f32(), clock.bpm())
+    }
+
+    /// [`Modulator::value`] from the clock's two readings — musical time
+    /// `t` (seconds) and `bpm`. 009-T5.4a: `RigRuntime::tick` and the
+    /// pattern uniform only carry these two numbers (`EffectInput.t_secs` /
+    /// `.bpm`, `PatternFrame`), not the `Clock` itself; this is the same
+    /// function, so a strip param and an effect-node param bound to the
+    /// same LFO stay in phase.
+    pub fn value_at(&self, t: f32, bpm: f32) -> f32 {
         match self {
             Self::Static(v) => *v,
             Self::Sine {
@@ -135,7 +156,7 @@ impl Modulator {
                 amp,
                 offset,
             } => {
-                let beat_period_s = 60.0 / clock.bpm().max(1e-3) * divisor.max(1e-3);
+                let beat_period_s = 60.0 / bpm.max(1e-3) * divisor.max(1e-3);
                 waveforms::sine(t, beat_period_s, *amp, 0.0, *offset)
             }
             Self::Audio {
@@ -165,6 +186,96 @@ impl Modulator {
 impl Default for Modulator {
     fn default() -> Self {
         Self::Static(0.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 009-T5.4a — Modulator-capable param maps (Pattern layers, strip effects)
+// ---------------------------------------------------------------------------
+
+/// A param map whose values are [`Modulator`]s: `LayerKind::Pattern.params`
+/// and `FixtureContent::Effect.params` (schema v19). Keys are the pattern
+/// manifest's / `ParamDesc`'s keys; a missing key is the param's default.
+pub type ModParams = std::collections::HashMap<String, Modulator>;
+
+impl Modulator {
+    /// The static value, `None` for a bound / time-driven modulator.
+    pub fn as_static(&self) -> Option<f32> {
+        match self {
+            Modulator::Static(v) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve every modulator in `params` at `(t, bpm)` into `out`, reusing
+/// `out`'s keys: when the key set is unchanged since the last call (the
+/// steady state) no key `String` is allocated — values are overwritten in
+/// place. Stale keys are dropped only when the sizes disagree. A
+/// non-finite result (a bound modulator reading garbage) is written as-is;
+/// consumers clamp (`Params::get`, `PatternDef::param_array`).
+pub fn resolve_params_into(
+    params: &ModParams,
+    t: f32,
+    bpm: f32,
+    out: &mut std::collections::HashMap<String, f32>,
+) {
+    if out.len() > params.len() || out.keys().any(|k| !params.contains_key(k)) {
+        out.retain(|k, _| params.contains_key(k));
+    }
+    for (k, m) in params {
+        let v = m.value_at(t, bpm);
+        match out.get_mut(k) {
+            Some(slot) => *slot = v,
+            None => {
+                out.insert(k.clone(), v);
+            }
+        }
+    }
+}
+
+/// Test helper: `{key: Static(value)}` from `(key, value)` pairs.
+#[cfg(test)]
+pub fn statics<K: Into<String>>(pairs: impl IntoIterator<Item = (K, f32)>) -> ModParams {
+    pairs
+        .into_iter()
+        .map(|(k, v)| (k.into(), Modulator::Static(v)))
+        .collect()
+}
+
+/// Serde for [`ModParams`] fields: serialises as `{key: <Modulator>}`
+/// (`{"speed": {"Static": 0.1}}`), and **deserialises either shape** — a
+/// v19 modulator or a bare v18 number. The v18 → v19 migration rewrites
+/// project files and cue snapshots, but scene-pack templates and hand-
+/// edited JSON reach the typed load without `migrate()`; accepting the
+/// number keeps them loading (a bare number is `Static`).
+pub mod mod_params_serde {
+    use super::{ModParams, Modulator};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Bare(f32),
+        Mod(Modulator),
+    }
+
+    pub fn serialize<S: Serializer>(v: &ModParams, s: S) -> Result<S::Ok, S::Error> {
+        v.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ModParams, D::Error> {
+        let raw = std::collections::HashMap::<String, Either>::deserialize(d)?;
+        Ok(raw
+            .into_iter()
+            .map(|(k, e)| {
+                let m = match e {
+                    Either::Bare(v) => Modulator::Static(v),
+                    Either::Mod(m) => m,
+                };
+                (k, m)
+            })
+            .collect())
     }
 }
 
@@ -276,6 +387,16 @@ pub fn project_audio_modulator_count(project: &crate::project::schema::Project) 
                     }
                 }
             }
+        }
+        // 009-T5.4a — Pattern layer params are Modulators since v19.
+        if let crate::project::schema::LayerKind::Pattern { params, .. } = &layer.kind {
+            n += params.values().filter(|m| m.is_audio_bound()).count();
+        }
+    }
+    // …and so are strip-effect params.
+    for fx in &project.rig.fixtures {
+        if let crate::rig::schema::FixtureContent::Effect { params, .. } = &fx.content {
+            n += params.values().filter(|m| m.is_audio_bound()).count();
         }
     }
     n
@@ -405,6 +526,63 @@ mod tests {
             // Empty default project — that's fine; the zero-case test
             // above covers the no-layers path.
         }
+    }
+
+    /// 009-T5.4a — audio-bound Pattern and strip-effect params count too,
+    /// so a project that drives a pattern from audio still gets the
+    /// "built without audio" toast.
+    #[test]
+    fn project_audio_modulator_count_includes_pattern_and_strip_params() {
+        let audio = Modulator::Audio {
+            band: 0,
+            smoothing: 0.0,
+            amp: 1.0,
+            offset: 0.0,
+        };
+        let mut project = crate::project::schema::Project::default();
+        let mut params = statics([("speed", 0.1)]);
+        params.insert("brightness".into(), audio.clone());
+        project
+            .layers
+            .push(crate::project::schema::layer_from_pattern(
+                "p",
+                "amber_swirl",
+                params,
+                0,
+                "",
+            ));
+        let mut fx_params = ModParams::new();
+        fx_params.insert("speed".into(), audio);
+        project.rig.fixtures.push(crate::rig::schema::RigFixture {
+            content: crate::rig::schema::FixtureContent::Effect {
+                effect_id: "chase".into(),
+                params: fx_params,
+                palette: "spectrum".into(),
+            },
+            ..serde_json::from_value(serde_json::json!({"id": 1, "kind": {"Strip": {"count": 4}}}))
+                .unwrap()
+        });
+        assert_eq!(super::project_audio_modulator_count(&project), 2);
+    }
+
+    /// 009-T5.4a — `resolve_params_into` keeps its keys in the steady state
+    /// and drops stale ones when the key set changes.
+    #[test]
+    fn resolve_params_into_reuses_keys_and_drops_stale_ones() {
+        let mut out = std::collections::HashMap::new();
+        let mut params = statics([("a", 1.0), ("b", 2.0)]);
+        resolve_params_into(&params, 0.0, 120.0, &mut out);
+        let ptr = out.keys().find(|k| *k == "a").unwrap().as_ptr();
+        params.insert("a".into(), Modulator::Static(5.0));
+        resolve_params_into(&params, 0.0, 120.0, &mut out);
+        assert_eq!(out["a"], 5.0);
+        assert_eq!(out.keys().find(|k| *k == "a").unwrap().as_ptr(), ptr);
+        params.remove("b");
+        params.insert("c".into(), Modulator::Static(3.0));
+        resolve_params_into(&params, 0.0, 120.0, &mut out);
+        let mut keys: Vec<_> = out.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["a", "c"]);
     }
 
     #[test]

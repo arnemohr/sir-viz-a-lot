@@ -11,6 +11,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 8.0,
         default: 3.0,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "tail",
@@ -19,6 +20,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 1.0,
         default: 0.6,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "speed",
@@ -27,6 +29,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 100.0,
         default: 10.0,
         unit: "px/s",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "background",
@@ -35,6 +38,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 1.0,
         default: 0.05,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "sync_bpm",
@@ -43,6 +47,7 @@ const PARAMS: [ParamDesc; 5] = [
         max: 1.0,
         default: 0.0,
         unit: "bool",
+        ..ParamDesc::BASE
     },
 ];
 
@@ -122,6 +127,7 @@ mod tests {
             bpm: 120.0,
             audio: None,
             seed: 1,
+            ..crate::rig::effects::EffectInput::STILL
         }
     }
 

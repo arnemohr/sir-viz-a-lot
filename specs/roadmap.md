@@ -334,6 +334,10 @@ review:
 
 Per-release and per-phase specs live in their own files; this section is
 the index. The 004-series covers everything from v3.1 onward.
+`specs/010-booth-effects.md` (2026-09-23) ports the WLED wedding-booth effect
+lineage as stateful CPU strip effects — the `Rows` fixture kind (schema v20), an
+onset/flux/kick detector, time of day and beat-locked directors; it is the first
+delivery against §9.3's "BPM-locked fixture chases / pulses".
 
 ### Release scopes (between v3.0 and Phase 1)
 
@@ -830,6 +834,10 @@ To preserve usability, the following stay out of the critical path:
 - Full AI-based facade detection.
 - Deep generic shader graph authoring (FX layers ship as named presets;
   graph editor is permanently deprioritised).
+  *Clarified 2026-09-22 (spec 009 re-scope):* WGSL pattern files with a
+  fixed rmap contract (one `pattern()` function, manifest-declared params,
+  no bindings) are **named presets with source**, not graph authoring —
+  they ship as the Pattern layer (009 Phases 2–3).
 - Complex multi-projector workflows (>2 projectors) until single-surface
   + two-projector stub are excellent.
 - Moving-light personality complexity.

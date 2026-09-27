@@ -202,7 +202,14 @@ fn value_cell(
                 .max(24.0);
         let track = ui.add_sized(
             [remaining, theme::ROW_H],
-            egui::Slider::new(&mut shown, range.clone()).show_value(false),
+            // `Edits`, not egui's default `Always`: a stored value outside
+            // the row's range (a hand-edited file, or another surface such
+            // as the stage rotate handle producing 274°) must be *shown*,
+            // not silently clamped — `Always` rewrites it and reports
+            // `changed()` every frame, i.e. a phantom commit nobody made.
+            egui::Slider::new(&mut shown, range.clone())
+                .clamping(egui::SliderClamping::Edits)
+                .show_value(false),
         );
         double_clicked |= track.double_clicked();
         dragging |= track.dragged();
@@ -215,6 +222,14 @@ fn value_cell(
         [VALUE_COL_W, theme::ROW_H],
         egui::DragValue::new(&mut shown)
             .range(range.clone())
+            // Same rule as the slider above: never clamp a value the
+            // operator didn't touch. With egui's default (`true`) an
+            // out-of-range stored value is clamped *and* marked changed on
+            // every frame, so the row emits a mutation built from whatever
+            // the project holds — including a stage drag's live,
+            // not-yet-committed placement, whose undo entry it then
+            // invalidates (the `SetFixturePlacement stale Reverse` crash).
+            .clamp_existing_to_range(false)
             .speed(speed)
             .custom_formatter(move |v, _| format_value(v as f32, unit))
             .custom_parser(|s| {
@@ -403,6 +418,36 @@ pub fn toggle_row(
     committed
 }
 
+/// 009-T4.3 — `label` left, a run of independent on/off buttons right
+/// (`Shows on: Projector · LEDs`). `items` is `(text, on, hover)`, drawn
+/// left-to-right in the order given; returns the index of the button the
+/// operator clicked this frame (the caller flips it and pushes one mutation).
+pub fn toggle_set_row(
+    ui: &mut Ui,
+    label: &str,
+    items: &[(&str, bool, &str)],
+    hover: Option<GlossaryTerm>,
+) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        label_cell(ui, label, hover);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Right-to-left layout: add in reverse so they read in order.
+            for (i, &(text, on, tip)) in items.iter().enumerate().rev() {
+                if ui
+                    .add(egui::Button::selectable(on, text))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    clicked = Some(i);
+                }
+            }
+        });
+    });
+    clicked
+}
+
 /// Enumerated-choice row: `label` left, combo box right. `options` is
 /// `(value, operator-facing text)`; returns `Some(new)` when the operator
 /// picks a different entry.
@@ -543,12 +588,12 @@ pub fn modulator_row(
             if ui.button("Learn next MIDI CC").clicked() {
                 let scale = range.end() - range.start();
                 let offset = *range.start();
-                crate::controls::midi_learn::arm(learn, scale, offset);
+                crate::controls::midi_learn::arm(learn.clone(), scale, offset);
                 ui.close();
             }
         });
 
-        if crate::controls::midi_learn::is_armed_for(learn) {
+        if crate::controls::midi_learn::is_armed_for(&learn) {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
             let t = ui.input(|i| i.time);
@@ -1082,6 +1127,7 @@ pub fn kind_glyph(kind: &LayerKind) -> &'static str {
         LayerKind::Svg { .. } => "\u{25C7}",     // ◇ open diamond (007-T4.3: ✦ is tofu)
         LayerKind::FxLayer { .. } => "\u{25C8}", // ◈
         LayerKind::Ndi { .. } => "\u{25CE}",     // ◎
+        LayerKind::Pattern { .. } => "\u{25CD}", // ◍ (009-T2.3; in the audited glyph list above)
     }
 }
 
@@ -1112,6 +1158,40 @@ pub fn selection_glyph(sel: Selection) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- untouched out-of-range values ---------------------------------------
+
+    /// Run one frame of `f` inside a real egui context.
+    fn one_frame(mut f: impl FnMut(&mut Ui)) {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| f(ui));
+    }
+
+    /// Regression for the `SetFixturePlacement stale Reverse` crash: a stored
+    /// value outside the row's range (274° against −180..180) must not be
+    /// clamped and reported as an edit when nobody touched the widget —
+    /// that phantom commit became a mutation built from a stage drag's
+    /// live, uncommitted placement.
+    #[test]
+    fn out_of_range_value_is_not_a_phantom_commit() {
+        for _ in 0..3 {
+            one_frame(|ui| {
+                let got = drag_row(
+                    ui,
+                    "t_rot",
+                    "Rotation",
+                    274.7,
+                    -180.0..=180.0,
+                    "",
+                    None,
+                    None,
+                );
+                assert_eq!(got, None, "drag_row committed an untouched value");
+                let got = slider_row(ui, "t_sl", "Speed", 5.0, 0.0..=2.0, "", Some(1.0), None);
+                assert_eq!(got, None, "slider_row committed an untouched value");
+            });
+        }
+    }
 
     // -- resolve_row_edit ----------------------------------------------------
 

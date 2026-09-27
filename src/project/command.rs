@@ -462,6 +462,42 @@ impl ReverseStorage for SetLayerMuted {
     }
 }
 
+/// 009-T4.1 (spec D9) — payload for [`Mutation::SetLayerOutputs`].
+///
+/// Replaces a layer's whole [`LayerOutputs`](crate::project::schema::LayerOutputs)
+/// (both booleans) and carries the prior value — whole-struct Reverse, so
+/// flipping one toggle never loses the other on undo.
+#[derive(Debug, Clone)]
+pub struct SetLayerOutputs {
+    /// Index into `Project.layers`.
+    pub layer_idx: usize,
+    /// Value to write.
+    pub new: crate::project::schema::LayerOutputs,
+    /// Pre-mutation value; `apply` `debug_assert!`s this matches the live state.
+    pub old: crate::project::schema::LayerOutputs,
+}
+
+impl ReverseStorage for SetLayerOutputs {
+    fn apply(self, project: &mut Project) -> Self {
+        let layer = project
+            .layers
+            .get_mut(self.layer_idx)
+            .expect("SetLayerOutputs: layer_idx out of range");
+        debug_assert!(
+            layer.outputs == self.old,
+            "SetLayerOutputs stale Reverse: layer.outputs={:?}, expected old={:?}",
+            layer.outputs,
+            self.old
+        );
+        layer.outputs = self.new;
+        SetLayerOutputs {
+            layer_idx: self.layer_idx,
+            new: self.old,
+            old: self.new,
+        }
+    }
+}
+
 /// V31.6.1 — payload for [`Mutation::SetLayerSolo`].
 ///
 /// Replaces `Project.solo` (a project-level `Option<usize>` pointing to the
@@ -915,7 +951,8 @@ impl ReverseStorage for RelinkAssetPath {
                 *path = self.new_path.clone();
             }
             crate::project::schema::LayerKind::FxLayer { .. }
-            | crate::project::schema::LayerKind::Ndi { .. } => {
+            | crate::project::schema::LayerKind::Ndi { .. }
+            | crate::project::schema::LayerKind::Pattern { .. } => {
                 // RelinkAssetPath is only emitted by the missing-asset
                 // audit (T1.38), which P0.1.2 gates on `asset_path()
                 // .is_some()`. Variants without an asset path are
@@ -1046,6 +1083,89 @@ impl ReverseStorage for SetFxLayerParams {
 
         *current_params = self.new.clone();
         SetFxLayerParams {
+            layer_idx: self.layer_idx,
+            new: self.old,
+            old: self.new,
+        }
+    }
+}
+
+/// 009-T2.3 (spec F14) — Payload for [`Mutation::SetPatternLayerParams`].
+///
+/// Whole-`HashMap` snapshot Reverse (rule 1) for `LayerKind::Pattern.params`
+/// — the Pattern twin of [`SetFxLayerParams`], which panics on any other
+/// kind. Switching the pattern itself is `SetLayerKind` (whole-enum
+/// Reverse), because a new `pattern_id` also resets params and palette.
+///
+/// **Apply contract:** the layer must be `LayerKind::Pattern` at apply time;
+/// panics otherwise (the Source inspector only renders pattern sliders for
+/// Pattern layers). No clamping here — values are clamped to the manifest
+/// range at upload (`PatternDef::param_array`), so an out-of-range value
+/// saved by a later manifest edit round-trips untouched.
+#[derive(Debug, Clone)]
+pub struct SetPatternLayerParams {
+    /// Index into `Project.layers`. Layer must be `LayerKind::Pattern`.
+    pub layer_idx: usize,
+    /// Replacement params map (whole map, not per key). 009-T5.4a: whole
+    /// `Modulator` values (rule 1 — a Static → MidiBound bind is one
+    /// whole-map swap, so undo restores the old variant exactly).
+    pub new: crate::modulators::ModParams,
+    /// Pre-mutation params; `apply` `debug_assert!`s they match.
+    pub old: crate::modulators::ModParams,
+}
+
+impl ReverseStorage for SetPatternLayerParams {
+    fn apply(self, project: &mut Project) -> Self {
+        let layer = project
+            .layers
+            .get_mut(self.layer_idx)
+            .expect("SetPatternLayerParams: layer_idx out of range");
+        let crate::project::schema::LayerKind::Pattern { params, .. } = &mut layer.kind else {
+            panic!("SetPatternLayerParams: layer is not Pattern — dispatch site must guard");
+        };
+        debug_assert_eq!(
+            *params, self.old,
+            "SetPatternLayerParams stale Reverse for layer_idx={}",
+            self.layer_idx,
+        );
+        *params = self.new.clone();
+        SetPatternLayerParams {
+            layer_idx: self.layer_idx,
+            new: self.old,
+            old: self.new,
+        }
+    }
+}
+
+/// 009-T2.3 (spec F14) — Payload for [`Mutation::SetPatternLayerPalette`].
+/// Replaces `LayerKind::Pattern.palette` (a palette id; empty = the
+/// pattern's `@palette`). Same apply contract as [`SetPatternLayerParams`].
+#[derive(Debug, Clone)]
+pub struct SetPatternLayerPalette {
+    /// Index into `Project.layers`. Layer must be `LayerKind::Pattern`.
+    pub layer_idx: usize,
+    /// Replacement palette id (`""` = the pattern's `@palette`).
+    pub new: String,
+    /// Pre-mutation palette id; `apply` `debug_assert!`s it matches.
+    pub old: String,
+}
+
+impl ReverseStorage for SetPatternLayerPalette {
+    fn apply(self, project: &mut Project) -> Self {
+        let layer = project
+            .layers
+            .get_mut(self.layer_idx)
+            .expect("SetPatternLayerPalette: layer_idx out of range");
+        let crate::project::schema::LayerKind::Pattern { palette, .. } = &mut layer.kind else {
+            panic!("SetPatternLayerPalette: layer is not Pattern — dispatch site must guard");
+        };
+        debug_assert_eq!(
+            *palette, self.old,
+            "SetPatternLayerPalette stale Reverse for layer_idx={}",
+            self.layer_idx,
+        );
+        *palette = self.new.clone();
+        SetPatternLayerPalette {
             layer_idx: self.layer_idx,
             new: self.old,
             old: self.new,
@@ -2287,6 +2407,54 @@ impl ReverseStorage for SetOutputMonitorIndex {
     }
 }
 
+/// Payload for [`Mutation::SetOutputTargetMonitor`] — the per-output form
+/// of [`SetOutputMonitorIndex`] (the `SetOutputMonitorIndexAt` follow-up
+/// `project::audit` notes). Carries both halves of the target's identity
+/// (`fallback_index` **and** `uuid`) so undo restores the exact monitor
+/// binding, not just the index — the UUID is what survives a re-plug on a
+/// different port (V31.2.3).
+#[derive(Debug, Clone)]
+pub struct SetOutputTargetMonitor {
+    /// Which `Project.output_targets` entry.
+    pub output: usize,
+    /// `(fallback_index, uuid)` to write.
+    pub new: (usize, Option<String>),
+    /// Pre-mutation `(fallback_index, uuid)`; `apply` `debug_assert!`s this matches.
+    pub old: (usize, Option<String>),
+}
+
+impl ReverseStorage for SetOutputTargetMonitor {
+    fn apply(self, project: &mut Project) -> Self {
+        let Some(target) = project.output_targets.get_mut(self.output) else {
+            // Output vanished (the targets vec only ever grows, so this is
+            // a foreign/stale mutation). Nothing to change; the Reverse is
+            // the identity so undo/redo stay balanced.
+            debug_assert!(
+                false,
+                "SetOutputTargetMonitor: output {} out of range",
+                self.output
+            );
+            return self;
+        };
+        debug_assert!(
+            (target.fallback_index, target.uuid.clone()) == self.old,
+            "SetOutputTargetMonitor stale Reverse: output {} is ({}, {:?}), expected {:?}",
+            self.output,
+            target.fallback_index,
+            target.uuid,
+            self.old
+        );
+        let (index, uuid) = self.new;
+        target.fallback_index = index;
+        target.uuid = uuid;
+        SetOutputTargetMonitor {
+            output: self.output,
+            new: self.old,
+            old: (index, target.uuid.clone()),
+        }
+    }
+}
+
 /// Payload for [`Mutation::ApplyProjectSnapshot`].
 ///
 /// Replaces the entire project from a serde_json snapshot (Reverse rule 3).
@@ -2994,6 +3162,9 @@ pub enum Mutation {
     SetLayerEnabled(SetLayerEnabled),
     /// V31.6.1 — replace `LayerConfig.muted`. Delegates to [`SetLayerMuted`].
     SetLayerMuted(SetLayerMuted),
+    /// 009-T4.1 — replace `LayerConfig.outputs` (projector / LEDs).
+    /// Delegates to [`SetLayerOutputs`].
+    SetLayerOutputs(SetLayerOutputs),
     /// V31.6.1 — replace `Project.solo`. Delegates to [`SetLayerSolo`].
     SetLayerSolo(SetLayerSolo),
     /// V31.7.2 — replace `Project.quantize_bars`. Delegates to [`SetQuantizeBars`].
@@ -3060,6 +3231,13 @@ pub enum Mutation {
     /// Budget violations refuse without mutating the project (see
     /// `SetFxLayerParams::apply`).
     SetFxLayerParams(SetFxLayerParams),
+
+    /// 009-T2.3 — replace a `Pattern` layer's `params` map (whole-map
+    /// Reverse). Delegates to [`SetPatternLayerParams`].
+    SetPatternLayerParams(SetPatternLayerParams),
+    /// 009-T2.3 — replace a `Pattern` layer's palette id. Delegates to
+    /// [`SetPatternLayerPalette`].
+    SetPatternLayerPalette(SetPatternLayerPalette),
 
     /// P0.8.2 — wholesale replace `Project.output_target.rgb_matrix`.
     /// Per-cell edits in the W8.3 calibration UI emit one of these
@@ -3135,6 +3313,10 @@ pub enum Mutation {
 
     /// Replace `Project.output_monitor_index`. Delegates to [`SetOutputMonitorIndex`].
     SetOutputMonitorIndex(SetOutputMonitorIndex),
+    /// Re-bind one `Project.output_targets[i]` to a live monitor (index +
+    /// UUID) at runtime — the Output inspector's display picker. Delegates
+    /// to [`SetOutputTargetMonitor`].
+    SetOutputTargetMonitor(SetOutputTargetMonitor),
 
     /// Replace the entire project from a serde_json snapshot. Delegates to [`ApplyProjectSnapshot`].
     ApplyProjectSnapshot(ApplyProjectSnapshot),
@@ -3308,6 +3490,7 @@ impl Mutation {
             Mutation::SetLayerOpacity(s) => Mutation::SetLayerOpacity(s.apply(project)),
             Mutation::SetLayerEnabled(s) => Mutation::SetLayerEnabled(s.apply(project)),
             Mutation::SetLayerMuted(s) => Mutation::SetLayerMuted(s.apply(project)),
+            Mutation::SetLayerOutputs(s) => Mutation::SetLayerOutputs(s.apply(project)),
             Mutation::SetLayerSolo(s) => Mutation::SetLayerSolo(s.apply(project)),
             Mutation::SetQuantizeBars(s) => Mutation::SetQuantizeBars(s.apply(project)),
             Mutation::SetLayerBlendMode(s) => Mutation::SetLayerBlendMode(s.apply(project)),
@@ -3324,6 +3507,10 @@ impl Mutation {
             Mutation::RelinkAssetPath(s) => Mutation::RelinkAssetPath(s.apply(project)),
             Mutation::SetLayerKind(s) => Mutation::SetLayerKind(s.apply(project)),
             Mutation::SetFxLayerParams(s) => Mutation::SetFxLayerParams(s.apply(project)),
+            Mutation::SetPatternLayerParams(s) => Mutation::SetPatternLayerParams(s.apply(project)),
+            Mutation::SetPatternLayerPalette(s) => {
+                Mutation::SetPatternLayerPalette(s.apply(project))
+            }
             Mutation::SetOutputRgbMatrix(s) => Mutation::SetOutputRgbMatrix(s.apply(project)),
             // PCleanup.7.3 — per-output tone-override mutations.
             Mutation::SetOutputGammaOverride(s) => {
@@ -3349,6 +3536,9 @@ impl Mutation {
             Mutation::SetCueTiming(s) => Mutation::SetCueTiming(s.apply(project)),
             Mutation::SetProjectCues(s) => Mutation::SetProjectCues(s.apply(project)),
             Mutation::SetOutputMonitorIndex(s) => Mutation::SetOutputMonitorIndex(s.apply(project)),
+            Mutation::SetOutputTargetMonitor(s) => {
+                Mutation::SetOutputTargetMonitor(s.apply(project))
+            }
             Mutation::ApplyProjectSnapshot(s) => Mutation::ApplyProjectSnapshot(s.apply(project)),
 
             // --- P5 symmetric variants (lighting feature) ---
@@ -3579,6 +3769,7 @@ impl Mutation {
             | Mutation::SetLayerOpacity(_)
             | Mutation::SetLayerEnabled(_)
             | Mutation::SetLayerMuted(_)
+            | Mutation::SetLayerOutputs(_)
             | Mutation::SetLayerSolo(_)
             | Mutation::SetQuantizeBars(_)
             | Mutation::SetLayerBlendMode(_)
@@ -3603,6 +3794,7 @@ impl Mutation {
             | Mutation::SetCueTiming(_)
             | Mutation::SetProjectCues(_)
             | Mutation::SetOutputMonitorIndex(_)
+            | Mutation::SetOutputTargetMonitor(_)
             | Mutation::SetProjectGammaOverride(_)
             | Mutation::SetProjectBrightnessOverride(_)
             | Mutation::SetProjectContrastOverride(_)
@@ -3610,6 +3802,8 @@ impl Mutation {
             | Mutation::RelinkAssetPath(_)
             | Mutation::SetLayerKind(_)
             | Mutation::SetFxLayerParams(_)
+            | Mutation::SetPatternLayerParams(_)
+            | Mutation::SetPatternLayerPalette(_)
             | Mutation::SetOutputRgbMatrix(_)
             // PCleanup.7.3 — per-output trim overrides; same undo
             // policy as the project-level gamma/brightness/contrast
@@ -3781,6 +3975,52 @@ impl Project {
         })
     }
 
+    /// 009-T2.3 — build a `SetPatternLayerParams` mutation, capturing the
+    /// layer's current `Pattern.params` as `old`. **Panics** if the layer is
+    /// not `LayerKind::Pattern` (dispatch site must guard).
+    pub fn set_pattern_layer_params_mutation(
+        &self,
+        layer_idx: usize,
+        new: crate::modulators::ModParams,
+    ) -> Mutation {
+        let crate::project::schema::LayerKind::Pattern { params, .. } =
+            &self.layers[layer_idx].kind
+        else {
+            panic!(
+                "set_pattern_layer_params_mutation called on a layer that is not Pattern \
+                 — UI dispatch site must guard"
+            );
+        };
+        Mutation::SetPatternLayerParams(SetPatternLayerParams {
+            layer_idx,
+            new,
+            old: params.clone(),
+        })
+    }
+
+    /// 009-T2.3 — build a `SetPatternLayerPalette` mutation, capturing the
+    /// current palette id as `old`. **Panics** if the layer is not
+    /// `LayerKind::Pattern`.
+    pub fn set_pattern_layer_palette_mutation(
+        &self,
+        layer_idx: usize,
+        new: impl Into<String>,
+    ) -> Mutation {
+        let crate::project::schema::LayerKind::Pattern { palette, .. } =
+            &self.layers[layer_idx].kind
+        else {
+            panic!(
+                "set_pattern_layer_palette_mutation called on a layer that is not Pattern \
+                 — UI dispatch site must guard"
+            );
+        };
+        Mutation::SetPatternLayerPalette(SetPatternLayerPalette {
+            layer_idx,
+            new: new.into(),
+            old: palette.clone(),
+        })
+    }
+
     /// P2.5.6 — pre-flight budget check. Returns `Some((key, value, max))`
     /// if `new_params` would exceed any descriptor's `max_particle_count`
     /// for the current preset. Returns `None` when the params are within
@@ -3881,6 +4121,24 @@ impl Project {
         })
     }
 
+    /// Build a `SetOutputTargetMonitor` mutation: re-bind `output_targets[output]`
+    /// to the live monitor at `index` (with its `uuid`, if the platform reports
+    /// one). Captures the target's current `(fallback_index, uuid)` as `old`.
+    /// Panics if `output` is out of range — callers pick from the live list.
+    pub fn set_output_target_monitor_mutation(
+        &self,
+        output: usize,
+        index: usize,
+        uuid: Option<String>,
+    ) -> Mutation {
+        let target = &self.output_targets[output];
+        Mutation::SetOutputTargetMonitor(SetOutputTargetMonitor {
+            output,
+            new: (index, uuid),
+            old: (target.fallback_index, target.uuid.clone()),
+        })
+    }
+
     /// P3.2.3 — build a `SetMaskZoneRole` mutation for the given layer.
     /// Captures the layer's current `warp.zone_role` as `old`. Panics if
     /// `layer_idx` is out of range.
@@ -3977,6 +4235,21 @@ impl Project {
             layer_idx,
             new,
             old: layer.muted,
+        })
+    }
+
+    /// 009-T4.1 — build a `SetLayerOutputs` mutation. Captures the current
+    /// `outputs` as `old`. Panics if `layer_idx` is out of range.
+    pub fn set_layer_outputs_mutation(
+        &self,
+        layer_idx: usize,
+        new: crate::project::schema::LayerOutputs,
+    ) -> Mutation {
+        let layer = &self.layers[layer_idx];
+        Mutation::SetLayerOutputs(SetLayerOutputs {
+            layer_idx,
+            new,
+            old: layer.outputs,
         })
     }
 
@@ -4548,6 +4821,62 @@ impl Project {
         }))
     }
 
+    /// 009-T5.4b — the one "bind this parameter to `m`" builder, for every
+    /// [`LearnTarget`](crate::controls::midi_learn::LearnTarget) variant:
+    /// MIDI-learn capture, the binding picker and a Static slider commit on
+    /// a Pattern / strip param all go through it.
+    ///
+    /// - `Effect` → [`SetModulator`] (via `set_modulator_mutation`).
+    /// - `PatternParam` → [`SetPatternLayerParams`] with the whole map,
+    ///   `key` replaced (rule 1: whole-map Reverse).
+    /// - `FixtureParam` → [`SetFixtureContent`] with the whole content enum,
+    ///   `params[key]` replaced (rule 1: whole-enum Reverse).
+    ///
+    /// `None` when the address no longer resolves (layer / effect / fixture
+    /// gone, or the kind changed since arm-time) — the caller toasts; it
+    /// never panics, since a MIDI capture can arrive after an undo removed
+    /// its target.
+    pub fn bind_param_mutation(
+        &self,
+        target: &crate::controls::midi_learn::LearnTarget,
+        m: crate::modulators::Modulator,
+    ) -> Option<Mutation> {
+        use crate::controls::midi_learn::LearnTarget;
+        match target {
+            LearnTarget::Effect {
+                layer_idx,
+                effect_idx,
+                field,
+            } => {
+                let layer = self.layers.get(*layer_idx)?;
+                let effect = &layer.effects.get(*effect_idx)?.effect;
+                modulator_at_ref(effect, *field)?;
+                Some(self.set_modulator_mutation(*layer_idx, *effect_idx, *field, m))
+            }
+            LearnTarget::PatternParam { layer_idx, key } => {
+                let crate::project::schema::LayerKind::Pattern { params, .. } =
+                    &self.layers.get(*layer_idx)?.kind
+                else {
+                    return None;
+                };
+                let mut next = params.clone();
+                next.insert(key.clone(), m);
+                Some(self.set_pattern_layer_params_mutation(*layer_idx, next))
+            }
+            LearnTarget::FixtureParam { fixture_id, key } => {
+                let fx = self.rig_fixture(*fixture_id)?;
+                let crate::rig::schema::FixtureContent::Effect { .. } = &fx.content else {
+                    return None;
+                };
+                let mut new = fx.content.clone();
+                if let crate::rig::schema::FixtureContent::Effect { params, .. } = &mut new {
+                    params.insert(key.clone(), m);
+                }
+                self.set_fixture_content_mutation(*fixture_id, new)
+            }
+        }
+    }
+
     /// Build a `ReorderRigFixture` mutation moving the fixture at `from`
     /// to `to`. Both indices must be valid at apply time.
     pub fn reorder_rig_fixture_mutation(&self, from: usize, to: usize) -> Mutation {
@@ -4638,6 +4967,7 @@ mod tests {
                 muted: false,
                 bezier_mesh: None,
                 mask_graph: None,
+                outputs: Default::default(),
             });
         }
         p
@@ -4757,6 +5087,7 @@ mod tests {
             universe: 3,
             start_channel: 25,
             color_order: crate::rig::schema::ColorOrder::Rgbw,
+            transfer: crate::rig::schema::Transfer::LEGACY,
         };
         let mutation = p
             .set_fixture_patch_mutation(crate::rig::schema::RigFixtureId(1), new_patch.clone())
@@ -4766,6 +5097,167 @@ mod tests {
         let _ = reverse.apply(&mut p);
         let after = serde_json::to_value(&p).unwrap();
         assert_eq!(before, after);
+    }
+
+    /// 009-T5.4b — learn → bind → value, for both keyed targets and the
+    /// effect-chain one: arm with the row's range, take the target the way
+    /// the MIDI callback does, bind through `bind_param_mutation`, read the
+    /// value the renderer would, undo. No MIDI provider is installed in
+    /// tests, so a `MidiBound` resolves to its `offset` (= the range's min)
+    /// — distinct from every default used here.
+    #[test]
+    fn learn_bind_value_flow_for_pattern_fixture_and_effect_params() {
+        use crate::controls::midi_learn::{self, LearnTarget};
+        use crate::modulators::Modulator;
+        let _guard = midi_learn::test_serial();
+        midi_learn::cancel();
+
+        let mut p = fresh_project();
+        p.layers.push(crate::project::schema::layer_from_pattern(
+            "pat",
+            "amber_swirl",
+            crate::modulators::statics([("speed", 0.4)]),
+            0,
+            "",
+        ));
+        let li = p.layers.len() - 1;
+        let def = crate::render::patterns::registry::read_global()
+            .def("amber_swirl")
+            .expect("built-in");
+        let arms_slot = def.params.iter().position(|q| q.key == "arms").unwrap();
+        let arms = def.param("arms").unwrap().clone();
+
+        // Pattern param: arm → capture → bind.
+        let target = LearnTarget::PatternParam {
+            layer_idx: li,
+            key: "arms".into(),
+        };
+        midi_learn::arm(target.clone(), arms.max - arms.min, arms.min);
+        let (taken, scale, offset) = midi_learn::take_target_if_armed().expect("armed");
+        assert_eq!(taken, target);
+        let before = serde_json::to_value(&p).unwrap();
+        let m = p
+            .bind_param_mutation(
+                &taken,
+                Modulator::MidiBound {
+                    cc: 21,
+                    channel: 0,
+                    scale,
+                    offset,
+                },
+            )
+            .expect("pattern target resolves");
+        let rev = m.apply(&mut p);
+        let crate::project::schema::LayerKind::Pattern { params, .. } = &p.layers[li].kind else {
+            panic!("pattern")
+        };
+        assert!(matches!(
+            params["arms"],
+            Modulator::MidiBound { cc: 21, .. }
+        ));
+        assert_eq!(
+            params["speed"],
+            Modulator::Static(0.4),
+            "other keys untouched"
+        );
+        let slots = def.param_array_mod(params, 3.0, 120.0);
+        assert_eq!(
+            slots[arms_slot], arms.min,
+            "bound value reaches the uniform"
+        );
+        assert_ne!(arms.min, arms.default);
+        rev.apply(&mut p);
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            before,
+            "undo restores Static"
+        );
+
+        // Fixture (strip-effect) param, bound to an LFO: the resolved value
+        // follows musical time.
+        let mut fx = sample_fixture(5);
+        fx.content = crate::rig::schema::FixtureContent::Effect {
+            effect_id: "amber_swirl".into(),
+            params: crate::modulators::ModParams::new(),
+            palette: "amber".into(),
+        };
+        p.rig.fixtures = vec![fx];
+        let ft = LearnTarget::FixtureParam {
+            fixture_id: crate::rig::schema::RigFixtureId(5),
+            key: "brightness".into(),
+        };
+        let lfo = Modulator::Sine {
+            period_s: 4.0,
+            amp: 0.5,
+            phase: 0.0,
+            offset: 0.5,
+        };
+        let before = serde_json::to_value(&p).unwrap();
+        let rev = p
+            .bind_param_mutation(&ft, lfo.clone())
+            .expect("fixture target resolves")
+            .apply(&mut p);
+        let crate::rig::schema::FixtureContent::Effect { params, .. } = &p.rig.fixtures[0].content
+        else {
+            panic!("effect")
+        };
+        let mut resolved = std::collections::HashMap::new();
+        crate::modulators::resolve_params_into(params, 1.0, 120.0, &mut resolved);
+        let a = resolved["brightness"];
+        crate::modulators::resolve_params_into(params, 3.0, 120.0, &mut resolved);
+        assert!(
+            (a - resolved["brightness"]).abs() > 0.5,
+            "LFO moves the param"
+        );
+        rev.apply(&mut p);
+        assert_eq!(serde_json::to_value(&p).unwrap(), before);
+
+        // Effect-chain target still works through the same builder.
+        p.layers[0].effects.push(crate::effects::EffectNode {
+            enabled: true,
+            effect: crate::effects::Effect::Color {
+                hue: Modulator::Static(0.0),
+                saturation: Modulator::Static(1.0),
+                brightness: Modulator::Static(0.0),
+                contrast: Modulator::Static(1.0),
+            },
+        });
+        let et = LearnTarget::Effect {
+            layer_idx: 0,
+            effect_idx: 0,
+            field: ModulatorField::ColorHue,
+        };
+        assert!(matches!(
+            p.bind_param_mutation(&et, Modulator::Static(0.3)),
+            Some(Mutation::SetModulator(_))
+        ));
+
+        // Vanished / mismatched targets resolve to None, never panic.
+        let gone = [
+            LearnTarget::PatternParam {
+                layer_idx: 0, // an Svg layer
+                key: "arms".into(),
+            },
+            LearnTarget::PatternParam {
+                layer_idx: 99,
+                key: "arms".into(),
+            },
+            LearnTarget::FixtureParam {
+                fixture_id: crate::rig::schema::RigFixtureId(404),
+                key: "speed".into(),
+            },
+            LearnTarget::Effect {
+                layer_idx: 0,
+                effect_idx: 0,
+                field: ModulatorField::BlurRadius, // not a Color field
+            },
+        ];
+        for t in gone {
+            assert!(
+                p.bind_param_mutation(&t, Modulator::Static(1.0)).is_none(),
+                "{t:?}"
+            );
+        }
     }
 
     /// Whole-enum Reverse (CLAUDE.md rule 1): switching `FixtureContent`
@@ -4779,8 +5271,7 @@ mod tests {
         p.rig.fixtures = vec![fixture];
         let before = serde_json::to_value(&p).unwrap();
 
-        let mut params = std::collections::HashMap::new();
-        params.insert("speed".to_string(), 0.5f32);
+        let params = crate::modulators::statics([("speed", 0.5f32)]);
         let new_content = crate::rig::schema::FixtureContent::Effect {
             effect_id: "chase".to_string(),
             params,
@@ -5265,6 +5756,65 @@ mod tests {
             !m.needs_layer_rebuild(),
             "SetFxLayerParams must not need layer rebuild"
         );
+    }
+
+    /// 009-T2.3 — `SetPatternLayerParams` / `SetPatternLayerPalette`
+    /// apply + undo are byte-exact, touch only their field, are undoable
+    /// and need no layer rebuild (they flow through the per-layer uniform /
+    /// palette re-upload each frame).
+    #[test]
+    fn pattern_layer_params_and_palette_round_trip() {
+        let mut p = fresh_project();
+        p.layers.push(crate::project::schema::layer_from_pattern(
+            "pat",
+            "amber_swirl",
+            crate::modulators::statics([("speed", 0.1_f32)]),
+            3,
+            "",
+        ));
+        let idx = p.layers.len() - 1;
+        let before = serde_json::to_value(&p).unwrap();
+
+        let m = p.set_pattern_layer_params_mutation(
+            idx,
+            crate::modulators::statics([("speed", 1.5_f32), ("arms", 4.0)]),
+        );
+        assert!(!m.is_non_undoable());
+        assert!(!m.needs_layer_rebuild());
+        let rev = m.apply(&mut p);
+        let crate::project::schema::LayerKind::Pattern { params, seed, .. } = &p.layers[idx].kind
+        else {
+            panic!("still Pattern");
+        };
+        assert_eq!(
+            (
+                params["speed"].as_static(),
+                params["arms"].as_static(),
+                *seed
+            ),
+            (Some(1.5), Some(4.0), 3)
+        );
+        rev.apply(&mut p);
+        assert_eq!(serde_json::to_value(&p).unwrap(), before);
+
+        let m = p.set_pattern_layer_palette_mutation(idx, "fire");
+        assert!(!m.needs_layer_rebuild());
+        let rev = m.apply(&mut p);
+        assert!(matches!(
+            &p.layers[idx].kind,
+            crate::project::schema::LayerKind::Pattern { palette, .. } if palette == "fire"
+        ));
+        rev.apply(&mut p);
+        assert_eq!(serde_json::to_value(&p).unwrap(), before);
+    }
+
+    /// 009-T2.3 — the Pattern param mutation refuses other kinds loudly,
+    /// like `SetFxLayerParams` (F14: the dispatch site guards).
+    #[test]
+    #[should_panic(expected = "not Pattern")]
+    fn set_pattern_layer_params_panics_on_other_kinds() {
+        let p = fresh_project();
+        let _ = p.set_pattern_layer_params_mutation(0, Default::default());
     }
 
     /// 003-T3.28 — overrides are user-driven and Cmd-Z reversible.
@@ -5776,6 +6326,50 @@ mod tests {
                 "undo failed for {start} → {target}"
             );
         }
+    }
+
+    /// Runtime display picker — `SetOutputTargetMonitor` writes index **and**
+    /// UUID, and undo restores both (a UUID-only reverse would leave the
+    /// index pointing at the new display; an index-only reverse would keep
+    /// the new UUID winning at the next load).
+    #[test]
+    fn output_target_monitor_apply_undo_round_trip() {
+        let mut p = fresh_project();
+        {
+            let t = p.primary_output_target_mut();
+            t.fallback_index = 0;
+            t.uuid = Some("OLD-UUID".to_string());
+        }
+        let before = serde_json::to_value(&p).unwrap();
+
+        let m = p.set_output_target_monitor_mutation(0, 1, Some("EPSON-UUID".to_string()));
+        let reverse = m.apply(&mut p);
+        assert_eq!(p.primary_output_target().fallback_index, 1);
+        assert_eq!(
+            p.primary_output_target().uuid.as_deref(),
+            Some("EPSON-UUID")
+        );
+
+        // Redo storage must describe the post-apply state exactly.
+        let Mutation::SetOutputTargetMonitor(ref payload) = reverse else {
+            panic!("reverse of SetOutputTargetMonitor must stay in-variant");
+        };
+        assert_eq!(payload.old, (1, Some("EPSON-UUID".to_string())));
+        assert_eq!(payload.new, (0, Some("OLD-UUID".to_string())));
+
+        reverse.apply(&mut p);
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            before,
+            "undo must be byte-exact"
+        );
+
+        // Picking a display the platform reports no UUID for clears the
+        // stale one — otherwise the loader's UUID-first rule would snap the
+        // output back to the previous projector on the next launch.
+        let m = p.set_output_target_monitor_mutation(0, 1, None);
+        m.apply(&mut p);
+        assert_eq!(p.primary_output_target().uuid, None);
     }
 
     // ── V31.6.1 ── mute / solo Mutation tests ────────────────────────────────
@@ -6469,6 +7063,24 @@ mod tests {
         /// Categories of mutation the harness generates.
         #[derive(Clone, Debug)]
         enum MutationKind {
+            /// 009-T2.3 — turn the last layer into an arbitrary `Pattern`
+            /// kind (whole-enum `SetLayerKind`), so the Pattern variant is
+            /// in the round-trip harness with arbitrary id / params / seed
+            /// / palette.
+            SetLayerKindPattern {
+                pattern_pick: u8,
+                params: Vec<(u8, f32)>,
+                seed: u64,
+                palette_pick: u8,
+            },
+            /// 009-T2.3 — params of the first Pattern layer (no-op when
+            /// there is none).
+            SetPatternLayerParams {
+                speed: f32,
+                arms: f32,
+            },
+            /// 009-T2.3 — palette of the first Pattern layer.
+            SetPatternLayerPalette(u8),
             Gamma(f32),
             Brightness(f32),
             Contrast(f32),
@@ -6538,6 +7150,10 @@ mod tests {
             },
             /// 003-T1.39 — set output monitor index.
             OutputMonitorIndex(usize),
+            OutputTargetMonitor {
+                index: usize,
+                uuid: Option<String>,
+            },
             /// T3.0c — set a single warp grid corner.
             LayerWarpCorner {
                 r_pick: u32,
@@ -6553,6 +7169,8 @@ mod tests {
             ProjectContrastOverride(Option<f32>),
             /// V31.6.1 — toggle a layer's muted flag.
             LayerMuted(bool),
+            /// 009-T4.1 — replace layer 0's outputs (projector, leds).
+            LayerOutputs(bool, bool),
             /// V31.6.1 — set the project-level solo index (`None` to clear).
             LayerSolo(Option<usize>),
             /// V31.7.2 — set the quantize-bars field (`None` = off; `Some(1/2/4/8)` = quantized).
@@ -6716,7 +7334,72 @@ mod tests {
         }
 
         fn to_mutation(kind: &MutationKind, project: &Project) -> Mutation {
+            const PATTERN_IDS: [&str; 3] = ["amber_swirl", "plasma", "not_installed"];
+            const PALETTES: [&str; 3] = ["", "amber", "fire"];
+            let first_pattern = || {
+                project.layers.iter().position(|l| {
+                    matches!(l.kind, crate::project::schema::LayerKind::Pattern { .. })
+                })
+            };
             match kind {
+                MutationKind::SetLayerKindPattern {
+                    pattern_pick,
+                    params,
+                    seed,
+                    palette_pick,
+                } => {
+                    let Some(layer_idx) = project.layers.len().checked_sub(1) else {
+                        return project.set_gamma_mutation(project.gamma);
+                    };
+                    Mutation::SetLayerKind(SetLayerKind {
+                        layer_idx,
+                        new: crate::project::schema::LayerKind::Pattern {
+                            pattern_id: PATTERN_IDS[*pattern_pick as usize % 3].to_string(),
+                            // 009-T5.4a — Modulator values, both Static and
+                            // a bound shape (whole-map Reverse must restore
+                            // the variant, not just the number).
+                            params: params
+                                .iter()
+                                .map(|(k, v)| {
+                                    let m = if k % 3 == 0 {
+                                        crate::modulators::Modulator::MidiBound {
+                                            cc: *k,
+                                            channel: k % 16,
+                                            scale: *v,
+                                            offset: 0.0,
+                                        }
+                                    } else {
+                                        crate::modulators::Modulator::Static(*v)
+                                    };
+                                    (format!("p{}", k % 8), m)
+                                })
+                                .collect(),
+                            seed: *seed,
+                            palette: PALETTES[*palette_pick as usize % 3].to_string(),
+                            // 009-T3.5 — both the empty (built-in) and a
+                            // stored-hash shape.
+                            source_hash: if palette_pick % 2 == 0 {
+                                String::new()
+                            } else {
+                                format!("{seed:016x}")
+                            },
+                        },
+                        old: project.layers[layer_idx].kind.clone(),
+                    })
+                }
+                MutationKind::SetPatternLayerParams { speed, arms } => match first_pattern() {
+                    Some(i) => project.set_pattern_layer_params_mutation(
+                        i,
+                        crate::modulators::statics([("speed", *speed), ("arms", *arms)]),
+                    ),
+                    None => project.set_gamma_mutation(project.gamma),
+                },
+                MutationKind::SetPatternLayerPalette(pick) => match first_pattern() {
+                    Some(i) => {
+                        project.set_pattern_layer_palette_mutation(i, PALETTES[*pick as usize % 3])
+                    }
+                    None => project.set_gamma_mutation(project.gamma),
+                },
                 MutationKind::Gamma(v) => project.set_gamma_mutation(*v),
                 MutationKind::Brightness(v) => project.set_brightness_mutation(*v),
                 MutationKind::Contrast(v) => project.set_contrast_mutation(*v),
@@ -7001,6 +7684,10 @@ mod tests {
                 MutationKind::OutputMonitorIndex(v) => {
                     project.set_output_monitor_index_mutation(*v)
                 }
+                // Runtime display picker — per-output index + UUID re-bind.
+                MutationKind::OutputTargetMonitor { index, uuid } => {
+                    project.set_output_target_monitor_mutation(0, *index, uuid.clone())
+                }
                 // T3.0c — warp corner pin.
                 MutationKind::LayerWarpCorner {
                     r_pick,
@@ -7037,6 +7724,19 @@ mod tests {
                         project.set_gamma_mutation(project.gamma) // no-op fallback
                     } else {
                         project.set_layer_muted_mutation(0, *v)
+                    }
+                }
+                MutationKind::LayerOutputs(projector, leds) => {
+                    if project.layers.is_empty() {
+                        project.set_gamma_mutation(project.gamma) // no-op fallback
+                    } else {
+                        project.set_layer_outputs_mutation(
+                            0,
+                            crate::project::schema::LayerOutputs {
+                                projector: *projector,
+                                leds: *leds,
+                            },
+                        )
                     }
                 }
                 MutationKind::LayerSolo(v) => {
@@ -7255,9 +7955,9 @@ mod tests {
                         project.set_gamma_mutation(project.gamma) // no-op fallback
                     } else {
                         use crate::rig::schema::{
-                            FixtureContent, FixtureKind, Patch, Placement, RigFixture,
+                            FixtureContent, FixtureKind, Patch, Placement, RigFixture, RowSpan,
                         };
-                        let kind = match kind_pick % 3 {
+                        let kind = match kind_pick % 4 {
                             0 => FixtureKind::Strip {
                                 count: 30,
                                 reverse: false,
@@ -7267,6 +7967,25 @@ mod tests {
                                 rows: 8,
                                 wiring: Default::default(),
                                 origin: Default::default(),
+                            },
+                            // 010-T0.3 — a `Rows` fixture with both `y`
+                            // regimes and a reversed span, so the undo
+                            // round-trip sees every `RowSpan` field.
+                            2 => FixtureKind::Rows {
+                                rows: vec![
+                                    RowSpan {
+                                        len: 12,
+                                        reverse: false,
+                                        x: 0.0,
+                                        y: Some(0.25),
+                                    },
+                                    RowSpan {
+                                        len: 5,
+                                        reverse: true,
+                                        x: -0.1,
+                                        y: None,
+                                    },
+                                ],
                             },
                             _ => FixtureKind::Group { group_id: 1 },
                         };
@@ -7355,6 +8074,7 @@ mod tests {
                                     universe: *universe,
                                     start_channel: *start_channel,
                                     color_order,
+                                    transfer: crate::rig::schema::Transfer::LEGACY,
                                 },
                             )
                             .expect("fixture present: just read from project.rig.fixtures")
@@ -7696,6 +8416,24 @@ mod tests {
             // Float ranges match the existing slider widgets so
             // debug_assert!s stay well-defined (no NaN).
             prop_oneof![
+                // 009-T2.3 — Pattern layers: arbitrary kind, params, palette.
+                (
+                    any::<u8>(),
+                    proptest::collection::vec((any::<u8>(), -10.0_f32..=10.0), 0..6),
+                    any::<u64>(),
+                    any::<u8>(),
+                )
+                    .prop_map(|(pattern_pick, params, seed, palette_pick)| {
+                        MutationKind::SetLayerKindPattern {
+                            pattern_pick,
+                            params,
+                            seed,
+                            palette_pick,
+                        }
+                    }),
+                (0.0_f32..=2.0, 1.0_f32..=8.0)
+                    .prop_map(|(speed, arms)| MutationKind::SetPatternLayerParams { speed, arms }),
+                any::<u8>().prop_map(MutationKind::SetPatternLayerPalette),
                 (0.2_f32..=4.0).prop_map(MutationKind::Gamma),
                 (-1.0_f32..=1.0).prop_map(MutationKind::Brightness),
                 (0.0_f32..=4.0).prop_map(MutationKind::Contrast),
@@ -7749,6 +8487,8 @@ mod tests {
                 .prop_map(|vertices| MutationKind::SetMaskPolygon { vertices }),
                 // 003-T1.39 — output monitor index coverage.
                 (0usize..=4).prop_map(MutationKind::OutputMonitorIndex),
+                (0usize..=4, proptest::option::of("[A-F0-9]{8}"))
+                    .prop_map(|(index, uuid)| MutationKind::OutputTargetMonitor { index, uuid }),
                 // T3.0c — warp corner pin coverage.
                 (any::<u32>(), any::<u32>(), 0.0_f32..=1.0, 0.0_f32..=1.0).prop_map(
                     |(r_pick, c_pick, x, y)| MutationKind::LayerWarpCorner {
@@ -7769,6 +8509,7 @@ mod tests {
                     .prop_map(MutationKind::ProjectContrastOverride),
                 // V31.6.1 — mute / solo round-trip coverage.
                 any::<bool>().prop_map(MutationKind::LayerMuted),
+                (any::<bool>(), any::<bool>()).prop_map(|(p, l)| MutationKind::LayerOutputs(p, l)),
                 // Solo index: None (clear) or Some(0..=2) (fresh_project has 1 layer;
                 // to_mutation clamps to a valid index or falls back to 0 when layers > 0).
                 proptest::option::weighted(0.5, 0usize..=2).prop_map(MutationKind::LayerSolo),

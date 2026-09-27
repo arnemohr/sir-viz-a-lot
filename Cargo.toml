@@ -25,6 +25,9 @@ smallvec = "1"
 # GPU + windowing
 winit = "0.30"
 wgpu  = "29"
+# 009-T3.1 — runtime WGSL validation of user patterns (the same 29.0.3 wgpu
+# already links; `wgsl-in` only). WGSL text still goes to wgpu as text (F7).
+naga = { version = "29", features = ["wgsl-in"] }
 
 # Immediate-mode UI on the same wgpu device
 egui       = "0.34"

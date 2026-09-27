@@ -43,6 +43,9 @@ pub mod tap;
 // has not yet wired every item to a call site; suppress the false-positive
 // lint (mirrors `src/calibration/mod.rs`'s identical situation).
 #[allow(unused_imports)]
-pub use effects::{AudioBands, EffectInput, Palette, ParamDesc, Params, StripEffect};
+pub use effects::{
+    AudioBands, DynStateful, EffectInput, EffectRef, Palette, ParamDesc, Params, StepEffect,
+    StripEffect,
+};
 #[allow(unused_imports)]
 pub use tap::{CANVAS_SAMPLE_PARAMS, CanvasTap, EdgeMode};

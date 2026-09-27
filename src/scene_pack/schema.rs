@@ -50,6 +50,37 @@ pub struct ScenePackManifest {
     pub created_at: String,
     /// List of scene templates included in this pack.
     pub templates: Vec<ScenePackTemplate>,
+    /// 009-T3.5 — the **user** patterns (`LayerKind::Pattern` ids that are
+    /// not built-ins) the templates reference, embedded as source so the
+    /// pack renders on a machine without them. Built-ins ship with rmap and
+    /// are never bundled. Absent in older packs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<BundledPattern>,
+}
+
+/// 009-T3.5 — one user pattern file carried inside a scene pack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BundledPattern {
+    /// The `@pattern` id (informational; import re-reads it from `source`).
+    pub id: String,
+    /// The whole `.wgsl` file.
+    pub source: String,
+}
+
+/// What [`ScenePackManifest::install_patterns`] did with one bundled file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatternInstall {
+    /// Written to `<patterns dir>/<id>.wgsl`.
+    Installed(String),
+    /// The same source is already installed.
+    Unchanged(String),
+    /// A different file with this id is already installed; the local one
+    /// is kept (the operator decides — the layer's hash check will flag
+    /// the difference).
+    KeptLocal(String),
+    /// The bundled source does not validate, or its id is a built-in's;
+    /// not installed.
+    Rejected { id: String, reason: String },
 }
 
 impl ScenePackManifest {
@@ -65,7 +96,99 @@ impl ScenePackManifest {
             author: author.into(),
             created_at: iso8601_now(),
             templates: Vec::new(),
+            patterns: Vec::new(),
         }
+    }
+
+    /// 009-T3.5 — embed every user pattern the templates reference, from
+    /// `registry` (built-ins are skipped: they ship with rmap). Returns the
+    /// ids that are referenced but not installed here (their layers would
+    /// render transparent on the other machine too).
+    pub fn bundle_user_patterns(
+        &mut self,
+        registry: &crate::render::patterns::PatternRegistry,
+    ) -> Vec<String> {
+        use crate::project::schema::LayerKind;
+        use crate::render::patterns::PatternOrigin;
+        let mut missing = Vec::new();
+        for tmpl in &self.templates {
+            let LayerKind::Pattern { pattern_id, .. } = &tmpl.layer.kind else {
+                continue;
+            };
+            if self.patterns.iter().any(|p| &p.id == pattern_id) {
+                continue;
+            }
+            match registry.find(pattern_id) {
+                Some(e) if e.origin == PatternOrigin::User => self.patterns.push(BundledPattern {
+                    id: pattern_id.clone(),
+                    source: e.def.source.clone(),
+                }),
+                Some(_) => {}
+                None => {
+                    if !missing.contains(pattern_id) {
+                        missing.push(pattern_id.clone());
+                    }
+                }
+            }
+        }
+        missing
+    }
+
+    /// 009-T3.5 — install the bundled patterns into `patterns_dir`
+    /// (created if missing). Each source is validated first; an id that is
+    /// a built-in's or already installed with a different source is not
+    /// written. The folder watcher (or the next start) picks the new files
+    /// up. Never panics; I/O failures are `Rejected`.
+    pub fn install_patterns(&self, patterns_dir: &Path) -> Vec<PatternInstall> {
+        use crate::render::patterns::{registry, validate_pattern};
+        let mut out = Vec::new();
+        if !self.patterns.is_empty() {
+            if let Err(e) = std::fs::create_dir_all(patterns_dir) {
+                return self
+                    .patterns
+                    .iter()
+                    .map(|p| PatternInstall::Rejected {
+                        id: p.id.clone(),
+                        reason: format!("cannot create {}: {e}", patterns_dir.display()),
+                    })
+                    .collect();
+            }
+        }
+        for b in &self.patterns {
+            let def = match validate_pattern(&b.source) {
+                Ok(v) => v.def,
+                Err(e) => {
+                    out.push(PatternInstall::Rejected {
+                        id: b.id.clone(),
+                        reason: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            // The id comes from the source (manifest charset: no path
+            // separators), never from the manifest field.
+            let id = def.id;
+            if registry::read_global().is_builtin(&id) {
+                out.push(PatternInstall::Rejected {
+                    reason: format!("'{id}' is a built-in pattern id"),
+                    id,
+                });
+                continue;
+            }
+            let path = patterns_dir.join(format!("{id}.wgsl"));
+            match std::fs::read_to_string(&path) {
+                Ok(existing) if existing == b.source => out.push(PatternInstall::Unchanged(id)),
+                Ok(_) => out.push(PatternInstall::KeptLocal(id)),
+                Err(_) => match std::fs::write(&path, &b.source) {
+                    Ok(()) => out.push(PatternInstall::Installed(id)),
+                    Err(e) => out.push(PatternInstall::Rejected {
+                        id,
+                        reason: format!("write {}: {e}", path.display()),
+                    }),
+                },
+            }
+        }
+        out
     }
 
     /// Export this manifest + the referenced assets from `asset_root` to
@@ -133,6 +256,16 @@ impl ScenePackManifest {
     ///
     /// Extracts to `dest_dir/<pack_id>/`.  Returns the loaded manifest.
     /// If `dest_dir/<pack_id>/` already exists, it is replaced.
+    ///
+    /// **Zip-slip guard (009-T4 security fix).** The archive is untrusted
+    /// (packs are shared between machines, and since 009-T3.5 they carry
+    /// user pattern files). `pack_id` must be one plain path component —
+    /// it names a directory this function deletes — and every entry name
+    /// must resolve inside the pack directory: absolute paths, drive
+    /// prefixes, `..` components, backslashes and NUL are refused with
+    /// [`ScenePackError::UnsafePath`]. Every name is checked **before**
+    /// anything is removed or written, so a rejected archive touches
+    /// nothing on disk.
     pub fn import(
         path: &Path,
         dest_dir: &Path,
@@ -151,7 +284,31 @@ impl ScenePackManifest {
             serde_json::from_str(&buf).map_err(|e| ScenePackError::Parse(e.to_string()))?
         };
 
+        if !is_plain_component(&manifest.pack_id) {
+            return Err(ScenePackError::UnsafePath(format!(
+                "pack_id {:?} is not a plain directory name",
+                manifest.pack_id
+            )));
+        }
         let pack_dir = dest_dir.join(&manifest.pack_id);
+
+        // Resolve (and so validate) every entry before touching the disk.
+        let mut targets: Vec<(usize, PathBuf, bool)> = Vec::with_capacity(zip.len());
+        for i in 0..zip.len() {
+            let entry = zip
+                .by_index(i)
+                .map_err(|e| ScenePackError::Zip(e.to_string()))?;
+            let rel = safe_entry_path(entry.name())?;
+            // Belt and braces: the zip crate's own check must agree.
+            if entry.enclosed_name().is_none() {
+                return Err(ScenePackError::UnsafePath(entry.name().to_string()));
+            }
+            let dest_path = pack_dir.join(&rel);
+            if !dest_path.starts_with(&pack_dir) {
+                return Err(ScenePackError::UnsafePath(entry.name().to_string()));
+            }
+            targets.push((i, dest_path, entry.is_dir()));
+        }
 
         // Remove existing pack dir if present (same-ID re-import = replace).
         if pack_dir.exists() {
@@ -159,15 +316,13 @@ impl ScenePackManifest {
         }
         std::fs::create_dir_all(&pack_dir).map_err(|e| ScenePackError::Io(e.to_string()))?;
 
-        // Extract all entries.
-        for i in 0..zip.len() {
+        // Extract all entries (names already validated above).
+        for (i, dest_path, is_dir) in targets {
             let mut entry = zip
                 .by_index(i)
                 .map_err(|e| ScenePackError::Zip(e.to_string()))?;
-            let entry_name = entry.name().to_string();
-            let dest_path = pack_dir.join(entry_name.replace('/', std::path::MAIN_SEPARATOR_STR));
 
-            if entry.is_dir() {
+            if is_dir {
                 std::fs::create_dir_all(&dest_path)
                     .map_err(|e| ScenePackError::Io(e.to_string()))?;
             } else {
@@ -206,6 +361,40 @@ pub enum ScenePackError {
     /// The zip does not contain `manifest.json` at its root.
     #[error("scene pack is missing manifest.json")]
     MissingManifest,
+    /// An entry name (or the manifest's `pack_id`) would resolve outside
+    /// the pack directory — absolute, `..`, drive prefix, backslash or NUL
+    /// (zip-slip). Nothing was extracted.
+    #[error("scene pack entry escapes the pack directory: {0}")]
+    UnsafePath(String),
+}
+
+/// `true` when `s` is a single, ordinary path component: non-empty, not
+/// `.` / `..`, and free of `/`, `\`, `:` and NUL.
+fn is_plain_component(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', ':', '\0'])
+}
+
+/// Turn a zip entry name (always `/`-separated) into a relative path that
+/// cannot leave its parent: every component must pass
+/// [`is_plain_component`] (a trailing `/` for directory entries and `.`
+/// segments are tolerated), and the name must not be absolute.
+fn safe_entry_path(name: &str) -> Result<PathBuf, ScenePackError> {
+    let unsafe_path = || ScenePackError::UnsafePath(name.to_string());
+    if name.starts_with('/') || name.contains(['\\', '\0']) {
+        return Err(unsafe_path());
+    }
+    let mut rel = PathBuf::new();
+    for part in name.split('/') {
+        match part {
+            "" | "." => continue,
+            p if is_plain_component(p) => rel.push(p),
+            _ => return Err(unsafe_path()),
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        return Err(unsafe_path());
+    }
+    Ok(rel)
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +431,130 @@ fn iso8601_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- zip-slip guard (009-T4 security fix) ---
+
+    #[test]
+    fn safe_entry_path_accepts_ordinary_names() {
+        assert_eq!(
+            safe_entry_path("manifest.json").unwrap(),
+            PathBuf::from("manifest.json")
+        );
+        assert_eq!(
+            safe_entry_path("assets/0/a b.svg").unwrap(),
+            PathBuf::from("assets").join("0").join("a b.svg")
+        );
+        assert_eq!(
+            safe_entry_path("assets/./0/").unwrap(),
+            PathBuf::from("assets").join("0")
+        );
+        assert_eq!(
+            safe_entry_path("dots..in..name.txt").unwrap(),
+            PathBuf::from("dots..in..name.txt")
+        );
+    }
+
+    #[test]
+    fn safe_entry_path_rejects_escapes() {
+        for bad in [
+            "../evil.wgsl",
+            "assets/../../evil",
+            "assets/0/..",
+            "..",
+            "/etc/passwd",
+            "/Users/x/Library/Application Support/rmap/patterns/p.wgsl",
+            "C:/Windows/evil",
+            "assets\\..\\..\\evil",
+            "nul\0byte",
+            "",
+            "./",
+        ] {
+            assert!(
+                matches!(safe_entry_path(bad), Err(ScenePackError::UnsafePath(_))),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    /// Write a zip whose manifest has `pack_id` and which carries one extra
+    /// entry named `entry`.
+    fn malicious_zip(path: &Path, pack_id: &str, entry: &str) {
+        use std::io::Write;
+        let mut m = ScenePackManifest::new("Evil", "CI");
+        m.pack_id = pack_id.to_string();
+        let f = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("manifest.json", opts).unwrap();
+        zip.write_all(serde_json::to_string(&m).unwrap().as_bytes())
+            .unwrap();
+        zip.start_file(entry, opts).unwrap();
+        zip.write_all(b"pwned").unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn import_refuses_zip_slip_entries_and_writes_nothing() {
+        let base = std::env::temp_dir().join(format!("rmap-zipslip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dest = base.join("packs");
+        std::fs::create_dir_all(&dest).unwrap();
+        for (i, entry) in [
+            "../escaped.txt",
+            "assets/../../escaped.txt",
+            "/tmp/rmap-zipslip-absolute.txt",
+            "assets\\..\\..\\escaped.txt",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let zip_path = base.join(format!("evil{i}.zip"));
+            malicious_zip(&zip_path, "pack_ok", entry);
+            let r = ScenePackManifest::import(&zip_path, &dest);
+            assert!(
+                matches!(r, Err(ScenePackError::UnsafePath(_))),
+                "{entry:?}: expected UnsafePath, got {r:?}"
+            );
+            assert!(!base.join("escaped.txt").exists(), "{entry:?} escaped");
+            assert!(!dest.join("escaped.txt").exists(), "{entry:?} escaped");
+            assert!(
+                !dest.join("pack_ok").exists(),
+                "{entry:?}: nothing is extracted from a rejected pack"
+            );
+        }
+        assert!(!Path::new("/tmp/rmap-zipslip-absolute.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The manifest's `pack_id` names a directory `import` deletes, so it
+    /// must not be able to point anywhere else.
+    #[test]
+    fn import_refuses_a_traversing_pack_id_without_deleting_anything() {
+        let base = std::env::temp_dir().join(format!("rmap-zipslip-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dest = base.join("packs");
+        std::fs::create_dir_all(&dest).unwrap();
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), b"keep").unwrap();
+        for (i, id) in ["../victim", "..", "/tmp", "a/b", "", "."]
+            .iter()
+            .enumerate()
+        {
+            let zip_path = base.join(format!("evil-id{i}.zip"));
+            malicious_zip(&zip_path, id, "assets/0/x.svg");
+            let r = ScenePackManifest::import(&zip_path, &dest);
+            assert!(
+                matches!(r, Err(ScenePackError::UnsafePath(_))),
+                "pack_id {id:?}: expected UnsafePath, got {r:?}"
+            );
+            assert!(
+                victim.join("keep.txt").exists(),
+                "pack_id {id:?} deleted the victim"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// P7.10.1 — `ScenePackManifest` round-trips through JSON.
     #[test]
@@ -313,5 +626,98 @@ mod tests {
             matches!(result, Err(ScenePackError::Io(_))),
             "missing file must return Io error"
         );
+    }
+
+    /// 009-T3.5 — export bundles the referenced user pattern (and not a
+    /// built-in), the bundle survives the zip, and import installs it into
+    /// the patterns folder: once as `Installed`, again as `Unchanged`, and
+    /// a different local file with that id is kept.
+    #[test]
+    fn user_patterns_travel_with_the_pack() {
+        use crate::project::schema::layer_from_pattern;
+        use crate::render::patterns::PatternRegistry;
+        let src = "// @pattern pack_mine \"Mine\"\nfn pattern(p: PatternIn) -> vec4<f32> {\n    return vec4<f32>(palette(p.pos.x).rgb, 1.0);\n}\n";
+        let mut reg = PatternRegistry::with_builtins();
+        reg.insert_user(src).unwrap();
+
+        let mut m = ScenePackManifest::new("Patterns", "CI");
+        for (name, id) in [
+            ("user", "pack_mine"),
+            ("builtin", "amber_swirl"),
+            ("gone", "pack_gone"),
+        ] {
+            m.templates.push(ScenePackTemplate {
+                name: name.into(),
+                layer: layer_from_pattern(name, id, Default::default(), 0, ""),
+                asset_paths: vec![],
+            });
+        }
+        let missing = m.bundle_user_patterns(&reg);
+        assert_eq!(missing, vec!["pack_gone".to_string()]);
+        assert_eq!(m.patterns.len(), 1, "built-ins are never bundled");
+        assert_eq!(m.patterns[0].source, src);
+
+        let base = std::env::temp_dir().join(format!("rmap-t35-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let zip = base.join("p.rmap-scene-pack.zip");
+        m.export(&zip, &base).unwrap();
+        let (back, _) = ScenePackManifest::import(&zip, &base.join("packs")).unwrap();
+        assert_eq!(back.patterns, m.patterns);
+
+        let dir = base.join("patterns");
+        assert_eq!(
+            back.install_patterns(&dir),
+            vec![PatternInstall::Installed("pack_mine".into())]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("pack_mine.wgsl")).unwrap(),
+            src
+        );
+        assert_eq!(
+            back.install_patterns(&dir),
+            vec![PatternInstall::Unchanged("pack_mine".into())]
+        );
+        std::fs::write(
+            dir.join("pack_mine.wgsl"),
+            src.replace("p.pos.x", "p.pos.y"),
+        )
+        .unwrap();
+        assert_eq!(
+            back.install_patterns(&dir),
+            vec![PatternInstall::KeptLocal("pack_mine".into())]
+        );
+
+        // A bundled built-in id or a broken source is rejected, not written.
+        let mut evil = back.clone();
+        evil.patterns = vec![
+            BundledPattern {
+                id: "x".into(),
+                source: src.replace("pack_mine", "amber_swirl"),
+            },
+            BundledPattern {
+                id: "broken".into(),
+                source: "// @pattern broken \"B\"\nfn nope() {}\n".into(),
+            },
+        ];
+        let r = evil.install_patterns(&dir);
+        assert!(
+            r.iter()
+                .all(|i| matches!(i, PatternInstall::Rejected { .. })),
+            "{r:?}"
+        );
+        assert!(!dir.join("amber_swirl.wgsl").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Packs written before 009-T3.5 have no `patterns` field.
+    #[test]
+    fn old_manifest_without_patterns_loads() {
+        let m = ScenePackManifest::new("Old", "CI");
+        let mut v = serde_json::to_value(&m).unwrap();
+        assert!(v.get("patterns").is_none(), "empty list not written");
+        v.as_object_mut().unwrap().remove("patterns");
+        let back: ScenePackManifest = serde_json::from_value(v).unwrap();
+        assert!(back.patterns.is_empty());
     }
 }

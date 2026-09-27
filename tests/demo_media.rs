@@ -238,3 +238,88 @@ fn v14_canvas_sample_project_with_a_cue_loads_recalls_and_resaves_at_v15() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 009-T1.10 — the spec-009 §Verification migration bullet on a real v15
+/// file: the shipped `led-wall` demo is still v15 on disk. With a cue whose
+/// snapshot is that v15 project, it loads, every fixture (and the cue's
+/// nested rig) gets `transfer.gamma 1.0`, the cue recalls, the Art-Net
+/// bytes for a mid-grey frame are the raw bytes they were before v16, and a
+/// fixture patched fresh (`Transfer::default()`, 2.2) curves them.
+#[test]
+fn v15_led_wall_with_a_cue_migrates_to_identity_transfer_and_keeps_its_bytes() {
+    use rmap::rig::effects::Rgb;
+    use rmap::rig::mapper::build_rig_frames;
+    use rmap::rig::schema::Transfer;
+
+    let source = demos_dir().join("led-wall.rmap.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&source).expect("read led-wall"))
+            .expect("parse led-wall");
+    assert_eq!(
+        value["schema_version"],
+        serde_json::json!(15),
+        "demo is the v15 fixture"
+    );
+    assert!(
+        value["rig"]["fixtures"][0]["patch"]
+            .get("transfer")
+            .is_none(),
+        "a v15 patch has no transfer"
+    );
+    let snapshot = value.clone();
+    value["cues"] = serde_json::json!([{ "name": "cue-1", "snapshot": snapshot }]);
+
+    let dir = std::env::temp_dir().join(format!("rmap_009_t1_10_migration_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("v15-led-wall.rmap.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+    let mut project = Project::load(&path).expect("v15 led-wall must load");
+    assert_eq!(project.schema_version, CURRENT_SCHEMA_VERSION);
+    assert!(!project.rig.fixtures.is_empty());
+    for f in &project.rig.fixtures {
+        assert_eq!(f.patch.transfer.gamma, 1.0, "{}: migrated gamma", f.name);
+    }
+
+    let snapshot = project.cues[0].snapshot.clone();
+    rmap::project::restore_scene(&mut project, &snapshot).expect("cue recalls");
+    for f in &project.rig.fixtures {
+        assert_eq!(f.patch.transfer.gamma, 1.0, "{}: recalled gamma", f.name);
+    }
+
+    let grey = |rig: &rmap::rig::schema::Rig| {
+        let colors: Vec<_> = rig
+            .fixtures
+            .iter()
+            .map(|f| (f.id, vec![Rgb(128, 128, 128); f.pixel_count() as usize]))
+            .collect();
+        build_rig_frames(rig, &colors)
+    };
+    let bytes: Vec<u8> = grey(&project.rig)
+        .frames
+        .iter()
+        .flat_map(|u| u.data)
+        .collect();
+    assert!(bytes.contains(&128), "patched channels carry the colour");
+    assert!(
+        bytes.iter().all(|b| *b == 0 || *b == 128),
+        "gamma 1.0 must send the raw pre-v16 bytes"
+    );
+
+    // A freshly patched fixture defaults to the LED curve.
+    assert_eq!(Transfer::default().gamma, 2.2);
+    let mut fresh = project.rig.clone();
+    fresh.fixtures[0].patch.transfer = Transfer::default();
+    let curved: Vec<u8> = grey(&fresh).frames.iter().flat_map(|u| u.data).collect();
+    assert!(curved.contains(&56), "2.2 curves 128 → 56");
+
+    let out = dir.join("resaved.rmap.json");
+    project.save(&out).expect("re-save");
+    let resaved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(
+        resaved["rig"]["fixtures"][0]["patch"]["transfer"],
+        serde_json::json!({ "gamma": 1.0 })
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

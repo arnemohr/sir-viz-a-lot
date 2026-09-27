@@ -99,6 +99,7 @@ cue the operator can see.
 | `Esc` | `Escape` | Both | Cancel draw → cancel learn → deselect → Layer mode. Never quits. |
 | `Space` | `FireNextCue` | Both | GO — fire the next cue |
 | `⇧Space` | `TapTempo` | Both | Tap tempo |
+| `P` | `ToggleClockPause` | Both | Pause / resume the show clock (patterns, strip effects, modulators, quantise) |
 | `B` | `Blackout` | Both | Blackout |
 | `F` | `Freeze` | Both | Freeze |
 | `T` | `TestPattern` | Both | Cycle test pattern |

@@ -126,6 +126,32 @@ pub enum AuditKind {
         /// The preset_id string that had no registered entry.
         preset_id: String,
     },
+    /// 009-T3.5 — a `Pattern` layer's `pattern_id` is in neither the
+    /// built-ins nor the patterns folder. The layer renders transparent
+    /// (it keeps its slot, spec F15) until the file is installed.
+    UnknownPattern {
+        /// Index into `Project.layers`.
+        layer_idx: usize,
+        /// The id no registered pattern carries.
+        pattern_id: String,
+    },
+    /// 009-T3.5 — the user pattern file a layer uses has changed since the
+    /// layer stored its `source_hash` (the show was saved against another
+    /// version of the file).
+    PatternSourceChanged {
+        /// Index into `Project.layers`.
+        layer_idx: usize,
+        /// The pattern whose source differs.
+        pattern_id: String,
+    },
+    /// 009-T3.2 — a file in the patterns folder declares a built-in's id;
+    /// the built-in wins and the file is ignored.
+    UserPatternShadowsBuiltin {
+        /// The shadowed built-in id.
+        pattern_id: String,
+        /// The ignored file.
+        path: PathBuf,
+    },
     /// P2.2.4 — Treatment's `preset_id` is not in `treatments::registry()`.
     /// The layer falls back to the default blit (renders source as-is).
     UnknownTreatment {
@@ -322,6 +348,23 @@ impl ProjectAudit {
 
         // --- Project-level checks ---
 
+        // 009-T3.2 — a user pattern file that tries to shadow a built-in.
+        for (pattern_id, path) in crate::render::patterns::registry::read_global().shadowed() {
+            findings.push(AuditFinding {
+                kind: AuditKind::UserPatternShadowsBuiltin {
+                    pattern_id: pattern_id.clone(),
+                    path: path.clone(),
+                },
+                severity: Severity::Warn,
+                message: format!(
+                    "{} declares the built-in pattern id '{pattern_id}'; the built-in wins and \
+                     the file is ignored. Rename its @pattern id.",
+                    path.display(),
+                ),
+                autofix: None,
+            });
+        }
+
         // T1.40: schema_version newer than this build supports.
         if project.schema_version > crate::project::schema::CURRENT_SCHEMA_VERSION {
             findings.push(AuditFinding {
@@ -517,6 +560,44 @@ impl ProjectAudit {
                         ),
                         autofix: None,
                     });
+                }
+            }
+
+            // 009-T3.5 — Pattern layers: unknown id (renders transparent)
+            // and user-source drift. Reads the one shared registry (F16).
+            if let crate::project::schema::LayerKind::Pattern {
+                pattern_id,
+                source_hash,
+                ..
+            } = &layer.kind
+            {
+                let registry = crate::render::patterns::registry::read_global();
+                match registry.find(pattern_id) {
+                    None => findings.push(AuditFinding {
+                        kind: AuditKind::UnknownPattern {
+                            layer_idx,
+                            pattern_id: pattern_id.clone(),
+                        },
+                        severity: Severity::Warn,
+                        message: format!(
+                            "Layer {layer_idx} uses pattern '{pattern_id}', which is not installed. \
+                             It renders transparent until '{pattern_id}.wgsl' is in the patterns folder.",
+                        ),
+                        autofix: None,
+                    }),
+                    Some(e) if e.drifted_from(source_hash) => findings.push(AuditFinding {
+                        kind: AuditKind::PatternSourceChanged {
+                            layer_idx,
+                            pattern_id: pattern_id.clone(),
+                        },
+                        severity: Severity::Info,
+                        message: format!(
+                            "Pattern '{pattern_id}' (layer {layer_idx}) changed on disk since this \
+                             show was saved; it renders the current file.",
+                        ),
+                        autofix: None,
+                    }),
+                    Some(_) => {}
                 }
             }
 
@@ -942,6 +1023,7 @@ mod tests {
             muted: false,
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
         p
     }
@@ -1000,6 +1082,7 @@ mod tests {
             muted: false,
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         });
 
         let findings = ProjectAudit::run(&p, &AuditEnv::default());
@@ -2083,5 +2166,37 @@ mod tests {
                 .all(|f| !matches!(f.kind, AuditKind::TemplateZonesMissing { .. })),
             "empty registry must not produce TemplateZonesMissing, got: {findings:?}"
         );
+    }
+
+    /// 009-T3.5 — a Pattern layer on an id nobody registered is a Warn
+    /// finding; a built-in id is fine.
+    #[test]
+    fn unknown_pattern_layer_is_a_warn_finding() {
+        let mut p = Project::default();
+        p.layers.push(crate::project::schema::layer_from_pattern(
+            "a",
+            "amber_swirl",
+            Default::default(),
+            0,
+            "",
+        ));
+        p.layers.push(crate::project::schema::layer_from_pattern(
+            "b",
+            "no_such_user_pattern_t35",
+            Default::default(),
+            0,
+            "",
+        ));
+        let findings = ProjectAudit::run(&p, &AuditEnv::default());
+        let unknown: Vec<_> = findings
+            .iter()
+            .filter(|f| matches!(&f.kind, AuditKind::UnknownPattern { .. }))
+            .collect();
+        assert_eq!(unknown.len(), 1, "{findings:?}");
+        assert!(matches!(
+            &unknown[0].kind,
+            AuditKind::UnknownPattern { layer_idx: 1, pattern_id } if pattern_id == "no_such_user_pattern_t35"
+        ));
+        assert_eq!(unknown[0].severity, Severity::Warn);
     }
 }

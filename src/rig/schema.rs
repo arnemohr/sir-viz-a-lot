@@ -107,6 +107,75 @@ pub struct Patch {
     pub start_channel: u16,
     #[serde(default)]
     pub color_order: ColorOrder,
+    /// 009-T1.5 — LED transfer curve applied at pack time, right before
+    /// colour order (`mapper::build_rig_frames`). A *file* that omits it
+    /// loads as [`Transfer::LEGACY`] (identity, so pre-v16 shows keep their
+    /// exact bytes); a fixture *created* in the app gets `Patch::default()`'s
+    /// [`Transfer::LED`]. The two defaults differ on purpose (spec 009 D3).
+    #[serde(default = "Transfer::legacy")]
+    pub transfer: Transfer,
+}
+
+/// Display-referred colour → LED drive level, per fixture.
+///
+/// Patterns and effects author in display space (what the stage simulator
+/// shows); WS2812-class LEDs are linear PWM, so the same bytes look pale and
+/// cool on hardware. `out = round(255 · (in/255)^gamma)`; `0 → 0` and
+/// `255 → 255` at every gamma, so blackout and full white are untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Transfer {
+    #[serde(default = "legacy_gamma")]
+    pub gamma: f32,
+    /// 009-T5.3 — pack-time temporal dither (opt-in, off by default). A
+    /// gamma curve crushes the low end into a few output steps (2.2 maps
+    /// inputs `0..=20` onto `0..=2`); dithering keeps the curve's two
+    /// fractional bits and spreads them over four frames with an ordered
+    /// offset (`mapper::dither_offset`), so the *average* over four frames is
+    /// the exact curve value. Never lifts `0`, never exceeds `255`, a no-op at
+    /// gamma 1.0. Serde default `false`, not written when `false` — files
+    /// without it are unchanged, so no schema bump.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dither: bool,
+}
+
+fn legacy_gamma() -> f32 {
+    1.0
+}
+
+impl Transfer {
+    /// Identity — what a file without the field means.
+    pub const LEGACY: Transfer = Transfer {
+        gamma: 1.0,
+        dither: false,
+    };
+    /// The WS2812-class default for new fixtures.
+    pub const LED: Transfer = Transfer {
+        gamma: 2.2,
+        dither: false,
+    };
+    /// Allowed gamma range; [`Transfer::gamma_clamped`] enforces it.
+    pub const GAMMA_RANGE: std::ops::RangeInclusive<f32> = 1.0..=3.0;
+
+    fn legacy() -> Self {
+        Self::LEGACY
+    }
+
+    /// `gamma` clamped into [`Transfer::GAMMA_RANGE`]; a non-finite value
+    /// (hand-edited file) reads as identity rather than poisoning the LUT.
+    pub fn gamma_clamped(&self) -> f32 {
+        if self.gamma.is_finite() {
+            self.gamma
+                .clamp(*Self::GAMMA_RANGE.start(), *Self::GAMMA_RANGE.end())
+        } else {
+            1.0
+        }
+    }
+}
+
+impl Default for Transfer {
+    fn default() -> Self {
+        Self::LED
+    }
 }
 
 fn default_start_channel() -> u16 {
@@ -119,6 +188,7 @@ impl Default for Patch {
             universe: 0,
             start_channel: default_start_channel(),
             color_order: ColorOrder::default(),
+            transfer: Transfer::default(),
         }
     }
 }
@@ -138,7 +208,7 @@ impl Patch {
 }
 
 // ---------------------------------------------------------------------------
-// Fixture kind (strip / panel / group)
+// Fixture kind (strip / panel / rows / group)
 // ---------------------------------------------------------------------------
 
 /// Panel pixel wiring order.
@@ -173,6 +243,38 @@ fn default_panel_rows() -> u16 {
     16
 }
 
+/// One row of a [`FixtureKind::Rows`] fixture (010-T0.3, spec 010 §A2).
+///
+/// Rows are wired in **data order**: row 0 is the run the controller
+/// addresses first. The wedding booth's 272 px are `[150, 88, 34]` —
+/// centre, bottom, top — because that is the order the wire leaves the
+/// ESP32 in, not the order the eye reads them.
+///
+/// `x` / `y` place the row inside the fixture's placement box; `len` is
+/// its pixel count and `reverse` says the run was soldered right-to-left.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowSpan {
+    /// Pixels in this row.
+    pub len: u16,
+    /// The row was wired right-to-left: its first wired pixel sits at the
+    /// row's visual *right* end.
+    #[serde(default)]
+    pub reverse: bool,
+    /// −0.5..0.5 of placement width: this row's centre offset. Default 0
+    /// (centred) — the booth's shorter rows sit where the wood put them,
+    /// not necessarily under the middle of the long one.
+    #[serde(default)]
+    pub x: f32,
+    /// −0.5..0.5 of placement height. All `None` → rows spread evenly by
+    /// index (first row at the top, y down); any `Some` → a `None` row
+    /// sits at 0.0. The two regimes never mix per row, so adding an
+    /// explicit `y` to one row does not silently move the others'
+    /// *relative* spacing rule mid-list — it switches the whole fixture to
+    /// authored placement, which is the visible, correctable outcome.
+    #[serde(default)]
+    pub y: Option<f32>,
+}
+
 /// The physical shape of a fixture.
 ///
 /// `Group` bridges to the existing Phase-5 fixture-group model
@@ -201,10 +303,51 @@ pub enum FixtureKind {
         #[serde(default)]
         origin: PanelOrigin,
     },
+    /// 010-T0.3 — several straight rows of pixels on one wire, wired in
+    /// data order (spec 010 §A2). One pixel pitch, taken from the longest
+    /// row, is shared by all of them, so a shorter row is *narrower*, not
+    /// stretched — which is what the booth's 34-px mountain edge and 88-px
+    /// bottom run physically are. An empty `rows` vec is legal and means
+    /// zero pixels.
+    Rows {
+        #[serde(default)]
+        rows: Vec<RowSpan>,
+    },
     /// Bridges to `crate::lighting::fixture::FixtureGroupId(group_id)`
     /// when the `lighting` feature is enabled. See the enum-level doc
     /// comment for why this stores a raw `u64` instead of that newtype.
     Group { group_id: u64 },
+}
+
+impl FixtureKind {
+    /// The wedding booth's canvas: 272 px in three rows on one wire,
+    /// `[150 centre, 88 bottom, 34 top]` — **wire order**, which is why
+    /// the widest row comes first and the `y` offsets are not monotonic.
+    /// The seed the inspector and the browser's `+ Add` both use.
+    pub fn booth_rows() -> Self {
+        FixtureKind::Rows {
+            rows: vec![
+                RowSpan {
+                    len: 150,
+                    reverse: false,
+                    x: 0.0,
+                    y: Some(0.0),
+                },
+                RowSpan {
+                    len: 88,
+                    reverse: false,
+                    x: 0.0,
+                    y: Some(0.5),
+                },
+                RowSpan {
+                    len: 34,
+                    reverse: false,
+                    x: 0.0,
+                    y: Some(-0.5),
+                },
+            ],
+        }
+    }
 }
 
 impl Default for FixtureKind {
@@ -278,8 +421,12 @@ pub enum FixtureContent {
     Effect {
         #[serde(default = "default_effect_id")]
         effect_id: String,
-        #[serde(default)]
-        params: HashMap<String, f32>,
+        /// 009-T5.4a (v19): [`Modulator`](crate::modulators::Modulator)
+        /// values, resolved per frame into a scratch map on `RigRuntime`
+        /// before `StripEffect::render`. A bare v18 number loads as
+        /// `Static` (`modulators::mod_params_serde`).
+        #[serde(default, with = "crate::modulators::mod_params_serde")]
+        params: crate::modulators::ModParams,
         #[serde(default = "default_palette")]
         palette: String,
     },
@@ -342,6 +489,7 @@ impl RigFixture {
         match &self.kind {
             FixtureKind::Strip { count, .. } => u32::from(*count),
             FixtureKind::Panel { cols, rows, .. } => u32::from(*cols) * u32::from(*rows),
+            FixtureKind::Rows { rows } => rows.iter().map(|r| u32::from(r.len)).sum(),
             FixtureKind::Group { .. } => 0,
         }
     }
@@ -476,6 +624,70 @@ mod tests {
         assert_eq!(patch.channel_span(30), 120);
     }
 
+    /// 010-T0.3 — `Rows` counts the sum of its spans, an empty vec counts
+    /// zero, and the booth seed is the wire order `[150, 88, 34]` = 272 px.
+    #[test]
+    fn pixel_count_rows_sums_spans() {
+        let rows = RigFixture {
+            kind: FixtureKind::booth_rows(),
+            ..RigFixture {
+                id: RigFixtureId(1),
+                name: String::new(),
+                kind: FixtureKind::default(),
+                patch: Patch::default(),
+                placement: Placement::default(),
+                content: FixtureContent::default(),
+                enabled: true,
+            }
+        };
+        assert_eq!(rows.pixel_count(), 272);
+        let FixtureKind::Rows { rows: spans } = &rows.kind else {
+            panic!("booth_rows is a Rows kind");
+        };
+        assert_eq!(
+            spans.iter().map(|r| r.len).collect::<Vec<_>>(),
+            vec![150, 88, 34],
+            "wire order: centre, bottom, top"
+        );
+        assert_eq!(
+            spans.iter().map(|r| r.y).collect::<Vec<_>>(),
+            vec![Some(0.0), Some(0.5), Some(-0.5)]
+        );
+        assert!(spans.iter().all(|r| !r.reverse && r.x == 0.0));
+
+        let empty = RigFixture {
+            kind: FixtureKind::Rows { rows: Vec::new() },
+            ..rows
+        };
+        assert_eq!(empty.pixel_count(), 0);
+    }
+
+    /// Every `RowSpan` field but `len` is `#[serde(default)]`, so a
+    /// hand-written or scene-pack fixture may name only the lengths — and
+    /// an empty `rows` vec must still deserialise rather than being read as
+    /// a missing field.
+    #[test]
+    fn rows_deserialise_with_defaults_and_empty() {
+        let kind: FixtureKind =
+            serde_json::from_value(serde_json::json!({"Rows": {"rows": [{"len": 12}]}})).unwrap();
+        assert_eq!(
+            kind,
+            FixtureKind::Rows {
+                rows: vec![RowSpan {
+                    len: 12,
+                    reverse: false,
+                    x: 0.0,
+                    y: None,
+                }]
+            }
+        );
+        let empty: FixtureKind =
+            serde_json::from_value(serde_json::json!({"Rows": {"rows": []}})).unwrap();
+        assert_eq!(empty, FixtureKind::Rows { rows: Vec::new() });
+        let missing: FixtureKind = serde_json::from_value(serde_json::json!({"Rows": {}})).unwrap();
+        assert_eq!(missing, FixtureKind::Rows { rows: Vec::new() });
+    }
+
     #[test]
     fn rig_default_is_empty() {
         let rig = Rig::default();
@@ -521,18 +733,43 @@ mod tests {
                     origin,
                 }
             ),
+            // 010-T0.3 — bounded `Rows`: up to 6 rows of up to 300 px, with
+            // both `y` regimes (all-`None` and authored) reachable.
+            prop::collection::vec(
+                (
+                    1u16..=300,
+                    any::<bool>(),
+                    -0.5f32..=0.5,
+                    prop::option::of(-0.5f32..=0.5)
+                ),
+                1..=6,
+            )
+            .prop_map(|rows| FixtureKind::Rows {
+                rows: rows
+                    .into_iter()
+                    .map(|(len, reverse, x, y)| RowSpan { len, reverse, x, y })
+                    .collect(),
+            }),
             any::<u64>().prop_map(|group_id| FixtureKind::Group { group_id }),
         ]
     }
 
     fn arb_patch() -> impl Strategy<Value = Patch> {
-        (any::<u16>(), any::<u16>(), arb_color_order()).prop_map(
-            |(universe, start_channel, color_order)| Patch {
-                universe,
-                start_channel,
-                color_order,
-            },
+        (
+            any::<u16>(),
+            any::<u16>(),
+            arb_color_order(),
+            1.0f32..=3.0,
+            any::<bool>(),
         )
+            .prop_map(
+                |(universe, start_channel, color_order, gamma, dither)| Patch {
+                    universe,
+                    start_channel,
+                    color_order,
+                    transfer: Transfer { gamma, dither },
+                },
+            )
     }
 
     fn arb_placement() -> impl Strategy<Value = Placement> {
@@ -570,13 +807,42 @@ mod tests {
     fn arb_fixture_content() -> impl Strategy<Value = FixtureContent> {
         prop_oneof![
             any::<[u8; 3]>().prop_map(|rgb| FixtureContent::Solid { rgb }),
-            ("[a-z]{1,8}", "[a-z]{1,8}").prop_map(|(effect_id, palette)| {
-                FixtureContent::Effect {
-                    effect_id,
-                    params: HashMap::new(),
-                    palette,
-                }
-            }),
+            (
+                "[a-z]{1,8}",
+                "[a-z]{1,8}",
+                proptest::collection::vec(("[a-z]{1,6}", -10.0f32..10.0, 0u8..3), 0..4)
+            )
+                .prop_map(|(effect_id, palette, raw)| {
+                    // 009-T5.4a — Modulator params: Static, MIDI-bound and an
+                    // LFO shape all round-trip.
+                    use crate::modulators::Modulator;
+                    let params = raw
+                        .into_iter()
+                        .map(|(k, v, kind)| {
+                            let m = match kind {
+                                0 => Modulator::Static(v),
+                                1 => Modulator::MidiBound {
+                                    cc: 7,
+                                    channel: 1,
+                                    scale: v,
+                                    offset: 0.0,
+                                },
+                                _ => Modulator::Sine {
+                                    period_s: 1.0 + v.abs(),
+                                    amp: v,
+                                    phase: 0.0,
+                                    offset: 0.5,
+                                },
+                            };
+                            (k, m)
+                        })
+                        .collect();
+                    FixtureContent::Effect {
+                        effect_id,
+                        params,
+                        palette,
+                    }
+                }),
             arb_canvas_sample_params().prop_map(|params| FixtureContent::CanvasSample { params }),
         ]
     }

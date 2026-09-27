@@ -465,6 +465,11 @@ fn add_menu(ui: &mut Ui, cx: &mut SectionCx) {
                 },
             );
         }
+        // 010-T0.3 — the booth canvas, seeded in wire order (spec 010 §A2).
+        if ui.button("Rows (booth 150/88/34)\u{2026}").clicked() {
+            ui.close();
+            add_fixture(cx, FixtureKind::booth_rows());
+        }
         ui.separator();
         if ui.button("Universe").clicked() {
             ui.close();
@@ -547,17 +552,21 @@ fn pixel_count_of(kind: &FixtureKind) -> u32 {
     match kind {
         FixtureKind::Strip { count, .. } => u32::from(*count),
         FixtureKind::Panel { cols, rows, .. } => u32::from(*cols) * u32::from(*rows),
+        FixtureKind::Rows { rows } => rows.iter().map(|r| u32::from(r.len)).sum(),
         FixtureKind::Group { .. } => 0,
     }
 }
 
 // ── shared glyph / label helpers (also used by inspector/{fixture,content,universe}.rs) ──
 
-/// Glyph for a fixture kind, per spec §4: `┈` strip, `▦` panel, `◍` group.
+/// Glyph for a fixture kind, per spec §4: `┈` strip, `▦` panel, `☰` rows,
+/// `◍` group. `☰` reads as stacked lines of different lengths, which is
+/// exactly what a `Rows` fixture is, and is distinct from the panel's grid.
 pub(crate) fn fixture_kind_glyph(kind: &FixtureKind) -> &'static str {
     match kind {
         FixtureKind::Strip { .. } => "\u{2504}",
         FixtureKind::Panel { .. } => "\u{25A6}",
+        FixtureKind::Rows { .. } => "\u{2630}",
         FixtureKind::Group { .. } => "\u{25CD}",
     }
 }
@@ -567,6 +576,7 @@ pub(crate) fn fixture_kind_label(kind: &FixtureKind) -> &'static str {
     match kind {
         FixtureKind::Strip { .. } => "Strip",
         FixtureKind::Panel { .. } => "Panel",
+        FixtureKind::Rows { .. } => "Rows",
         FixtureKind::Group { .. } => "Group",
     }
 }
@@ -645,6 +655,7 @@ mod tests {
                 universe,
                 start_channel: start,
                 color_order: ColorOrder::Rgb,
+                transfer: crate::rig::schema::Transfer::default(),
             },
             placement: Placement::default(),
             content: FixtureContent::default(),
@@ -769,14 +780,26 @@ mod tests {
             origin: PanelOrigin::default(),
         };
         let group = FixtureKind::Group { group_id: 0 };
+        // 010-T0.3 — `Rows` needs its own glyph; a booth fixture that reads
+        // as a panel in the browser tree is a wiring mistake waiting to
+        // happen.
+        let rows = FixtureKind::booth_rows();
         let glyphs = [
             fixture_kind_glyph(&strip),
             fixture_kind_glyph(&panel),
+            fixture_kind_glyph(&rows),
             fixture_kind_glyph(&group),
         ];
         let mut set = std::collections::HashSet::new();
         for g in glyphs {
             assert!(set.insert(g), "duplicate fixture kind glyph: {g:?}");
         }
+        assert_eq!(fixture_kind_label(&rows), "Rows");
+        assert_eq!(pixel_count_of(&rows), 272);
+        assert_eq!(
+            pixel_count_of(&FixtureKind::Rows { rows: Vec::new() }),
+            0,
+            "an empty Rows fixture drives nothing"
+        );
     }
 }

@@ -70,14 +70,20 @@
 //! it is clamped to `0.25 s` so a stalled frame (a long modal, a project
 //! load) doesn't turn a slow fade into a jump.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::rig::color::Rgb;
-use crate::rig::effects::{EffectInput, Params, render_content};
+use crate::rig::effects::shared::rows::RowView;
+use crate::rig::effects::{
+    DynStateful, EffectInput, EffectRef, FixtureFrame, Params, palettes, render_content,
+    render_effect,
+};
 use crate::rig::mapper::{
-    PackReport, PixelPos, build_rig_frames, inward_direction, pixel_positions,
+    PackReport, PixelPos, build_rig_frames_at, inward_direction, panel_row_reversed,
+    pixel_positions,
 };
 use crate::rig::schema::{FixtureContent, FixtureKind, Rig, RigFixture, RigFixtureId};
 use crate::rig::tap::{
@@ -95,10 +101,22 @@ use crate::rig::tap::{
 ///
 /// `positions` is empty for `FixtureKind::Group` (see [`pixel_positions`]);
 /// `colors` is still sized to `pixel_count()`, which is `0` for a group.
+///
+/// `rows` (010-T0.3) is the same geometry split into physical rows, the
+/// form a booth effect reads it in (`EffectInput::rows`). It lives on the
+/// frame slot rather than only in the runtime's cache for one concrete
+/// reason: `tick` hands `&slot.positions` to a `&mut self` method, so a
+/// second slice borrowed out of `self.cache` at the same time would not
+/// compile — `slot` is disjoint from `self`, the cache is not. Keeping the
+/// rows beside the positions reuses the same `Vec` frame to frame (no
+/// steady-state allocation) and lets the stage overlay read them too.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FixturePixels {
     pub id: RigFixtureId,
     pub positions: Vec<PixelPos>,
+    /// Physical rows of `positions`/`colors`, in wired order; empty for a
+    /// fixture with no pixels. Lengths always sum to `colors.len()`.
+    pub rows: Vec<RowView>,
     pub colors: Vec<Rgb>,
 }
 
@@ -110,6 +128,7 @@ impl Default for FixturePixels {
         Self {
             id: RigFixtureId(0),
             positions: Vec::new(),
+            rows: Vec::new(),
             colors: Vec::new(),
         }
     }
@@ -160,6 +179,12 @@ impl Default for RigFrame {
 struct CachedPositions {
     fingerprint: u64,
     positions: Vec<PixelPos>,
+    /// 010-T0.3 — the same pixels split into physical rows
+    /// (`EffectInput::rows`), recomputed with `positions` under the same
+    /// fingerprint: `Strip` → one row, `Panel` → one row per panel row
+    /// (`reversed` per [`panel_row_reversed`]), `Rows` → its spans laid out
+    /// cumulatively, `Group` → none.
+    rows: Vec<RowView>,
     /// Unit vector the `inset` param shifts sample points along
     /// ([`inward_direction`]). Cached *with* the positions: it is pure
     /// geometry (kind + placement), so the strip-normal trig runs only when
@@ -167,6 +192,50 @@ struct CachedPositions {
     inward: [f32; 2],
     /// The fixture's `placement.pos` — the pivot `scale` works about.
     centre: [f32; 2],
+}
+
+// ---------------------------------------------------------------------------
+// Stateful-effect slots (010-T0.2)
+// ---------------------------------------------------------------------------
+
+/// One fixture's live state for a stateful effect (`EffectRef::Stateful`,
+/// spec 010 §A1): the type-erased `StepEffect::State` the runtime owns on
+/// the effect's behalf, plus what it was created for.
+///
+/// **Lifetime**: created lazily the first frame the fixture runs a stateful
+/// effect, recreated whenever `effect_id` or the pixel count changes (a cue
+/// that recalls another effect is a hard cut; a strip that grew has nothing
+/// meaningful to continue from), and evicted when the fixture is disabled,
+/// removed, or stops running *this* effect — see the `retain` in
+/// [`RigRuntime::tick`].
+struct EffectSlot {
+    /// The effect this state belongs to. Not just the *variant*: reusing a
+    /// Comet trail as a Strokes pool is the exact bug this field exists to
+    /// prevent.
+    effect_id: String,
+    /// Pixel count the state was created for.
+    n: usize,
+    /// `StepEffect::State`, boxed by `DynStateful::new_state`.
+    state: Box<dyn Any + Send>,
+    /// `t_secs` of this slot's previous step — `EffectInput::prev_t_secs`.
+    /// Equal to `t_secs` on the slot's first frame, which is what keeps
+    /// every edge helper silent there.
+    prev_t: f32,
+    /// Has this slot's panic already been logged? A panicking effect must
+    /// not write 60 warnings a second; cleared with the slot itself.
+    warned: bool,
+}
+
+impl EffectSlot {
+    fn new(e: &'static dyn DynStateful, effect_id: &str, n: usize, t_secs: f32) -> Self {
+        Self {
+            effect_id: effect_id.to_string(),
+            n,
+            state: e.new_state(),
+            prev_t: t_secs,
+            warned: false,
+        }
+    }
 }
 
 /// Hash of everything [`pixel_positions`] reads: the fixture's `kind` and
@@ -197,6 +266,26 @@ fn geometry_fingerprint(fixture: &RigFixture) -> u64 {
             (*wiring as u8).hash(&mut h);
             (*origin as u8).hash(&mut h);
         }
+        // 010-T0.3 — every `RowSpan` field, floats by `to_bits` and `y` as
+        // an `Option` (a row that gains an explicit `y` of `0.0` changes
+        // the *whole* fixture's vertical regime, so `None` and `Some(0.0)`
+        // must fingerprint differently).
+        FixtureKind::Rows { rows } => {
+            3u8.hash(&mut h);
+            rows.len().hash(&mut h);
+            for row in rows {
+                row.len.hash(&mut h);
+                row.reverse.hash(&mut h);
+                row.x.to_bits().hash(&mut h);
+                match row.y {
+                    Some(y) => {
+                        1u8.hash(&mut h);
+                        y.to_bits().hash(&mut h);
+                    }
+                    None => 0u8.hash(&mut h),
+                }
+            }
+        }
         FixtureKind::Group { group_id } => {
             2u8.hash(&mut h);
             group_id.hash(&mut h);
@@ -207,6 +296,64 @@ fn geometry_fingerprint(fixture: &RigFixture) -> u64 {
         v.to_bits().hash(&mut h);
     }
     h.finish()
+}
+
+/// 010-T0.3 — a fixture's pixels split into physical rows, in wired order
+/// (`EffectInput::rows`, spec 010 §A2).
+///
+/// The lengths always sum to `pixel_count()`, which is what
+/// `shared::rows_or_single`'s degrade rule checks — a fixture whose rows do
+/// not add up gets one row covering everything instead, and that must be a
+/// bug here rather than a routine outcome.
+///
+/// - **Strip** — one row, `reversed` from the strip's own `reverse`.
+/// - **Panel** — one row per panel row, `cols` wide, in wiring order.
+///   Which of them run right-to-left comes from
+///   [`panel_row_reversed`] (i.e. from `panel_cell_for_index` plus the
+///   origin corner), never from a second reading of the serpentine rule.
+/// - **Rows** — the configured spans, laid out cumulatively.
+/// - **Group** — none: a group has no per-pixel stage geometry at all.
+fn row_views(fixture: &RigFixture) -> Vec<RowView> {
+    match &fixture.kind {
+        FixtureKind::Strip { count, reverse } => {
+            if *count == 0 {
+                return Vec::new();
+            }
+            vec![RowView {
+                start: 0,
+                len: usize::from(*count),
+                reversed: *reverse,
+            }]
+        }
+        FixtureKind::Panel { cols, rows, .. } => {
+            if *cols == 0 || *rows == 0 {
+                return Vec::new();
+            }
+            let cols = usize::from(*cols);
+            (0..*rows)
+                .map(|r| RowView {
+                    start: usize::from(r) * cols,
+                    len: cols,
+                    reversed: panel_row_reversed(&fixture.kind, r),
+                })
+                .collect()
+        }
+        FixtureKind::Rows { rows } => {
+            let mut start = 0usize;
+            rows.iter()
+                .map(|row| {
+                    let view = RowView {
+                        start,
+                        len: usize::from(row.len),
+                        reversed: row.reverse,
+                    };
+                    start += view.len;
+                    view
+                })
+                .collect()
+        }
+        FixtureKind::Group { .. } => Vec::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +379,23 @@ pub struct RigRuntime {
     /// `input.t_secs` of the previous tick, for the smoothing `dt`. `None`
     /// before the first tick (`dt = 0`, and the first frame snaps anyway).
     last_t_secs: Option<f32>,
+    /// 009-T5.3 — pack counter for `Transfer.dither`'s ordered offset.
+    pack_seq: u64,
+    /// 009-T5.4a — per-fixture scratch map of a strip effect's
+    /// `Modulator` params resolved at this frame's clock
+    /// (`modulators::resolve_params_into`). Keyed by fixture so each map
+    /// keeps its key set frame to frame: the steady state writes values in
+    /// place and allocates nothing. Evicted with the positions cache.
+    resolved: HashMap<RigFixtureId, HashMap<String, f32>>,
+    /// 010-T0.2 — per-fixture state for stateful effects
+    /// (`EffectRef::Stateful`). The effect struct itself is a shared unit
+    /// type; everything that changes between frames — a trail, a particle
+    /// pool, a director's mode machine — lives here, one [`EffectSlot`] per
+    /// fixture, keyed exactly like [`Self::smoothing`] and [`Self::resolved`]
+    /// and evicted on the same scan. `RigRuntime` is the *only* place a
+    /// stateful effect's state persists; `render_effect` (preview, tests)
+    /// steps a fresh one and throws it away.
+    effect_state: HashMap<RigFixtureId, EffectSlot>,
     /// Test hook: how many times [`pixel_positions`] has actually run.
     positions_recomputed: u64,
 }
@@ -278,6 +442,15 @@ impl RigRuntime {
         self.smoothing.len()
     }
 
+    /// How many fixtures currently hold a stateful effect's state slot.
+    /// Test hook for the slot lifetime rules (created lazily, reset on
+    /// effect-id / pixel-count change, evicted on disable / remove /
+    /// content change).
+    #[cfg(test)]
+    pub fn effect_state_len(&self) -> usize {
+        self.effect_state.len()
+    }
+
     /// Simulate one frame: render every enabled fixture's content, zero it
     /// if blacked out, pack the result into DMX universes, and store the
     /// frame.
@@ -321,6 +494,11 @@ impl RigRuntime {
         // smoothing map can hold no more than that, so a larger map is the
         // cheap signal that an eviction scan is worth running.
         let mut sampled = 0usize;
+        let mut effect_fixtures = 0usize;
+        // 010-T0.2 — how many fixtures ran a *stateful* effect this frame
+        // (blackout included: those still step). Size guard for the
+        // `effect_state` eviction scan, exactly like `sampled`.
+        let mut stateful_fixtures = 0usize;
 
         let enabled = rig.fixtures.iter().filter(|fx| fx.enabled).count();
         frame.fixtures.resize_with(enabled, FixturePixels::default);
@@ -341,6 +519,9 @@ impl RigRuntime {
                 .or_insert_with(CachedPositions::empty);
             if entry.fingerprint != fingerprint || entry.positions.len() != n {
                 entry.positions = pixel_positions(fixture);
+                // 010-T0.3 — rows are the same geometry, so they ride the
+                // same fingerprint and are never recomputed on their own.
+                entry.rows = row_views(fixture);
                 entry.inward = inward_direction(fixture, STAGE_CENTRE);
                 entry.centre = fixture.placement.pos;
                 entry.fingerprint = fingerprint;
@@ -352,11 +533,47 @@ impl RigRuntime {
             let (centre, inward) = (entry.centre, entry.inward);
             slot.positions.clear();
             slot.positions.extend_from_slice(&entry.positions);
+            slot.rows.clear();
+            slot.rows.extend_from_slice(&entry.rows);
 
             // --- colours: blackout, then tap sampling, then content ---
             if self.blackout {
                 slot.colors.clear();
                 slot.colors.resize(n, Rgb(0, 0, 0));
+                // 010-T0.2 — a stateful effect is **stepped and discarded**
+                // while blacked out, not skipped: trails decay, pools drain
+                // and beat edges are consumed in time, so releasing blackout
+                // resumes a coherent picture instead of a burst of queued
+                // spawns from a state frozen minutes ago. The step writes
+                // into `slot.colors`; the fill below throws it away.
+                if let FixtureContent::Effect {
+                    effect_id,
+                    params,
+                    palette,
+                } = &fixture.content
+                {
+                    if let Some(EffectRef::Stateful(e)) = crate::rig::effects::find(effect_id) {
+                        effect_fixtures += 1;
+                        stateful_fixtures += 1;
+                        let mut per_fixture = *input;
+                        per_fixture.seed = fixture.id.0;
+                        per_fixture.positions = &slot.positions;
+                        per_fixture.rows = &slot.rows;
+                        per_fixture.frame = FixtureFrame::from(&fixture.placement);
+                        self.step_stateful(
+                            e,
+                            fixture.id,
+                            effect_id,
+                            params,
+                            palette,
+                            n,
+                            &per_fixture,
+                            dt,
+                            &mut slot.colors,
+                        );
+                    }
+                }
+                slot.colors.fill(Rgb(0, 0, 0));
                 // Zero the smoothing state too, so releasing blackout ramps
                 // up from black at tau rather than snapping back to the
                 // pre-blackout colour.
@@ -404,7 +621,67 @@ impl RigRuntime {
                 // grey pulse is exactly that fallback.
                 let mut per_fixture = *input;
                 per_fixture.seed = fixture.id.0;
-                render_content(&fixture.content, n, &per_fixture, &mut slot.colors);
+                // 009-T1.2 — hand patterns this fixture's geometry.
+                // `slot.positions` (read) and `slot.colors` (written) are
+                // disjoint fields; a `Group` has no positions and so an
+                // empty slice, which patterns treat as "degrade to 1D".
+                per_fixture.positions = &slot.positions;
+                // 010-T0.3 — row geometry, for the stateful path below and
+                // for any stateless effect that asks (through
+                // `shared::rows_or_single`, never by indexing).
+                per_fixture.rows = &slot.rows;
+                per_fixture.frame = FixtureFrame::from(&fixture.placement);
+                if let FixtureContent::Effect {
+                    effect_id,
+                    params,
+                    palette,
+                } = &fixture.content
+                {
+                    effect_fixtures += 1;
+                    slot.colors.clear();
+                    slot.colors.resize(n, Rgb::default());
+                    match crate::rig::effects::find(effect_id) {
+                        // 010-T0.2 — the live stateful path: this fixture's
+                        // slot, stepped once, panic-guarded.
+                        Some(EffectRef::Stateful(e)) => {
+                            stateful_fixtures += 1;
+                            self.step_stateful(
+                                e,
+                                fixture.id,
+                                effect_id,
+                                params,
+                                palette,
+                                n,
+                                &per_fixture,
+                                dt,
+                                &mut slot.colors,
+                            );
+                        }
+                        // Stateless, or an unknown id — `render_effect`
+                        // keeps its `"rainbow"` fallback for the latter.
+                        _ => {
+                            // 009-T5.4a — resolve the Modulator params at
+                            // this frame's musical time into the fixture's
+                            // scratch map.
+                            let resolved = self.resolved.entry(fixture.id).or_default();
+                            crate::modulators::resolve_params_into(
+                                params,
+                                per_fixture.t_secs,
+                                per_fixture.bpm,
+                                resolved,
+                            );
+                            render_effect(
+                                effect_id,
+                                palette,
+                                resolved,
+                                &per_fixture,
+                                &mut slot.colors,
+                            );
+                        }
+                    }
+                } else {
+                    render_content(&fixture.content, n, &per_fixture, &mut slot.colors);
+                }
             }
         }
 
@@ -414,6 +691,42 @@ impl RigRuntime {
         if self.cache.len() > frame.fixtures.len() {
             let cache = &mut self.cache;
             cache.retain(|id, _| rig.fixtures.iter().any(|fx| fx.enabled && fx.id == *id));
+        }
+        // 009-T5.4a — and for the resolved-params scratch maps: a fixture
+        // that stopped being an `Effect` drops its map.
+        if self.resolved.len() > effect_fixtures {
+            let resolved = &mut self.resolved;
+            resolved.retain(|id, _| {
+                rig.fixtures.iter().any(|fx| {
+                    fx.enabled
+                        && fx.id == *id
+                        && matches!(fx.content, FixtureContent::Effect { .. })
+                })
+            });
+        }
+        // 010-T0.2 — and for the stateful slots, with the strictest
+        // predicate of the three: the fixture must still be enabled, still
+        // be an `Effect`, still be running **this** effect id, and that id
+        // must still resolve to a stateful effect. The `resolved` predicate
+        // above is variant-only; copying it here would hand Comet's trail to
+        // Strokes the frame the operator switches effect.
+        if self.effect_state.len() > stateful_fixtures {
+            let effect_state = &mut self.effect_state;
+            effect_state.retain(|id, state_slot| {
+                rig.fixtures.iter().any(|fx| {
+                    fx.enabled
+                        && fx.id == *id
+                        && matches!(
+                            &fx.content,
+                            FixtureContent::Effect { effect_id, .. }
+                                if *effect_id == state_slot.effect_id
+                                    && matches!(
+                                        crate::rig::effects::find(effect_id),
+                                        Some(EffectRef::Stateful(_))
+                                    )
+                        )
+                })
+            });
         }
         // Same idea for the smoothing state, with the stricter predicate: a
         // fixture that stopped being a `CanvasSample` must not keep a stale
@@ -434,13 +747,108 @@ impl RigRuntime {
         for fp in frame.fixtures.iter_mut() {
             self.scratch.push((fp.id, std::mem::take(&mut fp.colors)));
         }
-        frame.report = build_rig_frames(rig, &self.scratch);
+        // 009-T5.3 — one pack number per tick drives the temporal dither.
+        frame.report = build_rig_frames_at(rig, &self.scratch, self.pack_seq);
+        self.pack_seq = self.pack_seq.wrapping_add(1);
         for (fp, (_, colors)) in frame.fixtures.iter_mut().zip(self.scratch.drain(..)) {
             fp.colors = colors;
         }
 
         self.last_frame = Some(arc);
         self.last_frame.as_deref().expect("just stored")
+    }
+
+    /// 010-T0.2 — step one stateful effect into `out`, keeping (and, when
+    /// it is wrong for this effect, rebuilding) the fixture's state slot.
+    ///
+    /// `input` is the per-fixture input `tick` already filled with seed,
+    /// positions and placement; `dt` is the tick's one clamped frame delta
+    /// (`0..0.25 s`), shared by every fixture so a stall costs the same
+    /// everywhere. The slot supplies `prev_t_secs`, and a slot created this
+    /// frame gets `dt_secs = 0.0` — no trail decays and no edge fires on a
+    /// fixture's first frame.
+    ///
+    /// ## Why the `catch_unwind`
+    ///
+    /// Same principle the render thread already holds to
+    /// (`show_day::panic_restore`, `src/render/CLAUDE.md` §"Show-day frame
+    /// wrapper"): **a bug in one effect must not take the show down**. A
+    /// ported ring buffer that indexes one past its head kills a wedding at
+    /// midnight otherwise. On a panic the slot's state is replaced with a
+    /// fresh one, this fixture goes black for the frame, and the failure is
+    /// logged **once** per slot — at 60 Hz a per-frame warning is its own
+    /// outage.
+    ///
+    /// This does nothing under `panic = "abort"`, which the `release-show`
+    /// profile sets: the wrapper protects `dev` and plain `release`. The
+    /// show-day mitigation for `release-show` is upstream — every ported
+    /// effect must pass the `n ∈ {0, 1, 60, 1000}` contract tests, which is
+    /// what the `StepEffect` "no panic at any `out.len()`" clause is for.
+    #[allow(clippy::too_many_arguments)]
+    fn step_stateful(
+        &mut self,
+        e: &'static dyn DynStateful,
+        fixture_id: RigFixtureId,
+        effect_id: &str,
+        params: &crate::modulators::ModParams,
+        palette: &str,
+        n: usize,
+        input: &EffectInput,
+        dt: f32,
+        out: &mut [Rgb],
+    ) {
+        // 009-T5.4a — the same per-fixture scratch map the stateless path
+        // uses; `self.resolved` and `self.effect_state` are disjoint fields,
+        // so both borrows live at once and the state is never cloned.
+        let resolved = self.resolved.entry(fixture_id).or_default();
+        crate::modulators::resolve_params_into(params, input.t_secs, input.bpm, resolved);
+
+        // A slot for another effect, or for another pixel count, is not
+        // state to continue from: rebuild it. `fresh` then suppresses this
+        // frame's `dt`, so the effect starts from a standstill.
+        let mut fresh = false;
+        let state_slot = match self.effect_state.entry(fixture_id) {
+            std::collections::hash_map::Entry::Occupied(o) => {
+                let state_slot = o.into_mut();
+                if state_slot.effect_id != effect_id || state_slot.n != n {
+                    *state_slot = EffectSlot::new(e, effect_id, n, input.t_secs);
+                    fresh = true;
+                }
+                state_slot
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                fresh = true;
+                v.insert(EffectSlot::new(e, effect_id, n, input.t_secs))
+            }
+        };
+
+        let mut per_fixture = *input;
+        per_fixture.dt_secs = if fresh { 0.0 } else { dt };
+        per_fixture.prev_t_secs = state_slot.prev_t;
+        // `input.rows` already carries this fixture's row views (010-T0.3);
+        // `tick` filled them from the positions cache alongside `positions`.
+
+        let pal =
+            palettes::find(palette).expect("palettes::find always falls back to a builtin palette");
+        let resolved_params = Params::new(resolved);
+        let state = &mut state_slot.state;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            e.step_dyn(state, &per_fixture, &resolved_params, pal, out);
+        }));
+        if outcome.is_err() {
+            state_slot.state = e.new_state();
+            out.fill(Rgb(0, 0, 0));
+            if !state_slot.warned {
+                state_slot.warned = true;
+                tracing::warn!(
+                    fixture = fixture_id.0,
+                    effect = effect_id,
+                    "rig: stateful effect panicked; state reset and fixture blacked out \
+                     (logged once per slot)"
+                );
+            }
+        }
+        state_slot.prev_t = input.t_secs;
     }
 }
 
@@ -452,6 +860,7 @@ impl CachedPositions {
         Self {
             fingerprint: u64::MAX,
             positions: Vec::new(),
+            rows: Vec::new(),
             inward: [0.0, 0.0],
             centre: STAGE_CENTRE,
         }
@@ -658,6 +1067,7 @@ mod tests {
             bpm: 120.0,
             audio: None,
             seed: 0,
+            ..crate::rig::effects::EffectInput::STILL
         }
     }
 
@@ -675,6 +1085,7 @@ mod tests {
                 // Explicit `Rgb` (the schema default is `Grb`) so the
                 // packed-byte assertions read in colour order.
                 color_order: crate::rig::schema::ColorOrder::Rgb,
+                transfer: crate::rig::schema::Transfer::LEGACY,
             },
             placement: Placement::default(),
             content: FixtureContent::Solid { rgb: [10, 20, 30] },
@@ -770,6 +1181,98 @@ mod tests {
         rt.set_blackout(false);
         let frame = rt.tick(&rig, &input(0.2), None);
         assert_eq!(frame.fixtures[0].colors[0], Rgb(10, 20, 30));
+    }
+
+    /// 009-T5.4a — a strip-effect param bound to a modulator is resolved
+    /// per tick at the input's musical time, into a per-fixture scratch map
+    /// whose keys are reused (no per-frame key allocation), and the map is
+    /// evicted when the fixture stops being an `Effect`.
+    #[test]
+    fn modulated_strip_params_resolve_per_tick_without_reallocating() {
+        use crate::modulators::Modulator;
+        let mut fx = strip(1, 16, 1);
+        let mut params = crate::modulators::statics([("speed", 0.0)]);
+        // Brightness swings 0 → 1 over a 2 s sine.
+        params.insert(
+            "brightness".into(),
+            Modulator::Sine {
+                period_s: 2.0,
+                amp: 0.5,
+                phase: 0.0,
+                offset: 0.5,
+            },
+        );
+        fx.content = FixtureContent::Effect {
+            effect_id: "amber_swirl".into(),
+            params,
+            palette: "amber".into(),
+        };
+        let mut rig = rig_with(vec![fx]);
+        let mut rt = RigRuntime::new();
+        let lum = |f: &RigFrame| {
+            f.fixtures[0]
+                .colors
+                .iter()
+                .map(|c| u32::from(c.0) + u32::from(c.1) + u32::from(c.2))
+                .sum::<u32>()
+        };
+        let a = lum(rt.tick(&rig, &input(0.5), None)); // sine peak
+        let key_ptrs = |rt: &RigRuntime| {
+            let mut v: Vec<usize> = rt.resolved[&RigFixtureId(1)]
+                .keys()
+                .map(|k| k.as_ptr() as usize)
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let before = key_ptrs(&rt);
+        let b = lum(rt.tick(&rig, &input(1.5), None)); // sine trough
+        assert!(a > b, "the bound param moved the output: {a} vs {b}");
+        assert_eq!(key_ptrs(&rt), before, "steady state reuses the key strings");
+        assert_eq!(
+            rt.resolved[&RigFixtureId(1)]["brightness"],
+            Modulator::Sine {
+                period_s: 2.0,
+                amp: 0.5,
+                phase: 0.0,
+                offset: 0.5
+            }
+            .value_at(1.5, 120.0)
+        );
+        rig.fixtures[0].content = FixtureContent::Solid { rgb: [1, 2, 3] };
+        rt.tick(&rig, &input(2.0), None);
+        assert!(rt.resolved.is_empty(), "evicted with the Effect content");
+    }
+
+    /// 009-T5.3 — a dithered fixture's bytes step with the tick counter,
+    /// average to the curve over four ticks, and blackout stays black.
+    #[test]
+    fn dithered_fixture_steps_per_tick_and_blackout_stays_black() {
+        let mut fx = strip(1, 4, 1);
+        fx.content = FixtureContent::Solid { rgb: [9, 9, 9] };
+        fx.patch.transfer = crate::rig::schema::Transfer {
+            gamma: 2.2,
+            dither: true,
+        };
+        let rig = rig_with(vec![fx]);
+        let mut rt = RigRuntime::new();
+        let mut firsts = Vec::new();
+        for k in 0..4 {
+            let f = rt.tick(&rig, &input(k as f32 * 0.016), None);
+            firsts.push(f.report.frames[0].data[0]);
+        }
+        let mean = firsts.iter().map(|&b| f32::from(b)).sum::<f32>() / 4.0;
+        let exact = 255.0 * (9.0_f32 / 255.0).powf(2.2);
+        assert!(
+            (mean - exact).abs() <= 0.125 + 1e-4,
+            "{firsts:?} vs {exact}"
+        );
+        assert!(firsts.iter().any(|&b| b != firsts[0]), "{firsts:?} steps");
+        rt.set_blackout(true);
+        for k in 0..4 {
+            let f = rt.tick(&rig, &input(1.0 + k as f32 * 0.016), None);
+            assert!(f.report.frames[0].data.iter().all(|&b| b == 0));
+        }
     }
 
     #[test]
@@ -1042,6 +1545,371 @@ mod tests {
         assert_eq!(rt.positions_recomputed(), 2);
     }
 
+    // -----------------------------------------------------------------
+    // 010-T0.2 — stateful effect slots
+    // -----------------------------------------------------------------
+
+    /// A strip running the test-only stateful effect
+    /// (`effects::test_stateful::TestCounter`, id `"__test_counter"`,
+    /// visible to `effects::find` but never to the picker's `registry`).
+    /// It paints its own step count into the red channel, so the frame
+    /// says how often the *same* state has been stepped.
+    fn counter_strip(id: u64, count: u16, params: &[(&str, f32)]) -> RigFixture {
+        let mut fx = strip(id, count, 1);
+        fx.content = FixtureContent::Effect {
+            effect_id: "__test_counter".into(),
+            params: crate::modulators::statics(params.iter().copied()),
+            palette: "amber".into(),
+        };
+        fx
+    }
+
+    /// `(dt_secs, prev_t_secs)` the counter saw on its most recent step.
+    fn last_step() -> (f32, f32) {
+        crate::rig::effects::test_stateful::LAST_STEP.with(|c| c.get())
+    }
+
+    /// 010-T0.3 — `EffectInput::rows` the counter saw on its most recent
+    /// step: the row table the runtime derived from the fixture's geometry.
+    fn last_rows() -> Vec<RowView> {
+        crate::rig::effects::test_stateful::LAST_ROWS.with(|c| c.borrow().clone())
+    }
+
+    fn view(start: usize, len: usize, reversed: bool) -> RowView {
+        RowView {
+            start,
+            len,
+            reversed,
+        }
+    }
+
+    /// The booth canvas through the real `tick`: 272 px in three rows, the
+    /// wire order `[150, 88, 34]`, handed to the effect as cumulative
+    /// `RowView`s. This is what 010's whole row-geometry path exists for.
+    #[test]
+    fn stateful_booth_rows_reach_the_effect() {
+        let mut fx = counter_strip(1, 0, &[]);
+        fx.kind = FixtureKind::booth_rows();
+        let rig = rig_with(vec![fx]);
+        let mut rt = RigRuntime::new();
+
+        let frame = rt.tick(&rig, &input(0.0), None);
+        assert_eq!(frame.fixtures[0].colors.len(), 272);
+        assert_eq!(
+            frame.fixtures[0].rows,
+            vec![
+                view(0, 150, false),
+                view(150, 88, false),
+                view(238, 34, false)
+            ]
+        );
+        assert_eq!(
+            last_rows(),
+            vec![
+                view(0, 150, false),
+                view(150, 88, false),
+                view(238, 34, false)
+            ]
+        );
+        // The degrade rule must *not* fire: the rows add up to the pixel
+        // count, so `rows_or_single` hands the effect the real geometry.
+        let total: usize = last_rows().iter().map(|r| r.len).sum();
+        assert_eq!(total, 272);
+    }
+
+    /// A strip is one row, carrying its own `reverse`; a panel is one row
+    /// per panel row, and which of them run right-to-left comes from
+    /// `mapper::panel_row_reversed` — for a `Serpentine` panel wired from
+    /// `TopLeft`, that is the odd rows, so a 4x3 panel reverses the middle
+    /// one only.
+    #[test]
+    fn stateful_strip_and_panel_row_views() {
+        let mut fx = counter_strip(1, 6, &[]);
+        fx.kind = FixtureKind::Strip {
+            count: 6,
+            reverse: true,
+        };
+        let rig = rig_with(vec![fx]);
+        let mut rt = RigRuntime::new();
+        rt.tick(&rig, &input(0.0), None);
+        assert_eq!(last_rows(), vec![view(0, 6, true)]);
+
+        let mut fx = counter_strip(2, 0, &[]);
+        fx.kind = FixtureKind::Panel {
+            cols: 4,
+            rows: 3,
+            wiring: crate::rig::schema::Wiring::Serpentine,
+            origin: crate::rig::schema::PanelOrigin::TopLeft,
+        };
+        let rig = rig_with(vec![fx]);
+        let mut rt = RigRuntime::new();
+        let frame = rt.tick(&rig, &input(0.0), None);
+        assert_eq!(frame.fixtures[0].colors.len(), 12);
+        assert_eq!(
+            last_rows(),
+            vec![view(0, 4, false), view(4, 4, true), view(8, 4, false)],
+            "serpentine from the top-left: the odd row runs back"
+        );
+
+        // A `Group` has no geometry at all, so no rows — and the effect
+        // degrades to a single row through `rows_or_single`.
+        let mut fx = counter_strip(3, 0, &[]);
+        fx.kind = FixtureKind::Group { group_id: 1 };
+        let rig = rig_with(vec![fx]);
+        let mut rt = RigRuntime::new();
+        let frame = rt.tick(&rig, &input(0.0), None);
+        assert!(frame.fixtures[0].rows.is_empty());
+        assert!(last_rows().is_empty());
+    }
+
+    /// Rows ride the positions fingerprint: a `RowSpan` edit recomputes
+    /// both, a content edit recomputes neither.
+    #[test]
+    fn rows_ride_the_geometry_fingerprint() {
+        use crate::rig::schema::RowSpan;
+
+        let mut fx = counter_strip(1, 0, &[]);
+        fx.kind = FixtureKind::Rows {
+            rows: vec![RowSpan {
+                len: 4,
+                reverse: false,
+                x: 0.0,
+                y: None,
+            }],
+        };
+        let mut rig = rig_with(vec![fx]);
+        let mut rt = RigRuntime::new();
+        rt.tick(&rig, &input(0.0), None);
+        rt.tick(&rig, &input(0.1), None);
+        assert_eq!(rt.positions_recomputed(), 1);
+
+        // `y: None` -> `Some(0.0)` moves nothing on a one-row fixture but
+        // *does* change the placement regime, so it must invalidate.
+        rig.fixtures[0].kind = FixtureKind::Rows {
+            rows: vec![RowSpan {
+                len: 4,
+                reverse: false,
+                x: 0.0,
+                y: Some(0.0),
+            }],
+        };
+        rt.tick(&rig, &input(0.2), None);
+        assert_eq!(rt.positions_recomputed(), 2);
+
+        rig.fixtures[0].kind = FixtureKind::Rows {
+            rows: vec![RowSpan {
+                len: 4,
+                reverse: true,
+                x: 0.0,
+                y: Some(0.0),
+            }],
+        };
+        rt.tick(&rig, &input(0.3), None);
+        assert_eq!(rt.positions_recomputed(), 3);
+        assert_eq!(last_rows(), vec![view(0, 4, true)]);
+    }
+
+    /// The step count the counter painted for fixture `i` of `frame`.
+    fn steps(frame: &RigFrame, i: usize) -> u8 {
+        let c = frame.fixtures[i].colors[0];
+        assert!(
+            frame.fixtures[i].colors.iter().all(|&p| p == c),
+            "the counter paints every pixel the same"
+        );
+        c.0
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    /// The slot is the whole point: the same state is handed back every
+    /// frame, and the time it is told about is *this fixture's* — `dt` 0
+    /// and `prev == t` on the first frame (so no edge helper fires there),
+    /// the real deltas afterwards.
+    #[test]
+    fn stateful_slot_persists_across_ticks() {
+        let rig = rig_with(vec![counter_strip(1, 4, &[])]);
+        let mut rt = RigRuntime::new();
+
+        assert_eq!(steps(rt.tick(&rig, &input(0.0), None), 0), 1);
+        assert_eq!(last_step(), (0.0, 0.0), "first frame: dt 0, prev == t");
+        assert_eq!(rt.effect_state_len(), 1);
+
+        assert_eq!(steps(rt.tick(&rig, &input(0.1), None), 0), 2);
+        let (dt, prev) = last_step();
+        assert!(near(dt, 0.1) && near(prev, 0.0), "{dt} {prev}");
+
+        assert_eq!(steps(rt.tick(&rig, &input(0.25), None), 0), 3);
+        let (dt, prev) = last_step();
+        assert!(near(dt, 0.15) && near(prev, 0.1), "{dt} {prev}");
+    }
+
+    /// A cue that recalls another effect is a hard cut: the slot is not
+    /// recycled, it is rebuilt — and while the fixture runs a *stateless*
+    /// effect it holds no slot at all. The eviction predicate has to read
+    /// the effect id for this; the variant-only `resolved` predicate would
+    /// keep the old state alive under the new effect.
+    #[test]
+    fn stateful_slot_resets_on_effect_id_change() {
+        let mut rig = rig_with(vec![counter_strip(1, 4, &[])]);
+        let mut rt = RigRuntime::new();
+        assert_eq!(steps(rt.tick(&rig, &input(0.0), None), 0), 1);
+        assert_eq!(steps(rt.tick(&rig, &input(0.1), None), 0), 2);
+
+        rig.fixtures[0].content = FixtureContent::Effect {
+            effect_id: "rainbow".into(),
+            params: crate::modulators::statics([("speed", 0.0)]),
+            palette: "amber".into(),
+        };
+        rt.tick(&rig, &input(0.2), None);
+        assert_eq!(rt.effect_state_len(), 0, "a stateless effect keeps no slot");
+
+        rig.fixtures[0] = counter_strip(1, 4, &[]);
+        assert_eq!(
+            steps(rt.tick(&rig, &input(0.3), None), 0),
+            1,
+            "back on the counter: a fresh state, not the one from 0.1 s"
+        );
+        assert!(
+            near(last_step().0, 0.0),
+            "a slot created this frame gets dt 0"
+        );
+    }
+
+    /// A strip that grew has nothing meaningful to continue from — every
+    /// per-pixel buffer in the state is the wrong length.
+    #[test]
+    fn stateful_slot_resets_on_pixel_count_change() {
+        let mut rig = rig_with(vec![counter_strip(1, 4, &[])]);
+        let mut rt = RigRuntime::new();
+        assert_eq!(steps(rt.tick(&rig, &input(0.0), None), 0), 1);
+        assert_eq!(steps(rt.tick(&rig, &input(0.1), None), 0), 2);
+
+        rig.fixtures[0].kind = FixtureKind::Strip {
+            count: 8,
+            reverse: false,
+        };
+        let frame = rt.tick(&rig, &input(0.2), None);
+        assert_eq!(frame.fixtures[0].colors.len(), 8);
+        assert_eq!(steps(frame, 0), 1, "restarted at the new length");
+        assert_eq!(rt.effect_state_len(), 1, "rebuilt in place, not evicted");
+    }
+
+    /// Dragging a slider must not wipe a trail: params are resolved per
+    /// frame, the slot is not keyed on them.
+    #[test]
+    fn stateful_slot_survives_param_edit() {
+        let mut rig = rig_with(vec![counter_strip(1, 4, &[("brightness", 0.2)])]);
+        let mut rt = RigRuntime::new();
+        assert_eq!(steps(rt.tick(&rig, &input(0.0), None), 0), 1);
+        assert_eq!(steps(rt.tick(&rig, &input(0.1), None), 0), 2);
+
+        if let FixtureContent::Effect { params, .. } = &mut rig.fixtures[0].content {
+            params.insert(
+                "brightness".into(),
+                crate::modulators::Modulator::Static(0.9),
+            );
+        }
+        assert_eq!(steps(rt.tick(&rig, &input(0.2), None), 0), 3);
+        assert_eq!(rt.effect_state_len(), 1);
+    }
+
+    /// Disabled counts as gone (a disabled fixture is not in the frame
+    /// either), and so does removed — the slot must not be waiting to be
+    /// resumed from minutes-old state.
+    #[test]
+    fn stateful_slot_evicted_when_fixture_disabled_or_removed() {
+        let mut rig = rig_with(vec![counter_strip(1, 4, &[]), counter_strip(2, 4, &[])]);
+        rig.fixtures[1].patch.start_channel = 100;
+        let mut rt = RigRuntime::new();
+
+        rt.tick(&rig, &input(0.0), None);
+        assert_eq!(rt.effect_state_len(), 2);
+
+        rig.fixtures[1].enabled = false;
+        rt.tick(&rig, &input(0.1), None);
+        assert_eq!(rt.effect_state_len(), 1);
+
+        rig.fixtures[1].enabled = true;
+        let frame = rt.tick(&rig, &input(0.2), None);
+        assert_eq!(steps(frame, 1), 1, "re-enabled starts over");
+        assert_eq!(steps(frame, 0), 3, "its neighbour kept counting");
+
+        rig.fixtures.remove(1);
+        rt.tick(&rig, &input(0.3), None);
+        assert_eq!(rt.effect_state_len(), 1);
+
+        rig.fixtures[0].content = FixtureContent::Solid { rgb: [1, 2, 3] };
+        rt.tick(&rig, &input(0.4), None);
+        assert_eq!(rt.effect_state_len(), 0);
+    }
+
+    /// Blackout **steps and discards**: the pixels go black, but time keeps
+    /// passing inside the effect, so releasing `B` resumes a coherent
+    /// picture instead of replaying a minute of queued spawns.
+    #[test]
+    fn blackout_steps_and_discards() {
+        let rig = rig_with(vec![counter_strip(1, 4, &[])]);
+        let mut rt = RigRuntime::new();
+        assert_eq!(steps(rt.tick(&rig, &input(0.0), None), 0), 1);
+
+        rt.set_blackout(true);
+        let frame = rt.tick(&rig, &input(0.1), None);
+        assert!(
+            frame.fixtures[0].colors.iter().all(|&c| c == Rgb(0, 0, 0)),
+            "dark on the stage and on the wire"
+        );
+        assert!(
+            frame
+                .report
+                .frames
+                .iter()
+                .all(|u| u.data.iter().all(|&b| b == 0)),
+            "and in the packed universe"
+        );
+        let (dt, prev) = last_step();
+        assert!(near(dt, 0.1) && near(prev, 0.0), "the effect still stepped");
+        rt.tick(&rig, &input(0.2), None);
+
+        rt.set_blackout(false);
+        assert_eq!(
+            steps(rt.tick(&rig, &input(0.3), None), 0),
+            4,
+            "three dark frames advanced the state, they were not skipped"
+        );
+        assert_eq!(rt.effect_state_len(), 1);
+    }
+
+    /// The show-day contract, the rig half of it: a panic inside a
+    /// stateful effect drops that fixture's frame, not the show. The slot
+    /// stays (with a fresh state), the fixture goes black, and the next
+    /// frame starts over from `Default`.
+    #[test]
+    fn stateful_step_panic_does_not_propagate() {
+        let mut rig = rig_with(vec![counter_strip(1, 4, &[("panic", 1.0)])]);
+        let mut rt = RigRuntime::new();
+
+        let frame = rt.tick(&rig, &input(0.0), None);
+        assert!(
+            frame.fixtures[0].colors.iter().all(|&c| c == Rgb(0, 0, 0)),
+            "a panicking effect's fixture is black, not stale"
+        );
+        assert_eq!(rt.effect_state_len(), 1, "the slot survives the panic");
+        // Twice, to exercise the warn-once flag (and prove the second
+        // panic is caught just as cleanly).
+        rt.tick(&rig, &input(0.1), None);
+
+        if let FixtureContent::Effect { params, .. } = &mut rig.fixtures[0].content {
+            params.insert("panic".into(), crate::modulators::Modulator::Static(0.0));
+        }
+        assert_eq!(
+            steps(rt.tick(&rig, &input(0.2), None), 0),
+            1,
+            "the state was replaced on the panic, so it counts from 1"
+        );
+    }
+
     /// 007-T2.4 acceptance: "frame cost < 1 ms for 1000 px in release".
     ///
     /// `#[ignore]`d because a debug build misses the budget by an order of
@@ -1143,5 +2011,274 @@ mod tests {
             3,
             "a content swap must not invalidate the positions cache"
         );
+
+        // --- phase 3 (009-T1.8): the same 1000 px running `amber_swirl`
+        // with distortion on — the most expensive pattern path (atan2 +
+        // cos + a 2-octave fbm per pixel) through real stage geometry.
+        let mut swirl_rig = rig.clone();
+        for fx in &mut swirl_rig.fixtures {
+            fx.content = FixtureContent::Effect {
+                effect_id: "amber_swirl".into(),
+                params: crate::modulators::statics([("distort", 0.3)]),
+                palette: "amber".into(),
+            };
+        }
+        for i in 0..10 {
+            rt.tick(&swirl_rig, &input(5.0 + i as f32 * 0.016), None);
+        }
+        let start = std::time::Instant::now();
+        for i in 0..ITERS {
+            rt.tick(&swirl_rig, &input(5.2 + i as f32 * 0.016), None);
+        }
+        let swirl = start.elapsed() / ITERS;
+        println!("rig tick (1000 px, amber_swirl distort 0.3): {swirl:?}");
+        assert!(
+            swirl < std::time::Duration::from_millis(1),
+            "amber_swirl rig tick for 1000 px took {swirl:?}, budget is 1 ms"
+        );
+
+        // --- phase 4 (010-T2.3a): the six booth children at 1000 px ------
+        //
+        // A `Rows [400, 300, 200, 100]` fixture — 1000 px on one wire,
+        // rolling over six universes at 170 px each — running each child in
+        // turn with a scripted kick on every beat, so the spark pools,
+        // phosphor trails and pulse rings are populated rather than idling
+        // empty. Comet goes first: it is the heaviest child today (a
+        // full-length phosphor trail, a gap-free sweep and `blur1d(…, 18)`
+        // per row).
+        //
+        // Phase 5 below (010-T2.3b) is the same fixture under the two
+        // directors, measured mid-dissolve.
+        let booth_rig = {
+            let mut fx = strip(4, 0, 1);
+            fx.kind = FixtureKind::Rows {
+                rows: [(400u16, -0.45f32), (300, -0.15), (200, 0.15), (100, 0.45)]
+                    .into_iter()
+                    .map(|(len, y)| crate::rig::schema::RowSpan {
+                        len,
+                        reverse: false,
+                        x: 0.0,
+                        y: Some(y),
+                    })
+                    .collect(),
+            };
+            fx.patch.universe = 1;
+            fx.content = FixtureContent::default();
+            Rig {
+                universes: (1..=6)
+                    .map(|id| UniverseConfig {
+                        id,
+                        ..Default::default()
+                    })
+                    .collect(),
+                fixtures: vec![fx],
+            }
+        };
+        assert_eq!(booth_rig.fixtures[0].pixel_count(), 1000);
+
+        // A steady groove on the 120 BPM clock the phases above use: a kick
+        // for the first three frames of every beat (30 frames at 60 Hz),
+        // one `kick_seq` increment per beat, one `onset_seq` per bar.
+        let audio_at = |i: u32| crate::rig::effects::AudioBands {
+            kick: i % 30 < 3,
+            kick_seq: i / 30,
+            onset_seq: i / 120,
+            flux_norm: 1.0,
+            bass_flux_norm: 1.0,
+            level_slow: 0.35,
+            bass_env: 0.4,
+            bass_base: 0.25,
+            ..crate::rig::effects::AudioBands::from_fft_bands(&[
+                0.60, 0.50, 0.42, 0.36, 0.30, 0.25, 0.20, 0.17,
+            ])
+        };
+        // A `fn`, not a closure: the returned `EffectInput` borrows `a`, and
+        // closure inference cannot tie those two lifetimes together.
+        fn booth_input(i: u32, a: &crate::rig::effects::AudioBands) -> EffectInput<'_> {
+            let t = 8.0 + i as f32 / 60.0;
+            let beats = t * 120.0 / 60.0;
+            EffectInput {
+                t_secs: t,
+                beat_phase: beats.fract(),
+                bar_phase: (beats / 4.0).fract(),
+                bpm: 120.0,
+                audio: Some(a),
+                dt_secs: 1.0 / 60.0,
+                prev_t_secs: t - 1.0 / 60.0,
+                ..crate::rig::effects::EffectInput::STILL
+            }
+        }
+
+        let mut booth_rt = RigRuntime::new();
+        assert_eq!(
+            booth_rt
+                .tick(&booth_rig, &booth_input(0, &audio_at(0)), None)
+                .report
+                .frames
+                .len(),
+            6,
+            "1000 px on one wire rolls over six universes"
+        );
+        for id in [
+            "booth_comet",
+            "booth_strokes",
+            "booth_embers",
+            "booth_core",
+            "booth_riser",
+            "booth_aurora",
+        ] {
+            let mut r = booth_rig.clone();
+            let e = crate::rig::effects::find(id).expect("booth child is registered");
+            r.fixtures[0].content = FixtureContent::Effect {
+                effect_id: id.into(),
+                params: Default::default(),
+                palette: e
+                    .default_palette()
+                    .expect("booth child has a default palette")
+                    .into(),
+            };
+            // Warm the positions cache, the frame buffers and the effect's
+            // own pools (a Comet trail is all zeroes on its first frame).
+            for i in 0..10 {
+                booth_rt.tick(&r, &booth_input(i, &audio_at(i)), None);
+            }
+            let start = std::time::Instant::now();
+            for i in 10..10 + ITERS {
+                booth_rt.tick(&r, &booth_input(i, &audio_at(i)), None);
+            }
+            let mean = start.elapsed() / ITERS;
+            println!(
+                "rig tick (1000 px, {id:<13}): {:7.1} µs",
+                mean.as_secs_f64() * 1e6
+            );
+            assert!(
+                mean < std::time::Duration::from_millis(1),
+                "{id} rig tick for 1000 px took {mean:?}, budget is 1 ms"
+            );
+        }
+
+        // --- phase 5 (010-T2.3b): the directors, mid-dissolve ------------
+        //
+        // The worst case the family has: during a dissolve a director steps
+        // **two** children over the same 1000 px and then blends the
+        // outgoing snapshot over the incoming child pixel by pixel. The
+        // budget has to hold there, not just on a settled lap.
+        //
+        // The cut is internal state and the runtime does not expose it, so
+        // there is nothing to poll: instead the rig is driven across more
+        // than two laps and **every tick is timed**, then the worst
+        // one-second sliding window is reported next to the overall mean.
+        // VJ 2 runs at `rotate_bars 8` (the minimum) with `phrase_lock` off
+        // — cut quantum 16 beats — and `dissolve_beats 6`, so a dissolve is
+        // ~2.9 s ≈ 174 ticks and a 60-tick window fits comfortably inside
+        // one. 480 ticks of warm-up cover the position cache, the frame
+        // buffers, both children's pools and the director's own 4 s
+        // settle.
+        //
+        // Night Arc is measured at `night_pos 0.6` — Weissglut, where the
+        // arc's quantum is 16 beats and its dissolve 1 beat, so cuts come
+        // thick and fast and the sliding window cannot miss them.
+        const WARM: u32 = 480;
+        /// Timed ticks — 2000 at 60 Hz = 33 s, more than two 8-bar laps at
+        /// 124 BPM (929 ticks each).
+        const SPAN: u32 = 2000;
+        /// Sliding window, in ticks: one second of show, a third of a
+        /// 6-beat dissolve.
+        const WIN: usize = 60;
+
+        // 124 BPM: 29 frames per beat at 60 Hz (60·60/124 = 29.03).
+        fn dir_audio(i: u32) -> crate::rig::effects::AudioBands {
+            crate::rig::effects::AudioBands {
+                kick: i % 29 < 3,
+                kick_seq: i / 29,
+                onset_seq: i / 116,
+                flux_norm: 1.0,
+                bass_flux_norm: 1.0,
+                level_slow: 0.35,
+                bass_env: 0.4,
+                bass_base: 0.25,
+                ..crate::rig::effects::AudioBands::from_fft_bands(&[
+                    0.60, 0.50, 0.42, 0.36, 0.30, 0.25, 0.20, 0.17,
+                ])
+            }
+        }
+        fn dir_input(i: u32, a: &crate::rig::effects::AudioBands) -> EffectInput<'_> {
+            let t = 8.0 + i as f32 / 60.0;
+            let beats = t * 124.0 / 60.0;
+            EffectInput {
+                t_secs: t,
+                beat_phase: beats.fract(),
+                bar_phase: (beats / 4.0).fract(),
+                bpm: 124.0,
+                audio: Some(a),
+                dt_secs: 1.0 / 60.0,
+                prev_t_secs: t - 1.0 / 60.0,
+                ..crate::rig::effects::EffectInput::STILL
+            }
+        }
+        /// `(mean over the whole span, mean of the worst `WIN`-tick window)`.
+        fn director_perf(rig: &Rig) -> (std::time::Duration, std::time::Duration) {
+            let mut rt = RigRuntime::new();
+            for i in 0..WARM {
+                rt.tick(rig, &dir_input(i, &dir_audio(i)), None);
+            }
+            // `Instant::now()` costs tens of nanoseconds against a ~100 µs
+            // tick, so per-tick timing is free at this resolution and buys
+            // a real sliding window rather than fixed blocks that would
+            // average a dissolve away.
+            let mut ticks = Vec::with_capacity(SPAN as usize);
+            for i in WARM..WARM + SPAN {
+                let start = std::time::Instant::now();
+                rt.tick(rig, &dir_input(i, &dir_audio(i)), None);
+                ticks.push(start.elapsed());
+            }
+            let mean = ticks.iter().sum::<std::time::Duration>() / SPAN;
+            let mut window: std::time::Duration = ticks[..WIN].iter().sum();
+            let mut worst = window;
+            for i in WIN..ticks.len() {
+                window += ticks[i];
+                window -= ticks[i - WIN];
+                worst = worst.max(window);
+            }
+            (mean, worst / WIN as u32)
+        }
+
+        let director_params: [(&str, Vec<(&str, f32)>); 2] = [
+            (
+                "booth_vj2",
+                vec![
+                    ("dissolve_beats", 6.0),
+                    ("rotate_bars", 8.0),
+                    ("phrase_lock", 0.0),
+                ],
+            ),
+            ("booth_night_arc", vec![("night_pos", 0.6)]),
+        ];
+        for (id, params) in director_params {
+            let mut r = booth_rig.clone();
+            let e = crate::rig::effects::find(id).expect("director is registered");
+            r.fixtures[0].content = FixtureContent::Effect {
+                effect_id: id.into(),
+                params: crate::modulators::statics(params),
+                palette: e
+                    .default_palette()
+                    .expect("director has a default palette")
+                    .into(),
+            };
+            let (mean, worst) = director_perf(&r);
+            println!(
+                "rig tick (1000 px, {id:<15}): {:7.1} µs mean, {:7.1} µs worst 1 s (mid-dissolve)",
+                mean.as_secs_f64() * 1e6,
+                worst.as_secs_f64() * 1e6
+            );
+            assert!(
+                mean < std::time::Duration::from_millis(1),
+                "{id} rig tick for 1000 px took {mean:?} on average, budget is 1 ms"
+            );
+            assert!(
+                worst < std::time::Duration::from_millis(1),
+                "{id} rig tick for 1000 px peaked at {worst:?} mid-dissolve, budget is 1 ms"
+            );
+        }
     }
 }

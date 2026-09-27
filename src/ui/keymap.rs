@@ -75,6 +75,8 @@ pub enum LogicalKey {
     T,
     O,
     L,
+    /// 009-T5.1 — pause / resume the show clock.
+    P,
     Z,
     /// 1..=9 (the leading-edge cue-fire row). Never 0 — that's `Num0`.
     Digit(u8),
@@ -142,6 +144,7 @@ fn egui_to_logical(key: egui::Key) -> Option<LogicalKey> {
         K::T => LogicalKey::T,
         K::O => LogicalKey::O,
         K::L => LogicalKey::L,
+        K::P => LogicalKey::P,
         K::Z => LogicalKey::Z,
         K::Num1 => LogicalKey::Digit(1),
         K::Num2 => LogicalKey::Digit(2),
@@ -185,6 +188,7 @@ fn logical_to_egui(key: LogicalKey) -> egui::Key {
         LogicalKey::T => K::T,
         LogicalKey::O => K::O,
         LogicalKey::L => K::L,
+        LogicalKey::P => K::P,
         LogicalKey::Z => K::Z,
         LogicalKey::Digit(1) => K::Num1,
         LogicalKey::Digit(2) => K::Num2,
@@ -226,6 +230,7 @@ fn winit_to_logical(key: winit::keyboard::PhysicalKey) -> Option<LogicalKey> {
         C::KeyT => LogicalKey::T,
         C::KeyO => LogicalKey::O,
         C::KeyL => LogicalKey::L,
+        C::KeyP => LogicalKey::P,
         C::KeyZ => LogicalKey::Z,
         C::Digit1 => LogicalKey::Digit(1),
         C::Digit2 => LogicalKey::Digit(2),
@@ -429,6 +434,10 @@ pub enum KeyAction {
     /// `Space` is GO on both windows now and tapping a tempo no longer
     /// changes what the projector shows.
     TapTempo,
+    /// 009-T5.1 — `P`: pause / resume the show clock's musical time
+    /// (patterns, strip effects, modulators, quantise). Video and crossfades
+    /// keep running — `specs/009-clock-time-decision.md`.
+    ToggleClockPause,
     /// 1-indexed, matching the digit the operator pressed (`1`..=`9`).
     FireCue(u8),
     Blackout,
@@ -518,6 +527,13 @@ pub const BINDINGS: &[Binding] = &[
         scope: Scope::Both,
         when: When::NoTextFocus,
         doc: "Tap tempo",
+    },
+    Binding {
+        chord: plain(LogicalKey::P),
+        action: KeyAction::ToggleClockPause,
+        scope: Scope::Both,
+        when: When::NoTextFocus,
+        doc: "Pause / resume the show clock (patterns, strip effects, modulators, quantise)",
     },
     Binding {
         chord: plain(LogicalKey::B),
@@ -897,6 +913,7 @@ fn chord_label(chord: Chord) -> String {
         LogicalKey::T => "T".to_string(),
         LogicalKey::O => "O".to_string(),
         LogicalKey::L => "L".to_string(),
+        LogicalKey::P => "P".to_string(),
         LogicalKey::Z => "Z".to_string(),
         LogicalKey::Digit(n) => n.to_string(),
         LogicalKey::Escape => "Esc".to_string(),
@@ -1052,6 +1069,7 @@ mod tests {
             (LogicalKey::T, KeyAction::TestPattern),
             (LogicalKey::O, KeyAction::ToggleOverlay),
             (LogicalKey::L, KeyAction::ToggleLive),
+            (LogicalKey::P, KeyAction::ToggleClockPause),
         ] {
             assert_eq!(resolve(key(k), &ctx(Workspace::Build)), Some(action));
             assert_eq!(resolve(key(k), &ctx(Workspace::Perform)), Some(action));
@@ -1404,6 +1422,7 @@ mod tests {
             LogicalKey::Period,
             LogicalKey::Num0,
             LogicalKey::Digit(1),
+            LogicalKey::P,
         ] {
             let egui_key = logical_to_egui(k);
             assert_eq!(egui_to_logical(egui_key), Some(k));

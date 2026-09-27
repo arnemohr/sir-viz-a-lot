@@ -26,6 +26,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 1.0,
         default: 0.15,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "decay",
@@ -34,6 +35,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 0.999,
         default: 0.85,
         unit: "",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "speed",
@@ -42,6 +44,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 30.0,
         default: 8.0,
         unit: "Hz",
+        ..ParamDesc::BASE
     },
     ParamDesc {
         key: "base_glow",
@@ -50,6 +53,7 @@ const PARAMS: [ParamDesc; 4] = [
         max: 1.0,
         default: 0.03,
         unit: "",
+        ..ParamDesc::BASE
     },
 ];
 
@@ -132,6 +136,7 @@ mod tests {
             bpm: 120.0,
             audio: None,
             seed,
+            ..crate::rig::effects::EffectInput::STILL
         }
     }
 

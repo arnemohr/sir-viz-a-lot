@@ -110,4 +110,20 @@ pub enum UiAction {
     /// 007-T1.4 — multiply stage zoom by this factor (`⌘=` / `⌘-`, scroll).
     #[allow(dead_code)] // emitted by the stage keymap (T1.4 / T1.10)
     ZoomStage(f32),
+    /// Output inspector's display picker: move output window `output` onto
+    /// live monitor `monitor` (an index into `available_monitors()`, the same
+    /// numbering as `--list-monitors` and `OutputTarget.fallback_index`).
+    /// The project-side re-bind is a separate
+    /// `Mutation::SetOutputTargetMonitor` the section pushes alongside; this
+    /// action only touches the window, which a section cannot reach.
+    MoveOutputToMonitor {
+        output: usize,
+        monitor: usize,
+    },
+    /// 009-T3.6 — "New pattern file…": write a commented template into the
+    /// patterns folder and open it in the default editor (`open`). Touches
+    /// the filesystem and spawns a process, so it is not a section's job.
+    NewPatternFile,
+    /// 009-T3.6 — open an existing user pattern file in the default editor.
+    OpenPatternFile(std::path::PathBuf),
 }

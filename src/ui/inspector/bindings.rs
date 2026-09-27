@@ -13,10 +13,11 @@
 
 use egui::Ui;
 
+use crate::controls::midi_learn::LearnTarget;
 use crate::effects::Effect;
 use crate::modulators::Modulator;
 use crate::project::command::ModulatorField;
-use crate::project::schema::Project;
+use crate::project::schema::{LayerConfig, LayerKind, Project};
 use crate::ui::primitives;
 use crate::ui::{SectionCx, Selection};
 use crate::windows::theme;
@@ -41,20 +42,36 @@ impl InspectorSection for BindingsSection {
     fn applies(&self, sel: &Selection, p: &Project) -> bool {
         match sel {
             Selection::Layer(i) | Selection::EffectNode { layer: i, .. } => *i < p.layers.len(),
+            // 009-T5.4b — a strip effect's params are bindable too.
+            Selection::Fixture(id) => p.rig.fixtures.iter().any(|f| f.id == *id),
             _ => false,
         }
     }
     fn show(&mut self, ui: &mut Ui, cx: &mut SectionCx) {
-        let Some(idx) = cx.selected_layer() else {
-            return;
+        let rows = match cx.selection {
+            Selection::Fixture(id) => match cx.project.rig.fixtures.iter().find(|f| f.id == id) {
+                Some(fx) => collect_fixture_bindings(fx),
+                None => return,
+            },
+            _ => {
+                let Some(idx) = cx.selected_layer() else {
+                    return;
+                };
+                let layer = &cx.project.layers[idx];
+                let mut rows = collect_bindings(idx, layer);
+                rows.extend(collect_pattern_bindings(idx, layer));
+                rows
+            }
         };
-        let rows = collect_bindings(&cx.project.layers[idx]);
 
         if rows.is_empty() {
             ui.label(
-                egui::RichText::new("No bindings \u{2014} right-click a slider to bind (coming)")
-                    .small()
-                    .color(theme::TEXT_TERTIARY),
+                egui::RichText::new(
+                    "No bindings \u{2014} click a slider's chip to bind, or right-click its label \
+                     to learn a MIDI control",
+                )
+                .small()
+                .color(theme::TEXT_TERTIARY),
             );
             return;
         }
@@ -67,14 +84,8 @@ impl InspectorSection for BindingsSection {
                         .color(theme::TEXT_SECONDARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(field) = row.field {
-                        let armed = crate::controls::midi_learn::is_armed_for(
-                            crate::controls::midi_learn::LearnTarget {
-                                layer_idx: idx,
-                                effect_idx: row.effect_idx,
-                                field,
-                            },
-                        );
+                    if let Some(target) = &row.learn {
+                        let armed = crate::controls::midi_learn::is_armed_for(target);
                         let label = if armed {
                             "Listening\u{2026}"
                         } else {
@@ -89,13 +100,9 @@ impl InspectorSection for BindingsSection {
                                 crate::controls::midi_learn::cancel();
                             } else {
                                 crate::controls::midi_learn::arm(
-                                    crate::controls::midi_learn::LearnTarget {
-                                        layer_idx: idx,
-                                        effect_idx: row.effect_idx,
-                                        field,
-                                    },
-                                    1.0,
-                                    0.0,
+                                    target.clone(),
+                                    row.learn_scale,
+                                    row.learn_offset,
                                 );
                             }
                         }
@@ -113,12 +120,15 @@ impl InspectorSection for BindingsSection {
 
 /// One bound parameter, flattened for display.
 pub struct BindingRow {
-    pub effect_idx: usize,
-    pub effect: &'static str,
-    pub param: &'static str,
-    /// `None` for a modulator whose field has no [`ModulatorField`] address
-    /// (so MIDI-learn cannot target it); the row still lists its source.
-    pub field: Option<ModulatorField>,
+    pub effect: String,
+    pub param: String,
+    /// `None` for a modulator with no learn address (so MIDI-learn cannot
+    /// target it); the row still lists its source.
+    pub learn: Option<LearnTarget>,
+    /// `MidiBound` scale/offset a re-learn captures (the param's range;
+    /// `1, 0` for effect-chain fields, which have no range here).
+    pub learn_scale: f32,
+    pub learn_offset: f32,
     pub chip: String,
     pub color: egui::Color32,
 }
@@ -159,7 +169,7 @@ fn chip_color(m: &Modulator) -> egui::Color32 {
 ///
 /// `LayerConfig::opacity` is a plain `f32`, not a `Modulator`, so there is
 /// nothing to walk there; the chain is the whole modulatable surface today.
-pub fn collect_bindings(layer: &crate::project::schema::LayerConfig) -> Vec<BindingRow> {
+pub fn collect_bindings(layer_idx: usize, layer: &LayerConfig) -> Vec<BindingRow> {
     let mut out = Vec::new();
     for (effect_idx, node) in layer.effects.iter().enumerate() {
         let effect_name = effect_label(&node.effect);
@@ -168,16 +178,113 @@ pub fn collect_bindings(layer: &crate::project::schema::LayerConfig) -> Vec<Bind
                 continue;
             };
             out.push(BindingRow {
-                effect_idx,
-                effect: effect_name,
-                param,
-                field,
+                effect: effect_name.to_string(),
+                param: param.to_string(),
+                learn: field.map(|field| LearnTarget::Effect {
+                    layer_idx,
+                    effect_idx,
+                    field,
+                }),
+                learn_scale: 1.0,
+                learn_offset: 0.0,
                 chip,
                 color: chip_color(m),
             });
         }
     }
     out
+}
+
+/// 009-T5.4b — every non-`Static` param of a Pattern layer, labelled from
+/// the pattern's manifest (the raw key when the pattern is unknown), in
+/// manifest order then key order. Re-learn sweeps the declared range.
+pub fn collect_pattern_bindings(layer_idx: usize, layer: &LayerConfig) -> Vec<BindingRow> {
+    let LayerKind::Pattern {
+        pattern_id, params, ..
+    } = &layer.kind
+    else {
+        return Vec::new();
+    };
+    let def = crate::render::patterns::registry::read_global().def(pattern_id);
+    let name = def
+        .as_ref()
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| pattern_id.clone());
+    let spec = |key: &str| def.as_ref().and_then(|d| d.param(key).cloned());
+    let order = |key: &str| {
+        def.as_ref()
+            .and_then(|d| d.params.iter().position(|p| p.key == key))
+            .unwrap_or(usize::MAX)
+    };
+    let mut keys: Vec<&String> = params.keys().collect();
+    keys.sort_by(|a, b| order(a).cmp(&order(b)).then(a.cmp(b)));
+    keys.into_iter()
+        .filter_map(|key| {
+            let m = &params[key];
+            let chip = chip_label(m)?;
+            let sp = spec(key);
+            let (scale, offset) = sp
+                .as_ref()
+                .map(|p| (p.max - p.min, p.min))
+                .unwrap_or((1.0, 0.0));
+            Some(BindingRow {
+                effect: name.clone(),
+                param: sp.map(|p| p.label).unwrap_or_else(|| key.clone()),
+                learn: Some(LearnTarget::PatternParam {
+                    layer_idx,
+                    key: key.clone(),
+                }),
+                learn_scale: scale,
+                learn_offset: offset,
+                chip,
+                color: chip_color(m),
+            })
+        })
+        .collect()
+}
+
+/// 009-T5.4b — every non-`Static` param of a fixture's strip effect, in
+/// the effect's `ParamDesc` order then key order.
+pub fn collect_fixture_bindings(fx: &crate::rig::schema::RigFixture) -> Vec<BindingRow> {
+    let crate::rig::schema::FixtureContent::Effect {
+        effect_id, params, ..
+    } = &fx.content
+    else {
+        return Vec::new();
+    };
+    let effect = crate::rig::effects::find(effect_id);
+    let name = effect
+        .map(|e| e.name().to_string())
+        .unwrap_or_else(|| effect_id.clone());
+    let desc = |key: &str| effect.and_then(|e| e.params().iter().find(|d| d.key == key).copied());
+    let order = |key: &str| {
+        effect
+            .and_then(|e| e.params().iter().position(|d| d.key == key))
+            .unwrap_or(usize::MAX)
+    };
+    let mut keys: Vec<&String> = params.keys().collect();
+    keys.sort_by(|a, b| order(a).cmp(&order(b)).then(a.cmp(b)));
+    keys.into_iter()
+        .filter_map(|key| {
+            let m = &params[key];
+            let chip = chip_label(m)?;
+            let d = desc(key);
+            Some(BindingRow {
+                effect: name.clone(),
+                param: d
+                    .map(|d| d.label.to_string())
+                    .unwrap_or_else(|| key.clone()),
+                learn: Some(LearnTarget::FixtureParam {
+                    fixture_id: fx.id,
+                    key: key.clone(),
+                }),
+                learn_scale: d.map(|d| d.max - d.min).unwrap_or(1.0),
+                learn_offset: d.map(|d| d.min).unwrap_or(0.0),
+                chip,
+                color: chip_color(m),
+            })
+        })
+        .collect()
 }
 
 fn effect_label(e: &Effect) -> &'static str {
@@ -355,8 +462,9 @@ mod tests {
             muted: false,
             bezier_mesh: None,
             mask_graph: None,
+            outputs: Default::default(),
         };
-        assert!(collect_bindings(&layer).is_empty());
+        assert!(collect_bindings(0, &layer).is_empty());
 
         if let Effect::Color { hue, .. } = &mut layer.effects[0].effect {
             *hue = Modulator::MidiBound {
@@ -366,9 +474,17 @@ mod tests {
                 offset: 0.0,
             };
         }
-        let rows = collect_bindings(&layer);
+        let rows = collect_bindings(0, &layer);
         assert_eq!(rows.len(), 1, "only the bound field is listed");
         assert_eq!(rows[0].param, "hue");
-        assert_eq!(rows[0].field, Some(ModulatorField::ColorHue));
+        let rows = collect_bindings(3, &layer);
+        assert_eq!(
+            rows[0].learn,
+            Some(LearnTarget::Effect {
+                layer_idx: 3,
+                effect_idx: 0,
+                field: ModulatorField::ColorHue
+            })
+        );
     }
 }

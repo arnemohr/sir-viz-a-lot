@@ -81,6 +81,15 @@ not this module): implement `StripEffect` in a new file (`src/rig/effects/
 section and the browser's preview strip both read the registry, not a
 hardcoded list.
 
+That holds for a **stateful** effect (`StepEffect`, spec 010) too — same
+one file, same one registry line. Two things follow from the state living on
+`RigRuntime` rather than in the effect: the Content inspector's 64-px
+preview draws such an effect from the **live `rig_frame`** (the runtime's
+real trail/pool/mode machine), and falls back to `render_content`'s
+one-step still only when the fixture is missing from the frame — disabled,
+or no tick yet; and the picker marks it `⟳`, because switching effect or
+changing the pixel count resets the slot, which is a hard cut.
+
 **Add a fixture kind**: touches more than 2 files because a kind is
 geometry, not just a UI row. (1) add the `FixtureKind` variant in
 `src/rig/schema.rs` with a proptest arbitrary case; (2) teach

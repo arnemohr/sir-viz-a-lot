@@ -10,7 +10,8 @@ use egui::Ui;
 use crate::project::schema::Project;
 use crate::rig::mapper;
 use crate::rig::schema::{
-    ColorOrder, FixtureKind, PanelOrigin, Patch, Placement, RigFixture, RigFixtureId, Wiring,
+    ColorOrder, FixtureKind, PanelOrigin, Patch, Placement, RigFixture, RigFixtureId, RowSpan,
+    Wiring,
 };
 use crate::ui::browser::rig::fixture_kind_label;
 use crate::ui::primitives;
@@ -145,6 +146,17 @@ fn kind_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, fixture: &RigFix
                             origin: PanelOrigin::default(),
                         });
                     }
+                    // 010-T0.3 — switching to Rows seeds the booth canvas
+                    // (150/88/34 in wire order), not an empty list: an
+                    // empty `Rows` fixture drives no pixels and would look
+                    // like a broken kind switch.
+                    if ui
+                        .selectable_label(matches!(fixture.kind, FixtureKind::Rows { .. }), "Rows")
+                        .clicked()
+                        && !matches!(fixture.kind, FixtureKind::Rows { .. })
+                    {
+                        staged_kind = Some(FixtureKind::booth_rows());
+                    }
                 });
         });
     });
@@ -163,6 +175,7 @@ fn kind_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, fixture: &RigFix
             wiring,
             origin,
         } => panel_rows(ui, cx, id, fixture, *cols, *rows, *wiring, *origin),
+        FixtureKind::Rows { rows } => rows_rows(ui, cx, id, fixture, rows),
         FixtureKind::Group { .. } => {
             ui.label(
                 egui::RichText::new(
@@ -346,6 +359,197 @@ fn panel_rows(
     }
 }
 
+/// 010-T3.3 — the `Vec<RowSpan>` that unticking "Auto y" on row `i`
+/// should commit.
+///
+/// `rows_local_y` (`src/rig/mapper.rs`) has **one regime per fixture**: all
+/// rows `None` spreads them evenly by index, and a single `Some` flips the
+/// whole fixture into the authored regime where every remaining `None` row
+/// falls to `0.0`. So unticking one row of an all-auto fixture used to
+/// collapse every *other* row onto the centre line — the operator touched
+/// one control and the picture jumped.
+///
+/// Seeding each row with the spread value it already had
+/// (`(r + 0.5)/R − 0.5`, mapper's formula) makes the flip invisible:
+/// nothing moves until the operator drags a slider. On a fixture that is
+/// already authored there is nothing to seed — the `None` rows are at
+/// `0.0` and `Some(0.0)` is where row `i` already sat.
+fn rows_with_y_authored(rows: &[RowSpan], i: usize) -> Vec<RowSpan> {
+    let all_auto = rows.iter().all(|r| r.y.is_none());
+    let count = rows.len().max(1) as f32;
+    let mut next = rows.to_vec();
+    for (r, row) in next.iter_mut().enumerate() {
+        if !all_auto {
+            // Authored already: only the toggled row changes, and the
+            // authored regime already had it at 0.0.
+            if r == i {
+                row.y = Some(row.y.unwrap_or(0.0));
+            }
+            continue;
+        }
+        row.y = Some((r as f32 + 0.5) / count - 0.5);
+    }
+    next
+}
+
+/// 010-T0.3 — the `Rows` editor: one line per row (length, wiring
+/// direction, x offset, y placement), plus remove and add.
+///
+/// Mirrors [`panel_rows`]'s shape deliberately, including its **one
+/// mutation per frame** discipline (`src/ui/CLAUDE.md`, `SectionCx` rule
+/// #1): every committed edit rebuilds the whole `Vec<RowSpan>`, pushes a
+/// single `SetRigFixture` and returns, because `fixture` is stale for the
+/// rest of the frame after that.
+fn rows_rows(
+    ui: &mut Ui,
+    cx: &mut SectionCx,
+    id: RigFixtureId,
+    fixture: &RigFixture,
+    rows: &[RowSpan],
+) {
+    let total: u32 = rows.iter().map(|r| u32::from(r.len)).sum();
+    ui.label(
+        egui::RichText::new(format!("{} rows \u{00B7} {total} px", rows.len()))
+            .small()
+            .color(theme::TEXT_TERTIARY),
+    );
+
+    // An edit staged this frame: the whole new span list, committed once
+    // below. `None` means nothing changed.
+    let mut staged: Option<Vec<RowSpan>> = None;
+
+    for (i, row) in rows.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.set_min_height(theme::ROW_H);
+            ui.label(
+                egui::RichText::new(format!("Row {i}"))
+                    .small()
+                    .color(theme::TEXT_TERTIARY),
+            );
+            if rows.len() > 1 && ui.small_button("\u{00D7}").clicked() && staged.is_none() {
+                let mut next = rows.to_vec();
+                next.remove(i);
+                staged = Some(next);
+            }
+        });
+
+        if let Some(v) = primitives::drag_row(
+            ui,
+            &format!("rig_rows_len_{i}"),
+            "Length",
+            f32::from(row.len),
+            1.0..=1000.0,
+            " px",
+            Some(60.0),
+            None,
+        ) {
+            if staged.is_none() {
+                let mut next = rows.to_vec();
+                next[i].len = v.round().clamp(1.0, 1000.0) as u16;
+                staged = Some(next);
+            }
+        }
+
+        let mut reverse = row.reverse;
+        if ui
+            .checkbox(&mut reverse, "Reverse")
+            .on_hover_text("This row was soldered right-to-left.")
+            .changed()
+            && staged.is_none()
+        {
+            let mut next = rows.to_vec();
+            next[i].reverse = reverse;
+            staged = Some(next);
+        }
+
+        if let Some(v) = primitives::slider_row(
+            ui,
+            &format!("rig_rows_x_{i}"),
+            "X offset",
+            row.x,
+            -0.5..=0.5,
+            "",
+            Some(0.0),
+            None,
+        ) {
+            if staged.is_none() {
+                let mut next = rows.to_vec();
+                next[i].x = v.clamp(-0.5, 0.5);
+                staged = Some(next);
+            }
+        }
+
+        // `y` is an `Option`: "auto y" off hands the row an explicit
+        // offset, on returns it to the by-index spread. The checkbox is the
+        // whole `None`/`Some` story, so the slider below never has to show
+        // a value the fixture is not actually using.
+        let mut auto_y = row.y.is_none();
+        if ui
+            .checkbox(&mut auto_y, "Auto y")
+            .on_hover_text(
+                "Off: this row sits at the offset below. On for every row: \
+                 rows spread evenly by index, first row at the top.",
+            )
+            .changed()
+            && staged.is_none()
+        {
+            let mut next = if auto_y {
+                rows.to_vec()
+            } else {
+                rows_with_y_authored(rows, i)
+            };
+            if auto_y {
+                next[i].y = None;
+            }
+            staged = Some(next);
+        }
+        if let Some(y) = row.y {
+            if let Some(v) = primitives::slider_row(
+                ui,
+                &format!("rig_rows_y_{i}"),
+                "Y offset",
+                y,
+                -0.5..=0.5,
+                "",
+                Some(0.0),
+                None,
+            ) {
+                if staged.is_none() {
+                    let mut next = rows.to_vec();
+                    next[i].y = Some(v.clamp(-0.5, 0.5));
+                    staged = Some(next);
+                }
+            }
+        }
+        ui.add_space(theme::SP_1);
+    }
+
+    if ui.button("+ row").clicked() && staged.is_none() {
+        let mut next = rows.to_vec();
+        // A new row inherits the previous one's placement regime, so
+        // adding a row to an authored fixture does not silently re-space
+        // every other row (see `RowSpan::y`).
+        let y = if rows.iter().any(|r| r.y.is_some()) {
+            Some(0.0)
+        } else {
+            None
+        };
+        next.push(RowSpan {
+            len: rows.last().map(|r| r.len).unwrap_or(60),
+            reverse: false,
+            x: 0.0,
+            y,
+        });
+        staged = Some(next);
+    }
+
+    if let Some(next) = staged {
+        let mut new = fixture.clone();
+        new.kind = FixtureKind::Rows { rows: next };
+        replace_and_push(cx, id, new);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Patch
 // ---------------------------------------------------------------------------
@@ -498,6 +702,58 @@ fn patch_rows(ui: &mut Ui, cx: &mut SectionCx, id: RigFixtureId, fixture: &RigFi
         if o != fixture.patch.color_order {
             let new_patch = Patch {
                 color_order: o,
+                ..fixture.patch.clone()
+            };
+            if let Some(m) = cx.project.set_fixture_patch_mutation(id, new_patch) {
+                cx.push_mutation(m);
+            }
+        }
+    }
+
+    // 009-T1.7 — LED transfer (pack-time gamma), next to colour order
+    // because it is the same kind of thing: how this fixture's bytes are
+    // shaped on the wire, never part of its content.
+    let range = crate::rig::schema::Transfer::GAMMA_RANGE;
+    if let Some(g) = primitives::slider_row(
+        ui,
+        &format!("rig_fixture_led_gamma_{}", id.0),
+        "LED gamma",
+        fixture.patch.transfer.gamma_clamped(),
+        range,
+        "",
+        Some(crate::rig::schema::Transfer::LED.gamma),
+        Some(crate::windows::glossary::GlossaryTerm::Transfer),
+    ) {
+        let g = (g * 100.0).round() / 100.0;
+        if g != fixture.patch.transfer.gamma {
+            let new_patch = Patch {
+                transfer: crate::rig::schema::Transfer {
+                    gamma: g,
+                    ..fixture.patch.transfer
+                },
+                ..fixture.patch.clone()
+            };
+            if let Some(m) = cx.project.set_fixture_patch_mutation(id, new_patch) {
+                cx.push_mutation(m);
+            }
+        }
+    }
+    ui.label(
+        egui::RichText::new(
+            "2.2 for WS2812-class strips \u{00B7} 1.0 if the node applies its own gamma",
+        )
+        .small()
+        .color(theme::TEXT_TERTIARY),
+    );
+    // 009-T5.3 — temporal dither for the gamma curve's crushed low end.
+    let dither = fixture.patch.transfer.dither;
+    if let Some(on) = primitives::toggle_row(ui, "Temporal dither", dither, None) {
+        if on != dither {
+            let new_patch = Patch {
+                transfer: crate::rig::schema::Transfer {
+                    dither: on,
+                    ..fixture.patch.transfer
+                },
                 ..fixture.patch.clone()
             };
             if let Some(m) = cx.project.set_fixture_patch_mutation(id, new_patch) {
@@ -704,5 +960,53 @@ mod tests {
     #[test]
     fn channel_readout_empty() {
         assert_eq!(channel_readout(&[], 3), "channels: 0");
+    }
+
+    fn row(len: u16, y: Option<f32>) -> RowSpan {
+        RowSpan {
+            len,
+            reverse: false,
+            x: 0.0,
+            y,
+        }
+    }
+
+    /// 010-T3.3 — unticking "Auto y" on one row of an all-auto fixture
+    /// seeds *every* row with the spread it already had, so nothing moves.
+    /// The values are the mapper's `((r + 0.5)/R − 0.5)`.
+    #[test]
+    fn unticking_auto_y_seeds_the_existing_spread() {
+        let rows = [row(150, None), row(88, None), row(34, None)];
+        let next = rows_with_y_authored(&rows, 1);
+        let got: Vec<f32> = next.iter().map(|r| r.y.expect("all authored")).collect();
+        let want = [0.5 / 3.0 - 0.5, 1.5 / 3.0 - 0.5, 2.5 / 3.0 - 0.5];
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-6, "got {got:?}, want {want:?}");
+        }
+        // The lengths and the rest of each row are untouched.
+        assert_eq!(
+            next.iter().map(|r| r.len).collect::<Vec<_>>(),
+            vec![150, 88, 34]
+        );
+    }
+
+    /// On a fixture that is **already** authored the regime does not
+    /// change, so only the toggled row is touched — and it lands where the
+    /// authored regime already drew it (`0.0`).
+    #[test]
+    fn unticking_auto_y_on_an_authored_fixture_touches_one_row() {
+        let rows = [row(10, Some(0.25)), row(10, None), row(10, Some(-0.25))];
+        let next = rows_with_y_authored(&rows, 1);
+        assert_eq!(next[0].y, Some(0.25));
+        assert_eq!(next[1].y, Some(0.0));
+        assert_eq!(next[2].y, Some(-0.25));
+    }
+
+    /// A one-row fixture is the degenerate case the `max(1)` guard exists
+    /// for: the only row's spread value is the centre.
+    #[test]
+    fn unticking_auto_y_on_a_single_row() {
+        let next = rows_with_y_authored(&[row(60, None)], 0);
+        assert_eq!(next[0].y, Some(0.0));
     }
 }

@@ -117,6 +117,7 @@ impl Headless {
             experimental_features: wgpu::ExperimentalFeatures::default(),
         }))
         .context("request_device")?;
+        rmap::render::gpu_errors::install(&device);
 
         Ok(Self {
             instance,
@@ -2892,7 +2893,10 @@ fn measure_canvas_tap_gpu_us(test_name: &str, src: (u32, u32)) -> Option<Vec<f64
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::default(),
         })) {
-            Ok(dq) => dq,
+            Ok(dq) => {
+                rmap::render::gpu_errors::install(&dq.0);
+                dq
+            }
             Err(e) => {
                 eprintln!("{test_name}: skipped — request_device failed: {e}");
                 return None;
@@ -3134,4 +3138,236 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     let idx = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
     let idx = idx.clamp(1, sorted.len()) - 1;
     sorted[idx]
+}
+
+// ---------------------------------------------------------------------------
+// 009-T2.7 — four Pattern layers through `rmap::render::patterns` (spec F19)
+// ---------------------------------------------------------------------------
+
+/// Frames excluded from the Pattern gate's statistics (driver warm-up).
+const PATTERN_PERF_WARMUP_FRAMES: usize = 30;
+
+/// The four patterns the Pattern perf gate runs, at their shipped defaults
+/// except the swirl's fbm distortion switched on — the four noise-bearing
+/// built-ins, i.e. a realistic heavy stack (`palette_orbit` is the cheap
+/// one and left out).
+fn perf_pattern_layers() -> [(&'static str, Vec<(&'static str, f32)>); 4] {
+    [
+        ("amber_swirl", vec![("distort", 0.3), ("speed", 0.2)]),
+        ("noise_field", vec![]),
+        ("plasma", vec![]),
+        ("energy_swirl", vec![]),
+    ]
+}
+
+/// 009-T2.7 — sibling of `perf_four_fx_layers_within_budget`: four
+/// `LayerKind::Pattern` layers at 1280×720, rendered by the public
+/// `PatternPipelines` / `PatternLayerGpu` (the same code `app.rs`'s Pattern
+/// arm calls), then the same warp → composite → 2× gamma + edge-blend tail.
+/// Show-day gate p99 ≤ 16.6 ms.
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn perf_four_pattern_layers_within_budget() {
+    use rmap::render::patterns::{
+        PatternFrame, PatternLayerGpu, PatternPipelines, PatternRegistry, PatternUniformValues,
+    };
+
+    let h = Headless::new().expect("Headless::new — no GPU adapter available");
+    let device = &h.device;
+    let queue = &h.queue;
+
+    let registry = PatternRegistry::with_builtins();
+    let mut pattern_pipelines = PatternPipelines::new(device, FORMAT);
+    let compositor = Compositor::new(device, OUT_W, OUT_H, FORMAT);
+    let gamma = GammaPipeline::new(device, FORMAT);
+    let edge_blend = EdgeBlendPipeline::new(device, FORMAT);
+
+    let specs = perf_pattern_layers();
+    let mut pattern_gpu: Vec<PatternLayerGpu> = Vec::new();
+    let mut param_arrays: Vec<[f32; 16]> = Vec::new();
+    for (id, overrides) in &specs {
+        let entry = registry.find(id).expect("built-in pattern");
+        pattern_pipelines
+            .ensure(device, entry)
+            .expect("built-in pipeline");
+        let palette = entry.def.palette.clone().unwrap_or_default();
+        pattern_gpu.push(PatternLayerGpu::new(
+            device,
+            queue,
+            &pattern_pipelines,
+            &palette,
+        ));
+        let map: std::collections::HashMap<String, f32> =
+            overrides.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        param_arrays.push(entry.def.param_array(&map));
+    }
+    let palettes: Vec<String> = specs
+        .iter()
+        .map(|(id, _)| {
+            registry
+                .def(id)
+                .and_then(|d| d.palette.clone())
+                .unwrap_or_default()
+        })
+        .collect();
+
+    let mut layers: Vec<LayerGpu> = (0..specs.len())
+        .map(|i| {
+            let (_fx_tex, fx_view) =
+                make_render_texture(device, OUT_W, OUT_H, FORMAT, &format!("pat4 layer tex {i}"));
+            let (_warp_tex, warp_view) =
+                make_render_texture(device, OUT_W, OUT_H, FORMAT, &format!("pat4 warp tex {i}"));
+            // Patterns are full-frame (no mask): the SDF is only there to
+            // satisfy the warp bind group.
+            let (_sdf_tex, sdf_view) =
+                make_sdf_texture(device, queue, &layer_polygon(i), &format!("pat4 sdf {i}"));
+            let compositor_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("pat4 comp uniform {i}")),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let warp_pipeline = WarpPipeline::new(device, FORMAT);
+            warp_pipeline.init_buffers(queue, false);
+            LayerGpu {
+                _fx_tex,
+                fx_view,
+                _warp_tex,
+                warp_view,
+                _sdf_tex,
+                sdf_view,
+                compositor_uniform,
+                warp_pipeline,
+            }
+        })
+        .collect();
+
+    let output_targets: Vec<(wgpu::Texture, wgpu::TextureView)> = (0..OUTPUT_COUNT)
+        .map(|i| make_render_texture(device, OUT_W, OUT_H, FORMAT, &format!("pat4 output {i}")))
+        .collect();
+    let (_warp_rt_tex, warp_rt_view) =
+        make_render_texture(device, OUT_W, OUT_H, FORMAT, "pat4 warp rt");
+
+    let mut frame_times_ms: Vec<f64> = Vec::with_capacity(FRAME_COUNT);
+    let mut panic_count = 0usize;
+    let start = Instant::now();
+
+    for frame_idx in 0..FRAME_COUNT {
+        let frame_start = Instant::now();
+        let t = start.elapsed().as_secs_f32();
+        // A fake, moving audio level so energy_swirl runs its audio branch.
+        let audio = Some([0.4, 0.3, 0.2, 0.5 + 0.4 * (t * 3.0).sin()]);
+
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("perf pat4 offscreen encoder"),
+            });
+            for (i, ls) in layers.iter_mut().enumerate() {
+                let values = PatternUniformValues {
+                    frame: PatternFrame::new(t, 120.0, audio),
+                    resolution: [OUT_W, OUT_H],
+                    seed: i as u64 + 1,
+                    params: param_arrays[i],
+                };
+                assert!(pattern_gpu[i].render(
+                    queue,
+                    &mut encoder,
+                    &pattern_pipelines,
+                    specs[i].0,
+                    &palettes[i],
+                    &ls.fx_view,
+                    &values,
+                ));
+                ls.warp_pipeline.render(
+                    device,
+                    queue,
+                    &mut encoder,
+                    &ls.warp_view,
+                    &ls.fx_view,
+                    &ls.sdf_view,
+                );
+            }
+            let comp_inputs: Vec<(&wgpu::TextureView, f32, f32, &wgpu::Buffer)> = layers
+                .iter()
+                .map(|ls| (&ls.warp_view, 0.5f32, 0.0f32, &ls.compositor_uniform))
+                .collect();
+            compositor.composite(
+                device,
+                queue,
+                &mut encoder,
+                wgpu::Color::BLACK,
+                &warp_rt_view,
+                &comp_inputs,
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+
+            for (out_idx, (_t, out_view)) in output_targets.iter().enumerate() {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("perf pat4 gamma encoder"),
+                });
+                gamma.render(device, queue, &mut enc, out_view, &warp_rt_view);
+                let edge_side = if out_idx == 0 { 0.0f32 } else { 1.0 };
+                edge_blend.render(
+                    device,
+                    queue,
+                    &mut enc,
+                    out_view,
+                    OUT_W,
+                    EDGE_BLEND_OVERLAP_PX,
+                    edge_side,
+                );
+                queue.submit(std::iter::once(enc.finish()));
+            }
+        }));
+        if r.is_err() {
+            panic_count += 1;
+        }
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("device.poll failed");
+        let ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        // The first frames include the driver's lazy pipeline compile
+        // (Metal compiles on first draw); that is load-time, not frame time.
+        if frame_idx >= PATTERN_PERF_WARMUP_FRAMES {
+            frame_times_ms.push(ms);
+        }
+        if (frame_idx + 1) % 100 == 0 {
+            println!(
+                "[perf_four_pattern_layers_within_budget] frame {}/{FRAME_COUNT}: last={ms:.2}ms",
+                frame_idx + 1
+            );
+        }
+    }
+
+    let distinct: std::collections::HashSet<&str> = specs.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        pattern_pipelines.len(),
+        distinct.len(),
+        "one pipeline per id"
+    );
+    frame_times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p50 = percentile(&frame_times_ms, 50.0);
+    let p99 = percentile(&frame_times_ms, 99.0);
+    let max = *frame_times_ms.last().unwrap();
+    println!();
+    println!("=== 009-T2.7 Frame-Budget Gate: 4× Pattern layers 1280×720 ===");
+    println!("  Patterns:         {:?}", specs.map(|(id, _)| id));
+    println!("  Frames rendered:  {}", frame_times_ms.len());
+    println!("  Min frame time:   {:.2} ms", frame_times_ms[0]);
+    println!("  p50 frame time:   {p50:.2} ms");
+    println!(
+        "  p90 / p95:        {:.2} / {:.2} ms",
+        percentile(&frame_times_ms, 90.0),
+        percentile(&frame_times_ms, 95.0)
+    );
+    println!("  p99 frame time:   {p99:.2} ms");
+    println!("  Max frame time:   {max:.2} ms");
+    println!("  Panic count:      {panic_count}");
+    println!("================================================================");
+
+    assert_eq!(panic_count, 0, "{panic_count} frame(s) panicked");
+    assert!(
+        p99 <= 16.6,
+        "p99 {p99:.2} ms exceeds the 16.6 ms show-day budget (4 Pattern layers)"
+    );
 }

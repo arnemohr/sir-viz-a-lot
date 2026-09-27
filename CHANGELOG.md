@@ -15,6 +15,182 @@ now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
 
 ### Added
 
+- **Rows fixture kind (schema v20)** — `FixtureKind::Rows { rows:
+  Vec<RowSpan { len, reverse, x, y }> }`: several straight LED rows on one
+  wire, wired in data order, sharing one pixel pitch taken from the longest
+  row (so a shorter row is narrower, not stretched) and placed by `x` /
+  `y` inside the fixture's placement. `+ Add ▸ Rows (booth 150/88/34)`
+  seeds the wedding booth's 272-px canvas. The runtime hands each fixture's
+  rows to effects as `EffectInput.rows`, derived for every kind (a strip is
+  one row, a panel one row per panel row with the serpentine ones marked
+  reversed), which is what the booth effects (spec 010) draw across.
+  Migration is stamp-only: v19 projects and their cue snapshots load
+  byte-identically.
+- **Booth effects (spec 010, Phase 1)** — the wedding-booth effect lineage from
+  the WLED fork, ported as warm, non-strobe, beat-locked strip effects drawn
+  across a fixture's physical rows: **Aurora** (`booth_aurora`, the beat-agnostic
+  quiet hour — the one that works in silence), **Comet** (`booth_comet`, a
+  phosphor trail per row, counter-running wings, warm-white bloom on arrival),
+  **Embers** (`booth_embers`, 24 drifting sparks cooling with age, drop bursts),
+  **Strokes** (`booth_strokes`, loudness-sized blocks of paint on every Nth beat,
+  downbeat chords), **Core** (`booth_core`, a radial pump from the centre of the
+  longest row, optional kick pumps), **Riser** (`booth_riser`, a centre-out climb
+  that reaches the row ends exactly on the phrase downbeat, then blooms and
+  releases). Three palettes: `booth_festival`, `booth_nightcool`, `booth_heat`.
+  These children **go dark in silence by design** — for a never-dark idle use a
+  director or `Breathe`.
+- **Booth directors (spec 010, Phase 2)** — two effects that *pick* among the six
+  children above and cross-fade between them on the beat grid, inside one fixture's
+  pixels. **VJ 2** (`booth_vj2`) rotates through Comet / Strokes / Riser / Core on a
+  phrase-quantised dwell and is interrupted only by near-binary signals: a quiet room
+  cuts to Aurora on the next bar, a lost kick with rising highs latches Riser, a kick
+  returning into a loud room punches a drop on the next beat. **Night Arc**
+  (`booth_night_arc`) is the same machine driven by the **wall clock** instead of by
+  sliders: one read-head walks 20:30 → 04:30 and every lane — dwell, variety,
+  cross-fade length, colour, which children are even in the pool, and the cut quantum
+  — is a function of where the night is. Outside that window it holds a calm warm
+  anchor (and says so in the log); `night_pos` scrubs the whole night for a bench
+  rehearsal. Under either director each child runs through **its own** palette, so the
+  fixture's palette setting does nothing — the inspector now says so instead of
+  showing a combo that has no effect.
+- **Stateful strip effects** — effects can now keep per-fixture state between
+  frames (`StepEffect`); the content picker marks them `⟳`. The runtime owns one
+  state slot per fixture, created lazily, reset when the effect or the pixel
+  count changes, evicted when the fixture is disabled or removed. Blackout still
+  *steps* such an effect and discards the frame, so trails decay and beat edges
+  are consumed while dark and releasing `B` resumes a coherent picture rather
+  than a burst of queued spawns. Pause freezes a trail instead of decaying it.
+- **Audio onsets, spectral flux and kick detection** — the FFT worker now also
+  computes half-wave-rectified spectral flux over its own AGC baseline, a bass
+  envelope with a Schmitt-triggered `kick`, and onset/kick **sequence counters**
+  (43 Hz analysis feeding 60 Hz frames, so a boolean would be missed or
+  double-read). Effects read them off `AudioBands`. The smoothed band fold that
+  drives the GPU pattern uniform and the existing audio effects is unchanged. A
+  first hit after silence now *seeds* the flux baseline instead of firing a
+  phantom onset about a second after start.
+- **Time of day for effects** — `EffectInput.wall_clock_sod` carries local
+  seconds-of-day (auto-updating time zone, so DST is folded in), for effects
+  whose shape is the hour of the night. It is wall time, so it keeps advancing
+  while the show clock is paused.
+- **A panicking effect no longer takes the show down** — a stateful effect that
+  panics blacks out that one fixture for that frame, resets its state and logs
+  once. (A no-op under the `release-show` profile's `panic = "abort"`; the
+  mitigation there is the per-effect contract tests.)
+- **Wandering bar pattern** (`bar_wander`) — a soft vertical bar sweeping left to right forever, wrapping seamlessly from the right edge back to the left; speed or bar sync, width, edge softness, a loopable sway (`wander`), brightness; black → amber by default. One built-in `.wgsl`, no Rust changes.
+- **Generative patterns (spec 009, Phase 1)** — strip effects now receive
+  each fixture's stage geometry (`EffectInput.positions / frame /
+  stage_aspect`), so a pattern is a 2D field evaluated at every LED. New
+  shared library `rig::effects::shared` (aspect-correct coordinates,
+  deterministic endless + loopable noise, loop-safe `phase` with bar sync),
+  `amber` palette and `Palette::sample_clamped` for intensity ramps, and
+  the first pattern, **Amber swirl** (`amber_swirl`: speed / bar sync /
+  arms / twist / edge / brightness / distortion / fixture-or-stage space;
+  byte-exact loop seam, true-black gaps). CPU golden
+  `tests/golden/amber_swirl_panel.png`; 1000 px at distortion 0.3 ticks in
+  ~130 µs release.
+- **GPU pattern layers (spec 009, Phase 2)** — `LayerKind::Pattern {
+  pattern_id, params, seed, palette }` (schema v17, additive): a WGSL
+  `fn pattern(p: PatternIn) -> vec4<f32>` rendered full-frame into the
+  layer texture, then through the FxLayer Look chain / warp / composite
+  path, so LED strips on Canvas sample pick it up. `+ Add layer ▾ →
+  Pattern…` opens a picker (create only after choice); the Source inspector
+  has a pattern combo (switching resets params and applies the pattern's
+  palette), one slider per `@param`, and a palette combo — all generated
+  from the manifest. Five built-ins: **Amber swirl** (GPU port, matches the
+  CPU swirl within 1/255), **Noise field** (endless fbm clouds), **Plasma**,
+  **Palette orbit** (a seamless wrapping hue wheel) and **Energy swirl**
+  (swells with audio `level`, breathes on an idle LFO in silence). Fixed
+  binding contract (`prelude.wgsl`: 128-byte `PatternUniform` with time /
+  BPM / beat / bar / audio / seed / 16 params, 256×2 sRGB palette texture)
+  plus a WGSL port of `rig::effects::shared` that matches the CPU on 64
+  probe points within 1e-3 (hashes bit-exact). Built-ins in
+  `src/render/shaders/patterns/` are validated by `build.rs` and listed by
+  a generated `include_str!` table — adding one is adding a file. Each
+  layer owns its uniform + palette, so two layers on one pattern keep their
+  own params; an unknown `pattern_id` renders transparent without shifting
+  later layers. Scene crossfades between two layers on the same pattern
+  blend params. Undoable `SetPatternLayerParams` / `SetPatternLayerPalette`.
+  Public in `rmap::render::patterns`. Goldens `tests/golden/pattern_*.png`;
+  four Pattern layers at 1280×720 hold p99 ≈ 15–16 ms in the frame-budget
+  harness (≈ 1 ms of it is pattern shading). Glossary: *Pattern*, *LED
+  gamma (transfer)*.
+- **User patterns + hot reload (spec 009, Phase 3)** — drop a `.wgsl`
+  pattern into `~/Library/Application Support/rmap/patterns/` (or
+  `+ Add layer ▾ → Pattern… → New pattern file…`, which writes a commented
+  template and opens it in your editor) and every save reloads it between
+  frames. A worker thread validates each save (manifest, runtime naga
+  parse + validation, and a contract check: one `fn pattern(p: PatternIn)
+  -> vec4<f32>`, no bindings, no entry points) with errors mapped to the
+  line and column **in your file**; the pipeline is then built inside a
+  wgpu error scope. A broken save never blanks a layer — the last good
+  version keeps rendering, one toast names the problem, and the Source
+  inspector shows the error line. Reloads are frozen in GoLive and the
+  Perform workspace and apply when you go back to Build. User ids cannot
+  shadow built-ins. A per-pattern `GPU x.xx ms` chip appears when the GPU
+  offers timestamp queries (amber over the 2 ms budget). Pattern layers
+  store a hash of a user pattern's source (`source_hash`, additive in v17)
+  and warn when the file changed since the show was saved; the audit warns
+  about Pattern layers whose pattern is not installed (they render
+  transparent). Scene packs bundle the user patterns their layers use and
+  install them on import. Authoring guide incl. GLSL / ISF porting notes:
+  `docs/patterns.md`.
+- **LEDs-only layers (spec 009, Phase 4, schema v18)** — every layer has
+  `outputs: { projector, leds }` (both on by default; migrated shows and
+  their cue snapshots are written both-on, so nothing changes). The Source
+  inspector's **Shows on: Projector · LEDs** toggles (undoable
+  `SetLayerOutputs`) let a layer feed only the LED canvas — e.g. a pattern
+  for the strips that the sculpture never sees — or only the projector.
+  While some layer is on one output only, a second composite over the LED
+  subset writes `led_rt` and the canvas tap samples that; with every layer
+  on both, the frame records exactly the passes it did before. LED-only
+  layers are absent from the stage image (it is the projector composite),
+  so the stage draws their outline dashed and hatched with a "LEDs only"
+  label; browser rows carry an `LED` / `PRJ` / `OFF` badge, and a layer on
+  neither output is dimmed like a muted one. Scene crossfades snap
+  `outputs` at the midpoint.
+- **Show clock pause + speed (spec 009, Phase 5)** — `P` or the top bar's
+  ⏸ button pauses the show clock's *musical* time: patterns (GPU and
+  strip), modulators, the Look chain / FX clock and BPM-quantised recall
+  hold on the frame they show, and resume from it with the bar grid intact.
+  The speed menu beside it runs musical time at 0.25×–4× without a phase
+  jump. Video, crossfades, tap-tempo intervals and the Art-Net send stay
+  in real time; the transport now advances by the clock's musical delta
+  instead of a fixed 1/60 s. Decision record:
+  `specs/009-clock-time-decision.md`.
+- **Bindable pattern and strip-effect params (spec 009, Phase 5, schema
+  v19)** — Pattern layer params and `Effect` fixture params are
+  `Modulator`s: every slider has a binding chip (LFO / BPM / audio / OSC /
+  MIDI) and right-click → *Learn next MIDI CC*, the Bindings section lists
+  them (and now also appears for a selected fixture), and every change is
+  undoable. v18 shows and their cue snapshots are rewritten to
+  `{"Static": x}`; a bare number still loads (scene packs). Parameters with
+  a fixed set of values — Amber swirl's Sync and Space, the canvas tap's
+  Edge, any pattern `@param … choices=a|b|c` — are dropdowns.
+- **Temporal dither for LED gamma** — per-fixture opt-in (Fixture
+  inspector, under LED gamma): the gamma curve keeps two fractional bits
+  and an ordered offset spreads them over four frames, so the crushed low
+  end of a 2.2 curve fades smoothly. Never lifts black or exceeds 255; off
+  by default and not written to the file when off.
+- **Frame pacing when nothing presents** — with every output occluded
+  (display asleep, window on another Space) or Freeze on, the loop used to
+  spin at ~200 Hz and starve the canvas-tap readback ring ("ring full",
+  LED colours stalled). It now paces to 60 Hz until a surface presents
+  again; LED output keeps flowing.
+- **No more GPU-error aborts** — every device (app and test harnesses)
+  installs an uncaptured-error handler: a stray wgpu validation error is
+  logged and toasted and the frame continues, instead of wgpu's default
+  panic (fatal under `release-show`'s `panic=abort`).
+- **LED gamma** (schema v16) — `Patch.transfer`, a per-fixture pack-time
+  curve applied just before colour order. New fixtures default to 2.2
+  (WS2812-class), migrated shows keep 1.0 and identical bytes. Fixture
+  inspector: "LED gamma" under Colour order. The canvas-sample `gamma`
+  param is relabelled "Curve (↑ brighter)" — it was always `^(1/γ)`.
+- **Runtime display picker** — the Output inspector's Monitor row is a
+  combo of the *live* displays (re-enumerated every frame, so a projector
+  plugged in after launch shows up without a restart). Picking one re-binds
+  `OutputTarget` (index + UUID, undoable via `Mutation::SetOutputTargetMonitor`)
+  and moves the output window (`UiAction::MoveOutputToMonitor` →
+  `OutputWindow::move_to_monitor`), keeping windowed / simple-fullscreen mode.
 - **Rig data model** — `Project.rig: Rig` (schema v14): universes, and
   fixtures (`Strip` / `Panel` / `Group`) with patch (universe, start
   channel, colour order), stage-normalised placement, and content
@@ -182,6 +358,15 @@ now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
 
 ### Fixed
 
+- **Scene-pack import zip-slip** — `ScenePackManifest::import` joined zip
+  entry names onto the destination unchecked, so a crafted pack could write
+  anywhere the user can (since 009-T3.5 packs also install pattern files
+  into `~/Library/Application Support/rmap/patterns/`), and a crafted
+  `pack_id` could point the "replace existing pack" `remove_dir_all` at any
+  directory. Every entry name and the `pack_id` are now validated before
+  anything is removed or written: absolute paths, `..`, drive prefixes,
+  backslashes and NUL are refused (`ScenePackError::UnsafePath`) and the
+  archive is not extracted at all.
 - **`Esc` no longer quits the app** — it cancels an in-progress mask draw,
   then MIDI-learn, then clears the selection, then leaves a non-Layer
   mode; quitting is `⌘Q` only. (007-T0.2)

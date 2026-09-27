@@ -11,8 +11,10 @@
 
 use egui::Ui;
 
+use crate::controls::midi_learn::LearnTarget;
+use crate::modulators::Modulator;
 use crate::project::command::{Mutation, SetLayerKind};
-use crate::project::schema::{BlendMode, FitMode, LayerKind, LoopMode, Project};
+use crate::project::schema::{BlendMode, FitMode, LayerKind, LayerOutputs, LoopMode, Project};
 use crate::ui::primitives;
 use crate::ui::{SectionCx, Selection};
 use crate::windows::theme;
@@ -48,6 +50,7 @@ impl InspectorSection for SourceSection {
         }
 
         blend_and_opacity_rows(ui, cx, idx);
+        outputs_row(ui, cx, idx);
 
         // ── kind-specific ──────────────────────────────────────────────
         match &cx.project.layers[idx].kind {
@@ -60,6 +63,11 @@ impl InspectorSection for SourceSection {
                 ui.add_space(theme::SP_2);
                 ui.separator();
                 video_rows(ui, cx, idx);
+            }
+            LayerKind::Pattern { .. } => {
+                ui.add_space(theme::SP_2);
+                ui.separator();
+                pattern_rows(ui, cx, idx);
             }
             _ => {}
         }
@@ -79,6 +87,7 @@ pub fn kind_label(kind: &LayerKind) -> &'static str {
         LayerKind::Svg { .. } => "SVG",
         LayerKind::FxLayer { .. } => "FX",
         LayerKind::Ndi { .. } => "NDI",
+        LayerKind::Pattern { .. } => "Pattern",
     }
 }
 
@@ -171,6 +180,7 @@ fn identity_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
             // row is never a blank "File —".
             let detail = match &cx.project.layers[idx].kind {
                 LayerKind::FxLayer { preset_id, .. } => format!("preset {preset_id}"),
+                LayerKind::Pattern { pattern_id, .. } => format!("pattern {pattern_id}"),
                 LayerKind::Ndi { source_name } => format!("NDI source {source_name}"),
                 _ => "no file".to_string(),
             };
@@ -378,6 +388,79 @@ fn blend_and_opacity_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
 }
 
 // ---------------------------------------------------------------------------
+// 009-T4.3 — Shows on: Projector · LEDs (spec D9)
+// ---------------------------------------------------------------------------
+
+/// Which output toggle the operator clicked in the "Shows on" row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputToggle {
+    Projector,
+    Leds,
+}
+
+/// The layer's outputs after flipping one toggle.
+fn toggled_outputs(o: LayerOutputs, which: OutputToggle) -> LayerOutputs {
+    match which {
+        OutputToggle::Projector => LayerOutputs {
+            projector: !o.projector,
+            ..o
+        },
+        OutputToggle::Leds => LayerOutputs { leds: !o.leds, ..o },
+    }
+}
+
+/// The caption under the row, when the combination needs one.
+fn outputs_caption(o: LayerOutputs) -> Option<&'static str> {
+    match o {
+        LayerOutputs::BOTH => None,
+        LayerOutputs::LEDS_ONLY => {
+            Some("LEDs only: hidden from the projector and the stage image (hatched outline).")
+        }
+        LayerOutputs::PROJECTOR_ONLY => Some("Projector only: CanvasSample fixtures don't see it."),
+        _ => Some("On no output — renders nowhere, treated like a muted layer."),
+    }
+}
+
+fn outputs_row(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
+    let current = cx.project.layers[idx].outputs;
+    let clicked = primitives::toggle_set_row(
+        ui,
+        "Shows on",
+        &[
+            (
+                "Projector",
+                current.projector,
+                "Composite this layer into the projector outputs (and the stage image).",
+            ),
+            (
+                "LEDs",
+                current.leds,
+                "Composite this layer into the canvas that CanvasSample fixtures sample.",
+            ),
+        ],
+        None,
+    );
+    let which = match clicked {
+        Some(0) => Some(OutputToggle::Projector),
+        Some(1) => Some(OutputToggle::Leds),
+        _ => None,
+    };
+    if let Some(which) = which {
+        let m = cx
+            .project
+            .set_layer_outputs_mutation(idx, toggled_outputs(current, which));
+        cx.push_mutation(m);
+    }
+    if let Some(caption) = outputs_caption(current) {
+        ui.label(
+            egui::RichText::new(caption)
+                .small()
+                .color(theme::TEXT_TERTIARY),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // FX preset params (was `controls::show_fx_params_section`)
 // ---------------------------------------------------------------------------
 
@@ -444,6 +527,326 @@ fn fx_param_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
         // One commit per frame: the remaining descriptors would compare
         // against the now-stale `current` clone.
         break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 009-T2.5 — Pattern layer: pattern combo, generic params, palette
+// ---------------------------------------------------------------------------
+
+/// Pattern combo + one slider per manifest `@param` + palette combo. Every
+/// row is data-driven from the registry's `PatternDef`: a new built-in (or,
+/// in Phase 3, a user file) needs no UI change. One mutation per frame.
+fn pattern_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
+    let LayerKind::Pattern {
+        pattern_id,
+        params,
+        palette,
+        source_hash,
+        ..
+    } = &cx.project.layers[idx].kind
+    else {
+        return;
+    };
+    let (pattern_id, current, palette, source_hash) = (
+        pattern_id.clone(),
+        params.clone(),
+        palette.clone(),
+        source_hash.clone(),
+    );
+
+    let registry = crate::render::patterns::registry::read_global();
+    let def = registry.def(&pattern_id);
+    let defs: Vec<_> = registry.entries().iter().map(|e| e.def.clone()).collect();
+    // 009-T3.3 / T3.4 / T3.5 — the user-pattern status the registry keeps.
+    let user_path = registry
+        .find(&pattern_id)
+        .filter(|e| e.origin == crate::render::patterns::PatternOrigin::User)
+        .and_then(|e| e.path.clone());
+    let drifted = registry
+        .find(&pattern_id)
+        .is_some_and(|e| e.drifted_from(&source_hash));
+    let current_hash = registry
+        .find(&pattern_id)
+        .map(|e| e.layer_hash())
+        .unwrap_or_default();
+    let error = registry.error(&pattern_id).cloned();
+    let queued = registry.queued_reloads().contains(&pattern_id);
+    let gpu_ms = if registry.timing_available() {
+        registry.gpu_ms(&pattern_id)
+    } else {
+        None
+    };
+    drop(registry);
+
+    // ── pattern ──────────────────────────────────────────────────────
+    let mut picked: Option<std::sync::Arc<crate::render::patterns::PatternDef>> = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        crate::windows::glossary::glossary_hover(
+            ui.label(egui::RichText::new("Pattern").color(theme::TEXT_SECONDARY)),
+            Some(crate::windows::glossary::GlossaryTerm::Pattern),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let shown = def
+                .as_ref()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| format!("{pattern_id} (missing)"));
+            egui::ComboBox::from_id_salt(("rmap_pattern_id", idx))
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for d in &defs {
+                        let r = ui.selectable_label(d.id == pattern_id, &d.name);
+                        let r = if d.description.is_empty() {
+                            r
+                        } else {
+                            r.on_hover_text(&d.description)
+                        };
+                        if r.clicked() && d.id != pattern_id {
+                            picked = Some(d.clone());
+                        }
+                    }
+                });
+        });
+    });
+    if let Some(d) = picked {
+        let old = cx.project.layers[idx].kind.clone();
+        let hash = crate::ui::pattern_picker::registry_layer_hash(&d.id);
+        if let Some(new) = crate::ui::pattern_picker::switch_pattern_kind(&old, &d, hash) {
+            cx.push_mutation(Mutation::SetLayerKind(SetLayerKind {
+                layer_idx: idx,
+                new,
+                old,
+            }));
+        }
+        return;
+    }
+
+    // 009-T3.3 — the latest failing save, with its user-file line.
+    if let Some(e) = &error {
+        ui.label(
+            egui::RichText::new(format!("\u{26A0} {e}"))
+                .small()
+                .color(theme::DESTRUCTIVE),
+        );
+        if def.is_some() {
+            ui.label(
+                egui::RichText::new("Showing the last good version.")
+                    .small()
+                    .color(theme::TEXT_TERTIARY),
+            );
+        }
+    }
+    // 009-T3.4a — frozen during the show.
+    if queued {
+        ui.label(
+            egui::RichText::new("Reload queued \u{2014} applies when you leave Perform / GoLive.")
+                .small()
+                .color(theme::WARNING),
+        );
+    }
+
+    let Some(def) = def else {
+        ui.label(
+            egui::RichText::new(format!(
+                "Pattern \"{pattern_id}\" is not installed \u{2014} the layer renders transparent. Pick another above."
+            ))
+            .small()
+            .color(theme::DESTRUCTIVE),
+        );
+        return;
+    };
+    if !def.description.is_empty() {
+        ui.label(
+            egui::RichText::new(&def.description)
+                .small()
+                .color(theme::TEXT_TERTIARY),
+        );
+    }
+    // 009-T3.4b — GPU time chip; absent without TIMESTAMP_QUERY.
+    // 009-T3.6 — user patterns: which file, and a way to edit it.
+    if gpu_ms.is_some() || user_path.is_some() {
+        ui.horizontal(|ui| {
+            if let Some(ms) = gpu_ms {
+                let budget = crate::render::patterns::PATTERN_GPU_BUDGET_MS;
+                let over = ms > budget;
+                primitives::chip(
+                    ui,
+                    &format!("GPU {ms:.2} ms"),
+                    if over {
+                        theme::WARNING
+                    } else {
+                        theme::TEXT_TERTIARY
+                    },
+                )
+                .on_hover_text(format!(
+                    "Smoothed GPU time of this pattern's pass. Budget {budget:.1} ms per pattern \
+                     layer{}",
+                    if over {
+                        " \u{2014} over budget: lower octaves / resolution, or expect dropped frames."
+                    } else {
+                        "."
+                    }
+                ));
+            }
+            if let Some(path) = &user_path {
+                let file = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("pattern file");
+                ui.label(
+                    egui::RichText::new(format!("User pattern \u{00B7} {file}"))
+                        .small()
+                        .color(theme::TEXT_TERTIARY),
+                )
+                .on_hover_text(path.display().to_string());
+                if ui
+                    .small_button("Edit\u{2026}")
+                    .on_hover_text("Open in the default editor; every save reloads it.")
+                    .clicked()
+                {
+                    cx.act(crate::ui::UiAction::OpenPatternFile(path.clone()));
+                }
+            }
+        });
+    }
+    // 009-T3.5 — the file changed since this layer stored its hash.
+    if drifted {
+        ui.label(
+            egui::RichText::new(
+                "\u{26A0} This pattern's file changed since the show was saved \u{2014} the layer \
+                 renders the current file.",
+            )
+            .small()
+            .color(theme::WARNING),
+        );
+        if ui
+            .small_button("Accept current source")
+            .on_hover_text("Store the current file's hash with the show (undoable).")
+            .clicked()
+        {
+            let old = cx.project.layers[idx].kind.clone();
+            let mut new = old.clone();
+            if let LayerKind::Pattern { source_hash, .. } = &mut new {
+                *source_hash = current_hash;
+            }
+            cx.push_mutation(Mutation::SetLayerKind(SetLayerKind {
+                layer_idx: idx,
+                new,
+                old,
+            }));
+            return;
+        }
+    }
+
+    // ── params (same shape as `fx_param_rows`) ───────────────────────
+    // 009-T5.4a/b — each param is a `Modulator`: a slider with a binding
+    // chip (click → source picker; right-click the label → MIDI-learn).
+    // Every commit goes through `bind_param_mutation` (whole-map Reverse).
+    for p in &def.params {
+        let key = p.key.as_str();
+        let m = current
+            .get(key)
+            .cloned()
+            .unwrap_or(Modulator::Static(p.default));
+        // 009-T5.2 — a static `choices=` param is a combo, not a slider.
+        if let (Some(v), false) = (m.as_static(), p.choices.is_empty()) {
+            let cur_i = p.choice_index(v.clamp(p.min, p.max)).unwrap_or(0);
+            let options: Vec<(usize, &str)> = p
+                .choices
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, c.as_str()))
+                .collect();
+            if let Some(i) = primitives::combo_row(
+                ui,
+                &format!("pattern_{}_{}", idx, key),
+                &p.label,
+                cur_i,
+                &options,
+                None,
+            ) {
+                push_pattern_param(cx, idx, key, Modulator::Static(p.choice_value(i)));
+                return;
+            }
+            continue;
+        }
+        let shown = match m {
+            Modulator::Static(v) => Modulator::Static(v.clamp(p.min, p.max)),
+            other => other,
+        };
+        let learn = LearnTarget::PatternParam {
+            layer_idx: idx,
+            key: p.key.clone(),
+        };
+        let Some(new) = primitives::modulator_row(
+            ui,
+            &format!("pattern_{}_{}", idx, key),
+            &p.label,
+            &shown,
+            p.min..=p.max,
+            &p.unit,
+            Some(p.default),
+            None,
+            learn,
+        ) else {
+            continue;
+        };
+        push_pattern_param(cx, idx, key, new);
+        // One commit per frame: later rows would diff a stale `current`.
+        return;
+    }
+
+    // ── palette ──────────────────────────────────────────────────────
+    let default_label = match &def.palette {
+        Some(p) => format!("Pattern default ({p})"),
+        None => "Pattern default (spectrum)".to_string(),
+    };
+    let shown = if palette.is_empty() {
+        default_label.clone()
+    } else {
+        crate::rig::effects::palettes::builtin()
+            .iter()
+            .find(|b| b.id == palette)
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| format!("{palette} (unknown)"))
+    };
+    let mut staged: Option<String> = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        ui.label(egui::RichText::new("Palette").color(theme::TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(("rmap_pattern_palette", idx))
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(palette.is_empty(), &default_label)
+                        .clicked()
+                    {
+                        staged = Some(String::new());
+                    }
+                    for b in crate::rig::effects::palettes::builtin() {
+                        if ui.selectable_label(palette == b.id, &b.name).clicked() {
+                            staged = Some(b.id.clone());
+                        }
+                    }
+                });
+        });
+    });
+    if let Some(new) = staged.filter(|n| *n != palette) {
+        let m = cx.project.set_pattern_layer_palette_mutation(idx, new);
+        cx.push_mutation(m);
+    }
+}
+
+/// 009-T5.4b — commit one Pattern param through the shared bind builder.
+fn push_pattern_param(cx: &mut SectionCx, idx: usize, key: &str, m: Modulator) {
+    let target = LearnTarget::PatternParam {
+        layer_idx: idx,
+        key: key.to_string(),
+    };
+    if let Some(mutation) = cx.project.bind_param_mutation(&target, m) {
+        cx.push_mutation(mutation);
     }
 }
 
@@ -600,6 +1003,53 @@ fn video_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 009-T4.3 — "Shows on" toggles flip one output and keep the other.
+    #[test]
+    fn toggled_outputs_flips_exactly_one_side() {
+        let both = LayerOutputs::BOTH;
+        assert_eq!(
+            toggled_outputs(both, OutputToggle::Projector),
+            LayerOutputs::LEDS_ONLY
+        );
+        assert_eq!(
+            toggled_outputs(both, OutputToggle::Leds),
+            LayerOutputs::PROJECTOR_ONLY
+        );
+        let none = toggled_outputs(LayerOutputs::LEDS_ONLY, OutputToggle::Leds);
+        assert_eq!(
+            none,
+            LayerOutputs {
+                projector: false,
+                leds: false
+            }
+        );
+        assert_eq!(
+            toggled_outputs(none, OutputToggle::Projector),
+            LayerOutputs::PROJECTOR_ONLY
+        );
+        assert!(outputs_caption(both).is_none());
+        assert!(outputs_caption(none).unwrap().contains("muted"));
+    }
+
+    /// The toggle's mutation round-trips through undo.
+    #[test]
+    fn outputs_toggle_mutation_undoes() {
+        let mut p = Project::default();
+        p.layers.push(crate::project::schema::layer_from_svg_path(
+            "a",
+            "a.svg".into(),
+        ));
+        let idx = p.layers.len() - 1;
+        let m = p.set_layer_outputs_mutation(
+            idx,
+            toggled_outputs(p.layers[idx].outputs, OutputToggle::Projector),
+        );
+        let reverse = m.apply(&mut p);
+        assert_eq!(p.layers[idx].outputs, LayerOutputs::LEDS_ONLY);
+        reverse.apply(&mut p);
+        assert_eq!(p.layers[idx].outputs, LayerOutputs::BOTH);
+    }
 
     // 007-T4.5b — the Source section's "Missing on disk" verdict.
     // `resolve_for_ui` needs a `SectionCx` (and so an egui-free `Project`

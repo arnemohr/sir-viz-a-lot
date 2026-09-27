@@ -386,6 +386,7 @@ mod tests {
                 universe,
                 start_channel: start,
                 color_order: ColorOrder::Rgb,
+                transfer: crate::rig::schema::Transfer::default(),
             },
             placement: Placement::default(),
             content: FixtureContent::default(),

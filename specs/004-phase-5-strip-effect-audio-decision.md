@@ -5,6 +5,14 @@ tasks). Companion to `004-phase-5-pixel-strip-transport-decision.md` (P5.0.4),
 which covers transport + geometry; this doc covers **what fills the strip
 buffer** and **how audio drives it**.
 
+**Superseded in part by spec 010 (2026-09-23).** 010 D2 supersedes **Decision 3
+below, for the booth effect family only** (`rig::effects::booth`): those effects
+lock to the show clock's beat grid on purpose, and their children go dark in
+silence by design. The never-dark idle there is a director (its QUIET interrupt
+cuts to Aurora, which is beat-agnostic and works in silence) or `Breathe`.
+Everywhere else — `energy_gradient`, `breathe`, the GPU `energy_swirl` — this
+document stands unchanged. See `010-booth-effects.md` D2.
+
 ## Operator intent (the requirements this serves)
 
 Verbatim goals from the operator (it is their own party):
@@ -92,6 +100,8 @@ a live input-level meter so it can be set by eye in seconds.
 
 ## Decision 3 — Energy-following, not beat detection; LFO idle for silence
 
+*Superseded for the booth family by spec 010 D2 (2026-09-23); everywhere else it stands.*
+
 **Beat-sync is an anti-goal here, not a missing feature.** "On point with the
 music" for slow washes means **following the energy contour** — swell on the
 build, fall on the breakdown — which the envelope (2a) delivers with **zero
@@ -108,6 +118,8 @@ A **slow Perlin/sine LFO** (`Modulator::Noise` / `Sine`, period on the order of
 tens of seconds) provides the organic drift and is also the **silence idle**:
 when the gate closes, the strip breathes gently on the LFO alone so it always
 looks alive and on-brand — never blackout, never WLED's random fallback.
+*(Booth family, spec 010 D2: the children do go dark in silence; the idle is a
+director's QUIET → Aurora, or `Breathe`.)*
 
 **Optional garnish (not built now):** if a DJ MIDI clock is ever present,
 `Modulator::Bpm { divisor }` with a phrase-scale divisor (e.g. a sine over 8
@@ -145,5 +157,7 @@ which also means not building until the party).
 - Between sets / on silence, the strip breathes on the idle LFO — never goes
   dark, never twitches on room noise.
 - No beat-locking: the look never reads as "flashing on every kick".
+  *(Booth family, spec 010 D2: beat-locked by design — non-strobe, not
+  non-rhythmic. Its acceptance is the hardware A/B, 010 §Verification 7.)*
 - Pure CPU on the lighting thread; holds the show-day frame budget at
   < 1000 LEDs.
