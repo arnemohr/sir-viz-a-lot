@@ -519,6 +519,7 @@ fn modulator_chip_text(m: &Modulator) -> String {
         Modulator::Audio { .. } => "\u{266A}".to_string(),
         Modulator::MidiBound { .. } => "MIDI".to_string(),
         Modulator::OscBound { .. } => "OSC".to_string(),
+        Modulator::DjLink { .. } => "DJ".to_string(),
         Modulator::Bpm { divisor, .. } => format!("\u{00F7}{divisor:.0}"),
         Modulator::Sine { .. } | Modulator::Triangle { .. } | Modulator::Noise { .. } => {
             "~".to_string()
@@ -531,9 +532,10 @@ fn modulator_chip_text(m: &Modulator) -> String {
 /// (fixed) is tertiary. Mirrors `inspector::bindings::chip_color`.
 fn modulator_chip_color(m: &Modulator) -> egui::Color32 {
     match m {
-        Modulator::Audio { .. } | Modulator::MidiBound { .. } | Modulator::OscBound { .. } => {
-            theme::ACCENT_DIM
-        }
+        Modulator::Audio { .. }
+        | Modulator::MidiBound { .. }
+        | Modulator::OscBound { .. }
+        | Modulator::DjLink { .. } => theme::ACCENT_DIM,
         Modulator::Static(_) => theme::TEXT_TERTIARY,
         _ => theme::TEXT_SECONDARY,
     }
@@ -552,6 +554,7 @@ fn modulator_summary(m: &Modulator) -> String {
         Modulator::Audio { band, .. } => format!("audio b{band}"),
         Modulator::OscBound { addr, .. } => addr.clone(),
         Modulator::MidiBound { cc, channel, .. } => format!("cc{cc}/ch{}", channel + 1),
+        Modulator::DjLink { source, .. } => source.label(),
     }
 }
 
@@ -990,6 +993,75 @@ fn modulator_row_params(
         }
         Modulator::MidiBound { cc, channel, .. } => {
             ui.weak(format!("MIDI CC {cc} / Ch {}", *channel + 1));
+        }
+        // 011-T3.1 — which DJ Link value, and how it maps onto the range.
+        Modulator::DjLink {
+            source,
+            scale,
+            offset,
+        } => {
+            use crate::modulators::djlink::{DeckSel, DeckValue};
+            let (source, scale, offset) = (*source, *scale, *offset);
+            let choices = [
+                DeckValue::Playing(DeckSel::Master),
+                DeckValue::Playing(DeckSel::Any),
+                DeckValue::OnAir(DeckSel::Master),
+                DeckValue::OnAir(DeckSel::Any),
+                DeckValue::BeatInBar,
+                DeckValue::MasterBpm,
+                DeckValue::MasterPitch,
+            ];
+            ui.horizontal(|ui| {
+                ui.set_min_height(theme::ROW_H);
+                ui.label(egui::RichText::new("Value").color(theme::TEXT_SECONDARY));
+                egui::ComboBox::from_id_salt(format!("{id}_djl_src"))
+                    .selected_text(source.label())
+                    .show_ui(ui, |ui| {
+                        for c in choices {
+                            if ui.selectable_label(c == source, c.label()).clicked() && c != source
+                            {
+                                commit!(Modulator::DjLink {
+                                    source: c,
+                                    scale,
+                                    offset
+                                });
+                            }
+                        }
+                    });
+            });
+            if let Some(new) = slider_row(
+                ui,
+                &format!("{id}_djl_scale"),
+                "Scale",
+                scale,
+                -span.abs().max(1.0) * 2.0..=span.abs().max(1.0) * 2.0,
+                "",
+                Some(span),
+                None,
+            ) {
+                commit!(Modulator::DjLink {
+                    source,
+                    scale: new,
+                    offset
+                });
+            }
+            if let Some(new) = slider_row(
+                ui,
+                &format!("{id}_djl_offset"),
+                "Offset",
+                offset,
+                range.clone(),
+                "",
+                Some(*range.start()),
+                None,
+            ) {
+                commit!(Modulator::DjLink {
+                    source,
+                    scale,
+                    offset: new
+                });
+            }
+            ui.weak("DJ Link: 0 while off; enable in Show \u{203A} DJ Link");
         }
     }
 

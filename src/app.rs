@@ -516,6 +516,12 @@ struct EditingState {
     /// a reading. `None` = never; drives the "source silent" warning chip
     /// (the clock freewheels, the source stays selected — Q1b).
     external_clock_last_seen: Option<std::time::Instant>,
+    /// 011 — the running DJ Link input (`None` = off).
+    #[cfg(feature = "djlink")]
+    djlink: Option<crate::djlink::DjLink>,
+    /// 011-T3.3 — this frame's DJ Link events, for cue triggers.
+    #[cfg(feature = "djlink")]
+    djlink_events: Vec<crate::djlink::DjEvent>,
     /// Optional OSC UDP listener (T-M7-06). Polled per frame; drop joins
     /// the receive thread.
     #[cfg(feature = "osc")]
@@ -1253,8 +1259,46 @@ fn drain_external_clock(state: &mut EditingState, now: std::time::Instant) {
             state.external_clock_last_seen = last;
         }
     }
-    #[cfg(not(feature = "midi"))]
+    // 011-T2.6 — DJ Link: drain every frame (diagnostics, cue triggers);
+    // the clock lock writes only when DJ Link is the selected source.
+    #[cfg(feature = "djlink")]
+    {
+        state.djlink_events.clear();
+        if let Some(dj) = state.djlink.as_mut() {
+            state.djlink_events.extend_from_slice(dj.poll(now));
+            if state.clock.source() == crate::clock::ClockSource::DjLink {
+                let clock = &state.clock;
+                let corrections = dj.lock_update(now, clock.bpm(), |t| clock.beats_at(t));
+                apply_clock_corrections(&mut state.clock, now, &corrections);
+                if dj.clock_lock().is_locked() {
+                    state.external_clock_last_seen = Some(now);
+                }
+            } else {
+                dj.reset_lock();
+            }
+        }
+        // 011-T3.1 — values for `Modulator::DjLink`, before any consumer.
+        crate::modulators::djlink::publish(state.djlink.as_ref().map(|d| d.modulator_values()));
+    }
+    #[cfg(not(any(feature = "midi", feature = "djlink")))]
     let _ = now;
+}
+
+/// 011-T2.6 — apply DJ Link clock corrections at `now`, in order.
+#[cfg(feature = "djlink")]
+fn apply_clock_corrections(
+    clock: &mut Clock,
+    now: std::time::Instant,
+    corrections: &[crate::djlink::clock_lock::ClockCorrection],
+) {
+    use crate::djlink::clock_lock::ClockCorrection;
+    for c in corrections {
+        match *c {
+            ClockCorrection::SetBpm(bpm) => clock.set_bpm_at(now, bpm),
+            ClockCorrection::Step(d) => clock.nudge_phase(now, d),
+            ClockCorrection::Slew { beats, rate } => clock.nudge_phase_rate(now, -beats, rate),
+        }
+    }
 }
 
 /// 011-T0.7 — the MIDI-clock step of [`drain_external_clock`], extracted so
@@ -1396,6 +1440,38 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
                 }
                 tracing::info!(target: "rmap::ux", event = "clock_source", source = source.key());
             }
+            SideEffect::None
+        }
+        Command::SetDjLinkEnabled(on) => {
+            #[cfg(feature = "djlink")]
+            {
+                let mut prefs = prefs::UserPrefs::load();
+                if prefs.djlink.enabled != on {
+                    prefs.djlink.enabled = on;
+                    if let Err(err) = prefs.save() {
+                        tracing::warn!(%err, "failed to persist DJ Link pref");
+                    }
+                }
+                match (on, state.djlink.is_some()) {
+                    (true, false) => {
+                        state.djlink = start_djlink(&prefs.djlink);
+                        if state.djlink.is_none() {
+                            state.toast_queue.push(crate::windows::toast::Toast::warn(
+                                "DJ Link could not start — are ports 50000–50002 in use (rekordbox)?",
+                            ));
+                        }
+                    }
+                    (false, true) => {
+                        if let Some(d) = state.djlink.take() {
+                            stop_djlink(d);
+                        }
+                    }
+                    _ => {}
+                }
+                tracing::info!(target: "rmap::ux", event = "djlink_enabled", on);
+            }
+            #[cfg(not(feature = "djlink"))]
+            let _ = on;
             SideEffect::None
         }
         Command::ToggleClockPause => {
@@ -2397,6 +2473,45 @@ struct InputsBundle {
     midi: Option<crate::controls::midi::MidiSource>,
     #[cfg(feature = "osc")]
     osc: Option<crate::controls::osc::OscSource>,
+    /// 011 — Pro DJ Link input, when enabled in `rmap.toml`.
+    #[cfg(feature = "djlink")]
+    djlink: Option<crate::djlink::DjLink>,
+}
+
+/// 011-T1.8 — the runtime config for the DJ Link input from its prefs.
+#[cfg(feature = "djlink")]
+fn djlink_config(p: &prefs::DjLinkPrefs) -> crate::djlink::DjLinkConfig {
+    crate::djlink::DjLinkConfig {
+        interface: p.interface.clone(),
+        number: match p.player_number {
+            Some(n) if (1..=15).contains(&n) => crate::djlink::NumberChoice::Fixed(n),
+            _ => crate::djlink::NumberChoice::Auto,
+        },
+        follow_deck: p.follow_deck,
+        ..Default::default()
+    }
+}
+
+/// 011-T1.8 — start DJ Link; failure (a port held by rekordbox on the same
+/// Mac) is logged and the show runs without it.
+#[cfg(feature = "djlink")]
+fn start_djlink(p: &prefs::DjLinkPrefs) -> Option<crate::djlink::DjLink> {
+    match crate::djlink::DjLink::start(djlink_config(p)) {
+        Ok(d) => Some(d),
+        Err(err) => {
+            tracing::warn!(%err, "DJ Link failed to start (ports 50000-50002 busy?); continuing without it");
+            None
+        }
+    }
+}
+
+/// 011-T1.8 — stop DJ Link off the frame thread: `Drop` joins its threads
+/// (up to ~250 ms each), which must never stall a frame.
+#[cfg(feature = "djlink")]
+fn stop_djlink(d: crate::djlink::DjLink) {
+    let _ = std::thread::Builder::new()
+        .name("rmap-djl-stop".into())
+        .spawn(move || drop(d));
 }
 
 /// 003-T1.10: bring up every operator-input source. Each cfg-
@@ -2448,6 +2563,12 @@ fn init_inputs() -> InputsBundle {
         }
     };
 
+    // 011 — Pro DJ Link, off unless `[djlink] enabled = true`.
+    #[cfg(feature = "djlink")]
+    let djlink = {
+        let p = prefs::UserPrefs::load().djlink;
+        if p.enabled { start_djlink(&p) } else { None }
+    };
     InputsBundle {
         keyboard,
         #[cfg(feature = "audio")]
@@ -2456,6 +2577,8 @@ fn init_inputs() -> InputsBundle {
         midi,
         #[cfg(feature = "osc")]
         osc,
+        #[cfg(feature = "djlink")]
+        djlink,
     }
 }
 
@@ -2768,6 +2891,10 @@ fn assemble_editing_state(
             .as_ref()
             .map(|m| m.midi_clock_last_pulse.clone()),
         external_clock_last_seen: None,
+        #[cfg(feature = "djlink")]
+        djlink: inputs.djlink,
+        #[cfg(feature = "djlink")]
+        djlink_events: Vec::new(),
         #[cfg(feature = "midi")]
         midi: inputs.midi,
         #[cfg(feature = "osc")]
@@ -5348,6 +5475,8 @@ fn handle_editing_window_event(
                         .unwrap_or(false)
                         // 007-T2.4 — rig traffic counts as DMX activity too.
                         || state.rig_artnet.active(),
+                    #[cfg(feature = "djlink")]
+                    djlink: state.djlink.as_ref().map(|d| d.summary()),
                     #[cfg(feature = "lighting")]
                     dmx_packet_rate: state
                         .lighting_thread

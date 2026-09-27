@@ -8,6 +8,9 @@ mod app;
 mod calibration;
 mod clock;
 mod controls;
+/// 011 — Pro DJ Link input (Pioneer CDJ / XDJ players).
+#[cfg(feature = "djlink")]
+mod djlink;
 mod effects;
 mod error;
 mod image_layer;

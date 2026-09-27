@@ -2,6 +2,7 @@
 //! the time-driven variants; all variants read from the central `Clock`.
 
 pub mod audio;
+pub mod djlink;
 pub mod midi;
 pub mod onset;
 pub mod osc;
@@ -119,6 +120,15 @@ pub enum Modulator {
         scale: f32,
         offset: f32,
     },
+    /// 011-T3.1 — a Pioneer DJ Link value (master BPM, beat in bar, a
+    /// deck's playing / on-air flag), resolved as
+    /// `djlink::current_value(source) * scale + offset`. Exists in every
+    /// build; returns `offset` while DJ Link is off.
+    DjLink {
+        source: djlink::DeckValue,
+        scale: f32,
+        offset: f32,
+    },
 }
 
 /// 011-T0.4 — one reading of the show clock, as a modulator needs it:
@@ -215,6 +225,11 @@ impl Modulator {
                 scale,
                 offset,
             } => midi::current_value(*channel, *cc) * scale + offset,
+            Self::DjLink {
+                source,
+                scale,
+                offset,
+            } => djlink::current_value(*source) * scale + offset,
         }
     }
 }

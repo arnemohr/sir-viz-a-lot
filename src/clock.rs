@@ -82,11 +82,6 @@ impl ClockSource {
 /// tempo change yet absorbs a quarter-beat error in ~12 beats.
 pub const PHASE_SLEW: f64 = 0.02;
 
-/// 011-T0.3 — the largest backward error [`Clock::align_beat_at`] absorbs by
-/// slewing. Anything later than this is corrected by stepping *forward* to
-/// the next matching beat instead (a slew of a whole bar would take minutes).
-pub const ALIGN_SLEW_MAX_BEATS: f64 = 0.25;
-
 /// Read-only snapshot of the clock's tap-tempo state. Returned by
 /// [`Clock::telemetry`] each frame; allocation-free because all fields
 /// are `Copy`.
@@ -211,8 +206,7 @@ fn local_utc_offset_secs() -> Option<i32> {
 /// `elapsed × bpm / 60 ≠ beats()`, so **no consumer may derive phase from
 /// seconds and BPM** (`specs/011-pro-dj-link.md` §6.2). A tap snaps the
 /// beat count back to beat 1 of the current bar; phase corrections
-/// ([`Clock::nudge_phase`], [`Clock::align_beat_at`]) never move it
-/// backwards.
+/// ([`Clock::nudge_phase`]) never move it backwards.
 pub struct Clock {
     /// Wall origin (project load). Only `wall_elapsed` reads it.
     started: Instant,
@@ -223,8 +217,11 @@ pub struct Clock {
     /// 011-T0.1 — beat count at `anchor_wall`.
     anchor_beats: f64,
     /// 011-T0.3 — negative phase correction (in beats) still to be absorbed
-    /// by running [`PHASE_SLEW`] slow; `0.0` when none is pending.
+    /// by running `slew_rate` slow; `0.0` when none is pending.
     slew_remaining: f64,
+    /// Fraction of nominal rate removed while a slew is pending
+    /// ([`PHASE_SLEW`] by default; a DJ-Link lock-in uses more).
+    slew_rate: f64,
     /// 011-T0.1 — the segment that was live before the last re-anchor, so a
     /// beat packet stamped before this frame's correction is evaluated on the
     /// grid that was live when it arrived ([`Clock::beats_at`]).
@@ -255,6 +252,7 @@ impl Clock {
             anchor_musical: 0.0,
             anchor_beats: 0.0,
             slew_remaining: 0.0,
+            slew_rate: PHASE_SLEW,
             prev_segment: None,
             source: ClockSource::Internal,
             speed: 1.0,
@@ -323,6 +321,7 @@ impl Clock {
             musical: self.anchor_musical,
             beats: self.anchor_beats,
             slew_remaining: self.slew_remaining,
+            slew_rate: self.slew_rate,
             bpm: self.bpm,
             speed: self.speed,
             paused: self.paused,
@@ -448,10 +447,20 @@ impl Clock {
     /// monotonic and beat-edge detection (`crossed` / `crossings`) never
     /// goes silent. A positive delta first cancels any pending slew.
     pub fn nudge_phase(&mut self, now: Instant, delta_beats: f64) {
+        self.nudge_phase_rate(now, delta_beats, PHASE_SLEW);
+    }
+
+    /// [`Clock::nudge_phase`] with an explicit slew rate for a negative
+    /// delta (fraction of nominal rate removed, clamped to `0.005..=0.25`).
+    /// A DJ-Link lock-in uses a faster slew than the steady-state 2 %.
+    pub fn nudge_phase_rate(&mut self, now: Instant, delta_beats: f64, slew_rate: f64) {
         if !delta_beats.is_finite() || delta_beats == 0.0 {
             return;
         }
         self.reanchor(now);
+        if delta_beats < 0.0 && slew_rate.is_finite() {
+            self.slew_rate = slew_rate.clamp(0.005, 0.25);
+        }
         if delta_beats > 0.0 {
             let cancel = delta_beats.min(self.slew_remaining);
             self.slew_remaining -= cancel;
@@ -459,29 +468,6 @@ impl Clock {
         } else {
             self.slew_remaining += -delta_beats;
         }
-    }
-
-    /// 011-T0.3 — align the grid so that, at `now`, the clock is `frac`
-    /// (0..1) of the way through beat `beat_in_bar` (1..=4) of a bar.
-    ///
-    /// Picks the **nearest** such position. Ahead of it → step forward.
-    /// Behind it by at most [`ALIGN_SLEW_MAX_BEATS`] → slew (as
-    /// [`Clock::nudge_phase`]). Further behind → step forward to the *next*
-    /// matching beat instead, so the grid never runs backwards. Returns the
-    /// correction in beats that was applied or queued.
-    pub fn align_beat_at(&mut self, now: Instant, beat_in_bar: u8, frac: f64) -> f64 {
-        if !(1..=4).contains(&beat_in_bar) || !frac.is_finite() {
-            return 0.0;
-        }
-        let b = self.beats_at(now);
-        let want_mod = (beat_in_bar - 1) as f64 + frac.clamp(0.0, 1.0);
-        // Nearest target ≡ want_mod (mod 4): delta in [-2, 2).
-        let mut delta = (want_mod - b.rem_euclid(4.0) + 2.0).rem_euclid(4.0) - 2.0;
-        if delta < -ALIGN_SLEW_MAX_BEATS {
-            delta += 4.0;
-        }
-        self.nudge_phase(now, delta);
-        delta
     }
 
     /// Record a tap-tempo press. Two consecutive taps are sufficient to
@@ -595,6 +581,7 @@ struct Segment {
     musical: f64,
     beats: f64,
     slew_remaining: f64,
+    slew_rate: f64,
     bpm: f32,
     speed: f32,
     paused: bool,
@@ -615,7 +602,7 @@ impl Segment {
     /// `(beats, slew absorbed so far)` at `t` (clamped to `wall`).
     fn beats_at(&self, t: Instant) -> (f64, f64) {
         let nominal = self.musical_advance(t) * self.bpm as f64 / 60.0;
-        let absorbed = (nominal * PHASE_SLEW).min(self.slew_remaining);
+        let absorbed = (nominal * self.slew_rate).min(self.slew_remaining);
         (self.beats + nominal - absorbed, absorbed)
     }
 }
@@ -638,6 +625,7 @@ impl Clock {
             // Test-constructor invariant (011-T0.1): beats == elapsed × bpm / 60.
             anchor_beats: elapsed_target.as_secs_f64() * bpm as f64 / 60.0,
             slew_remaining: 0.0,
+            slew_rate: PHASE_SLEW,
             prev_segment: None,
             source: ClockSource::Internal,
             speed: 1.0,
@@ -1167,27 +1155,6 @@ mod tests {
     }
 
     #[test]
-    fn align_steps_forward_or_slews_never_backwards() {
-        // 5.0 beats = beat 2 of bar 1 (0-based beat 1 of the bar).
-        let mut clock = Clock::for_test(Duration::from_millis(2500), 120.0);
-        let t = Instant::now();
-        let b = clock.beats_at(t);
-        // Want beat 3 (1-based) → 6.0: step +1.
-        let d = clock.align_beat_at(t, 3, 0.0);
-        assert!((d - 1.0).abs() < 1e-3 && (clock.beats_at(t) - b - 1.0).abs() < 1e-3);
-        // Slightly behind: want beat 3 + 0.9 frac? We're at 6.0; target
-        // beat 2 frac 0.9 = 5.9 → 0.1 behind → slew, no step.
-        let b = clock.beats_at(t);
-        let d = clock.align_beat_at(t, 2, 0.9);
-        assert!((d + 0.1).abs() < 1e-3);
-        assert!((clock.beats_at(t) - b).abs() < 1e-3);
-        // Far behind (target = 1.5 beats back) → step forward to the next one.
-        let mut clock = Clock::for_test(Duration::from_millis(2500), 120.0); // 5.0
-        let d = clock.align_beat_at(t, 1, 0.5); // nearest 4.5 → −0.5 → +3.5
-        assert!((d - 3.5).abs() < 1e-3, "{d}");
-    }
-
-    #[test]
     fn source_defaults_to_internal_and_round_trips_keys() {
         let mut clock = Clock::for_test(Duration::ZERO, 120.0);
         assert_eq!(clock.source(), ClockSource::Internal);
@@ -1204,7 +1171,7 @@ mod tests {
     }
 
     proptest::proptest! {
-        /// 011-T0.3 — whatever sequence of nudges / aligns / BPM changes a
+        /// 011-T0.3 — whatever sequence of nudges / slews / BPM changes a
         /// DJ-Link lock applies frame by frame, the beat count never
         /// decreases between frames.
         #[test]
@@ -1218,7 +1185,7 @@ mod tests {
                 let t = t0 + Duration::from_millis(16 * (i as u64 + 1));
                 match op {
                     0 => clock.nudge_phase(t, x),
-                    1 => { clock.align_beat_at(t, 1 + (i % 4) as u8, x.abs()); }
+                    1 => clock.nudge_phase_rate(t, x, 0.15),
                     2 => clock.set_bpm_at(t, bpm),
                     _ => {}
                 }

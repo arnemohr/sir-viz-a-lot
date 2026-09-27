@@ -149,6 +149,7 @@ pub fn chip_label(m: &Modulator) -> Option<String> {
         Modulator::Sine { period_s, .. } => Some(format!("LFO sine {period_s:.2}s")),
         Modulator::Triangle { period_s, .. } => Some(format!("LFO tri {period_s:.2}s")),
         Modulator::Noise { period_s, .. } => Some(format!("Noise {period_s:.2}s")),
+        Modulator::DjLink { source, .. } => Some(format!("DJ Link {}", source.label())),
     }
 }
 
@@ -158,9 +159,10 @@ pub fn chip_label(m: &Modulator) -> Option<String> {
 /// `ACCENT_DIM` — present, never competing with the selection.
 fn chip_color(m: &Modulator) -> egui::Color32 {
     match m {
-        Modulator::Audio { .. } | Modulator::MidiBound { .. } | Modulator::OscBound { .. } => {
-            theme::ACCENT_DIM
-        }
+        Modulator::Audio { .. }
+        | Modulator::MidiBound { .. }
+        | Modulator::OscBound { .. }
+        | Modulator::DjLink { .. } => theme::ACCENT_DIM,
         _ => theme::TEXT_SECONDARY,
     }
 }

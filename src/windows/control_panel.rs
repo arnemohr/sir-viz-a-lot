@@ -277,6 +277,9 @@ pub struct ControlPanelInputs {
     /// Displayed as "DMX: N pkt/s" next to the activity LED.
     #[cfg(feature = "lighting")]
     pub dmx_packet_rate: u64,
+    /// 011-T1.10 — DJ Link snapshot for Show › DJ Link; `None` while off.
+    #[cfg(feature = "djlink")]
+    pub djlink: Option<crate::djlink::Summary>,
     /// 007-T2.4 — per-universe "last packet queued" timestamps for the rig's
     /// Art-Net senders. 007-T2.7 reads this for the per-universe DMX meter
     /// (`ui::performbar`), the Show \u{203A} Art-Net table's activity dots
@@ -425,6 +428,14 @@ pub(crate) fn modulator_for_source(
         BindingSource::Midi => Modulator::MidiBound {
             cc: 21,
             channel: 0,
+            scale: span,
+            offset: *range.start(),
+        },
+        // 011-T3.1 — default: full range while the master deck plays.
+        BindingSource::DjLink => Modulator::DjLink {
+            source: crate::modulators::djlink::DeckValue::Playing(
+                crate::modulators::djlink::DeckSel::Master,
+            ),
             scale: span,
             offset: *range.start(),
         },

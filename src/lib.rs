@@ -14,6 +14,9 @@ pub mod clock;
 pub mod controls {
     pub mod midi_learn;
 }
+/// 011 — Pro DJ Link input (Pioneer CDJ / XDJ players).
+#[cfg(feature = "djlink")]
+pub mod djlink;
 pub mod effects;
 #[cfg(feature = "lighting")]
 pub mod lighting;

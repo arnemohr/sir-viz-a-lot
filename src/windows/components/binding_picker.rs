@@ -10,7 +10,7 @@
 //!
 //! ## Option set
 //!
-//! Eight sources, presented in the order operators reach for them:
+//! Nine sources, presented in the order operators reach for them:
 //!
 //! | Slug      | Modulator variant         | Notes                       |
 //! |-----------|---------------------------|-----------------------------|
@@ -26,6 +26,7 @@
 //! | `audio`   | `Audio { band, ... }`     | 8-band FFT (audio feature). |
 //! | `osc`     | `OscBound { addr, ... }`  | UDP listener (osc feature). |
 //! | `midi`    | `MidiBound { cc, ch, ..}` | Decoder (midi feature).     |
+//! | `djlink`  | `DjLink { source, .. }`   | Pioneer DJ Link (011).      |
 //!
 //! The picker emits a [`BindingSource`] when the operator changes
 //! the selection; the caller maps that to a fresh `Modulator`
@@ -47,6 +48,7 @@ pub enum BindingSource {
     Audio,
     Osc,
     Midi,
+    DjLink,
 }
 
 impl BindingSource {
@@ -62,6 +64,7 @@ impl BindingSource {
             BindingSource::Audio => "audio",
             BindingSource::Osc => "osc",
             BindingSource::Midi => "midi",
+            BindingSource::DjLink => "dj link",
         }
     }
 
@@ -74,7 +77,7 @@ impl BindingSource {
     }
 
     /// Every variant in the order they appear in the dropdown.
-    pub fn all() -> [BindingSource; 8] {
+    pub fn all() -> [BindingSource; 9] {
         [
             BindingSource::Fixed,
             BindingSource::Sine,
@@ -84,6 +87,7 @@ impl BindingSource {
             BindingSource::Audio,
             BindingSource::Osc,
             BindingSource::Midi,
+            BindingSource::DjLink,
         ]
     }
 
@@ -98,6 +102,7 @@ impl BindingSource {
             Modulator::Audio { .. } => BindingSource::Audio,
             Modulator::OscBound { .. } => BindingSource::Osc,
             Modulator::MidiBound { .. } => BindingSource::Midi,
+            Modulator::DjLink { .. } => BindingSource::DjLink,
         }
     }
 }
@@ -178,13 +183,18 @@ mod tests {
                 scale: 1.0,
                 offset: 0.0,
             },
+            Modulator::DjLink {
+                source: crate::modulators::djlink::DeckValue::BeatInBar,
+                scale: 1.0,
+                offset: 0.0,
+            },
         ];
         let mut seen: HashMap<BindingSource, usize> = HashMap::new();
         for m in samples.iter() {
             let s = BindingSource::from_modulator(m);
             *seen.entry(s).or_insert(0) += 1;
         }
-        assert_eq!(seen.len(), 8, "every BindingSource must appear once");
+        assert_eq!(seen.len(), 9, "every BindingSource must appear once");
         for src in BindingSource::all() {
             assert_eq!(seen.get(&src), Some(&1), "missing variant: {src:?}");
         }

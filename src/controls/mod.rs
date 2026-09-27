@@ -175,6 +175,9 @@ pub enum Command {
     /// 011-T0.10 — select which source drives the show clock (Internal,
     /// MIDI clock, DJ Link). Session pref, persisted to `rmap.toml`.
     SetClockSource(crate::clock::ClockSource),
+    /// 011-T1.9 — turn the Pro DJ Link input on or off (session pref,
+    /// persisted to `rmap.toml`). A no-op in builds without `djlink`.
+    SetDjLinkEnabled(bool),
 }
 
 /// A pluggable input. v1 ships [`KeyboardSource`] (T-M4-09); v0.4

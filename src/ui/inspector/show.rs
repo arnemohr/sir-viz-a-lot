@@ -53,6 +53,8 @@ impl InspectorSection for ShowSection {
         ui.add_space(theme::SP_2);
         ui.separator();
         diagnostics_rows(ui, cx);
+        #[cfg(feature = "djlink")]
+        djlink_rows(ui, cx);
     }
 }
 
@@ -573,6 +575,136 @@ fn diagnostics_rows(ui: &mut Ui, cx: &mut SectionCx) {
                 );
             });
         });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DJ Link (011-T1.10)
+// ---------------------------------------------------------------------------
+
+/// Pioneer Pro DJ Link: on/off, where rmap sits on the network, the decks
+/// it sees and how well the clock follows. Session settings, not the show —
+/// the toggle persists to `rmap.toml` via `Command::SetDjLinkEnabled`.
+#[cfg(feature = "djlink")]
+fn djlink_rows(ui: &mut Ui, cx: &mut SectionCx) {
+    group_label(ui, "DJ Link");
+    let summary = cx.inputs.djlink.as_ref();
+    let mut on = summary.is_some();
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        if ui
+            .checkbox(&mut on, "Follow Pioneer players (Pro DJ Link)")
+            .on_hover_text(
+                "rmap joins the DJ network as a virtual player (it announces \
+                 itself; it never sends commands) and can drive the show clock \
+                 from the tempo master — pick \u{201c}DJ Link\u{201d} as the clock \
+                 source in the top bar.",
+            )
+            .changed()
+        {
+            cx.act(crate::ui::UiAction::EmitCommand(
+                crate::controls::Command::SetDjLinkEnabled(on),
+            ));
+        }
+    });
+    let Some(s) = summary else {
+        return;
+    };
+    let row = |ui: &mut Ui, label: &str, value: String, color: egui::Color32| {
+        ui.horizontal(|ui| {
+            ui.set_min_height(theme::ROW_H);
+            ui.label(egui::RichText::new(label).color(theme::TEXT_SECONDARY));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(value).monospace().color(color));
+            });
+        });
+    };
+    let iface = match (&s.status.interface, s.status.ip) {
+        (Some(n), Some(ip)) => format!("{n} {ip}"),
+        _ => "waiting for a player\u{2026}".into(),
+    };
+    row(ui, "Network", iface, theme::TEXT_TERTIARY);
+    let phase_color = if s.status.own_number.is_some() {
+        theme::LIVE
+    } else if s.status.phase.starts_with("failed") {
+        theme::DESTRUCTIVE
+    } else {
+        theme::TEXT_TERTIARY
+    };
+    row(ui, "rmap", s.status.phase.clone(), phase_color);
+    for d in &s.decks {
+        let mut parts = Vec::new();
+        parts.push(if d.playing {
+            "\u{25b6}".to_string()
+        } else {
+            "\u{23f8}".to_string()
+        });
+        if let Some(bpm) = d.bpm {
+            parts.push(format!("{bpm:.1}"));
+        }
+        if d.beat_in_bar > 0 {
+            parts.push(format!("\u{00b7}{}", d.beat_in_bar));
+        }
+        if d.master {
+            parts.push("MASTER".into());
+        }
+        if d.on_air {
+            parts.push("ON AIR".into());
+        }
+        let name = s
+            .devices
+            .iter()
+            .find(|(n, _, _)| *n == d.number)
+            .map(|(_, name, _)| name.as_str())
+            .unwrap_or("player");
+        let color = if s.locked_to == Some(d.number) {
+            theme::LIVE
+        } else if d.playing {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_TERTIARY
+        };
+        let resp = ui.horizontal(|ui| {
+            ui.set_min_height(theme::ROW_H);
+            ui.label(
+                egui::RichText::new(format!("{} {}", d.number, name)).color(theme::TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(parts.join(" "))
+                        .monospace()
+                        .color(color),
+                );
+            });
+        });
+        if let Some(t) = d.track {
+            resp.response.on_hover_text(format!(
+                "track {} from player {} ({:?}, {:?}) \u{00b7} firmware {}",
+                t.rekordbox_id, t.src_player, t.slot, t.kind, d.firmware
+            ));
+        }
+    }
+    if s.devices.is_empty() {
+        row(ui, "Devices", "none".into(), theme::TEXT_TERTIARY);
+    }
+    if let Some(n) = s.locked_to {
+        row(
+            ui,
+            "Clock lock",
+            format!("CDJ {n} \u{00b7} {:.1} ms rms", s.lock_rms_ms),
+            theme::LIVE,
+        );
+    }
+    if s.status.dropped > 0 || s.status.parse_errors > 0 {
+        row(
+            ui,
+            "Packets",
+            format!(
+                "{} rx \u{00b7} {} dropped \u{00b7} {} bad",
+                s.status.received, s.status.dropped, s.status.parse_errors
+            ),
+            theme::WARNING,
+        );
     }
 }
 
