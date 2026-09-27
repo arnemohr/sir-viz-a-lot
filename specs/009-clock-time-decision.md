@@ -58,8 +58,8 @@ session controls like blackout and freeze.
 | `TransportState::tick(delta_s)` | `app.rs` (~5884) | **musical** (`Clock::musical_delta`) | Was a hardcoded `1/60`. Now the musical seconds since the previous frame, clamped to `0 … 0.25 s` (a tap moving time back is `0`; a stalled frame — display sleep, a modal — cannot fast-forward a follow chain). Follow-chain holds and the transport's own quantise window therefore pause and scale with the show. The quantise window widened from a fixed `1/60` to `max(delta, 1/60)` so a 2 × delta cannot step over a boundary (test `bpm_quantize_fires_with_double_speed_deltas`). |
 | Crossfade progress (`cf.started_at.elapsed()`) | `app.rs` (~5187, ~6039) | **wall** | A crossfade is an operator action with a duration in seconds; a paused clock must not strand the stage half-way between two cues. |
 | Video playback + `bpm_lock` | `app.rs` (~5435) | **wall** | Video is media with its own transport. `bpm_lock` keeps scaling by `bpm / 120` only; it ignores clock pause and speed. Freeze (`F`) is the "hold the picture" control for video. Revisit if an operator asks for "pause everything". |
-| Tap tempo intervals | `Clock::tap_at` | **wall** | The operator taps the music's real tempo; BPM is the music's tempo. At speed `2 ×` the musical grid runs double-time against it. The tap still re-anchors musical time to the last bar boundary (`tap_tempo_still_re_anchors_at_speed_two`). **While paused** a tap updates BPM but does not re-anchor — snapping a frozen frame back to the bar start would be a visible jump on a held image. |
-| MIDI clock `set_bpm` | `app.rs` (~5870) | BPM only | Unchanged: sets BPM, never re-anchors. MIDI Start/Stop/Continue (`0xFA/0xFC/0xFB`) are not mapped to pause; out of scope. |
+| Tap tempo intervals | `Clock::tap_at` | **wall** | The operator taps the music's real tempo; BPM is the music's tempo. At speed `2 ×` the musical grid runs double-time against it. *Since 011-T0.2* the tap snaps only the stored **beat count** to beat 1 of the bar; musical time (`elapsed`) no longer moves, so second-based modulators stop jumping on a tap (`tap_tempo_still_re_anchors_at_speed_two`). **While paused** a tap updates BPM but does not re-anchor — snapping a frozen frame back to the bar start would be a visible jump on a held image. |
+| MIDI clock `set_bpm` | `app.rs` `drain_external_clock` | BPM only | *Since 011-T0.7/T0.10:* applied only when MIDI clock is the selected `ClockSource`, and phase-continuously (`Clock::set_bpm_at` keeps the beat count). MIDI Start/Stop/Continue (`0xFA/0xFC/0xFB`) are not mapped to pause; out of scope. |
 | Toasts, autosave, session age, Art-Net activity, canvas-tap staleness | various | **wall** | Housekeeping; never musical. |
 | `Clock::wall_elapsed()` | top-bar clock tooltip (`BpmTelemetry.wall_secs`) | **wall** | Exposed so a future wall-time reader has one name to call instead of a private `Instant`. |
 
@@ -90,3 +90,16 @@ driving brightness/offset.
 re-expressed on musical time. `transport`: `bpm_quantize_fires_with_double_speed_deltas`.
 `ui::keymap`: `P` resolves in both scopes; the doc-table test pins the regenerated
 accelerators file.
+
+## Addendum — 011 beat accumulator (2026-09-27)
+
+`specs/011-pro-dj-link.md` §6.2 (M0) makes the beat grid a **stored accumulator** on `Clock`
+(`beats()` / `beats_at()`), re-anchored with musical time. Every phase consumer — `tick_rig`'s
+`EffectInput.beats`, `shared::phase`, the pattern uniform (`PatternFrame.beats`),
+`Modulator::Bpm` (`TimeSample`), both quantise grids — reads it instead of `elapsed × bpm / 60`,
+which drifts by `t × Δbpm / 60` beats after the first tempo change. `set_bpm_at` keeps the beat
+count continuous; `nudge_phase` / `align_beat_at` never move it backwards (negative corrections
+slew at 2 %). The frame order is now: external clock drain → corrections → one beat read →
+quantise → transport → sources. `tests/phase_site_guard.rs` fails CI if a seconds × BPM phase
+derivation reappears outside the clock.
+

@@ -337,6 +337,9 @@ fn transport_widgets(
         .last_tap_at
         .map(|t| t.elapsed() < Duration::from_millis(250))
         .unwrap_or(false);
+    // 011-T0.10 — which source drives the clock. Exactly one is
+    // authoritative; the others are ignored (spec 011 §13 Q1).
+    clock_source_picker(ui, inputs, action);
     let bpm_text = format!("\u{2669}{:.0}", inputs.bpm_telemetry.current_bpm);
     let bpm_label: egui::WidgetText = if fresh_tap {
         egui::RichText::new(bpm_text)
@@ -731,6 +734,54 @@ pub fn speed_label(speed: f32) -> String {
     let s = format!("{speed:.2}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     format!("{s}\u{d7}")
+}
+
+/// 011-T0.10 — the clock-source picker plus the "source silent" chip. A
+/// silent external source keeps the clock freewheeling at its last tempo
+/// and stays selected (Q1b); the chip is the only indication.
+fn clock_source_picker(
+    ui: &mut egui::Ui,
+    inputs: &ControlPanelInputs,
+    action: &mut Option<UiAction>,
+) {
+    use crate::clock::ClockSource;
+    let t = &inputs.bpm_telemetry;
+    let sources: &[ClockSource] = if cfg!(feature = "djlink") {
+        &[
+            ClockSource::Internal,
+            ClockSource::MidiClock,
+            ClockSource::DjLink,
+        ]
+    } else {
+        &[ClockSource::Internal, ClockSource::MidiClock]
+    };
+    let selected = if t.source.is_external() {
+        egui::RichText::new(t.source.label()).color(theme::ACCENT)
+    } else {
+        egui::RichText::new(t.source.label())
+    };
+    egui::ComboBox::from_id_salt("clock_source")
+        .selected_text(selected)
+        .width(84.0)
+        .show_ui(ui, |ui| {
+            for &s in sources {
+                if ui.selectable_label(t.source == s, s.label()).clicked() && t.source != s {
+                    *action = Some(UiAction::EmitCommand(
+                        crate::controls::Command::SetClockSource(s),
+                    ));
+                }
+            }
+        })
+        .response
+        .on_hover_text(
+            "Clock source \u{2014} exactly one drives tempo and phase. Internal = tap / \
+             keyboard / OSC. An external source that goes silent keeps the clock \
+             running at its last tempo.",
+        );
+    if t.source_silent {
+        ui.label(egui::RichText::new("\u{26a0} no signal").color(theme::WARNING))
+            .on_hover_text("The selected clock source is silent; the clock is freewheeling.");
+    }
 }
 
 fn clock_controls(ui: &mut egui::Ui, inputs: &ControlPanelInputs, action: &mut Option<UiAction>) {

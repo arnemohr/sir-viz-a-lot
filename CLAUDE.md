@@ -94,7 +94,7 @@ The workspace shell (spec `007-ui-overhaul.md`): one window, five regions (top b
 
 ### Live input
 
-`controls::Source` trait is polled per frame from `InputState`. Today: keyboard (always on); MIDI/OSC behind their cargo features. `apply_command` (in `src/app.rs`) returns a `SideEffect` because `EditingState` is mutably borrowed during dispatch — render-graph mutations (e.g. `RebuildLayers` after a scene snap) must happen *outside* the borrow chain.
+`controls::Source` trait is polled per frame — the frame loop calls `poll` on `state.keyboard`, `state.midi` and `state.osc` directly (`InputState` in `controls/mod.rs` is unused). Today: keyboard (always on); MIDI/OSC behind their cargo features. External *clock* feeds (MIDI clock, DJ Link) are not `Source`s: `drain_external_clock` applies them to the `Clock` first each frame, and only the operator-selected `ClockSource` may write (spec 011 §6.2). `apply_command` (in `src/app.rs`) returns a `SideEffect` because `EditingState` is mutably borrowed during dispatch — render-graph mutations (e.g. `RebuildLayers` after a scene snap) must happen *outside* the borrow chain.
 
 ### Show-day reliability (`src/show_day/`)
 

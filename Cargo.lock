@@ -3329,6 +3329,7 @@ dependencies = [
  "egui-winit",
  "glam",
  "image",
+ "libc",
  "midir",
  "naga",
  "notify-debouncer-full",

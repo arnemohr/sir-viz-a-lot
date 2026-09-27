@@ -122,9 +122,13 @@ pub struct TransportState {
     /// When `Some(n)`, all cues fire on the next n-bar boundary regardless of
     /// their per-cue `bpm_quantize` setting. When `None`, per-cue settings apply.
     pub global_quantize_override: Option<BpmQuantize>,
-    /// Accumulated beat time (seconds) used to detect bar boundaries for BPM
-    /// quantize. Advances with each tick; resets on `tap` or BPM change.
-    pub beat_elapsed_s: f32,
+    /// 011-T0.6 — the clock's beat count at the previous [`tick`]. BPM
+    /// quantize fires when the beat count crosses an n-bar boundary between
+    /// two ticks (floor-crossing, no one-frame window), on the **same** grid
+    /// `app::process_pending_cue` uses. `None` before the first tick.
+    ///
+    /// [`tick`]: TransportState::tick
+    pub last_beats: Option<f64>,
     /// P6.5.3 — cue armed and waiting for the next BPM-bar boundary.
     pub quantize_pending_cue: Option<usize>,
 }
@@ -139,10 +143,33 @@ impl Default for TransportState {
             follow_chain: Vec::new(),
             last_timecode_position: None,
             global_quantize_override: None,
-            beat_elapsed_s: 0.0,
+            last_beats: None,
             quantize_pending_cue: None,
         }
     }
+}
+
+/// 011-T0.6 — whole bars (4/4) in a beat count; negative counts floor to 0.
+pub fn bar_index_from_beats(beats: f64) -> u64 {
+    if beats.is_finite() && beats > 0.0 {
+        (beats / 4.0).floor() as u64
+    } else {
+        0
+    }
+}
+
+/// 011-T0.6 — the **one** quantise test: did the beat count cross an
+/// `n`-bar boundary (a multiple of `4 × n` beats) going from `prev_beats`
+/// to `beats`? Used by both `TransportState` (per-cue `bpm_quantize`) and
+/// `app::process_pending_cue` (`Project::quantize_bars`), so the two grids
+/// fire on the same frame. A backwards move (a tap snapping to beat 1)
+/// never counts; `n == 0` never crosses.
+pub fn crossed_n_bar_boundary_beats(prev_beats: f64, beats: f64, n: u8) -> bool {
+    if n == 0 || !(beats > prev_beats) {
+        return false;
+    }
+    let n = n as u64;
+    bar_index_from_beats(beats) / n > bar_index_from_beats(prev_beats) / n
 }
 
 impl TransportState {
@@ -153,15 +180,19 @@ impl TransportState {
     /// should auto-fire (P6.5.2). Also checks BPM-quantize pending cues
     /// and timecode-trigger cues (P6.5.3).
     ///
+    /// `beats` is the show clock's beat count this frame
+    /// ([`crate::clock::Clock::beats`]) — the one grid BPM quantize follows.
+    ///
     /// Returns `Some(cue_idx)` when an auto-fire occurs so the caller can
     /// dispatch `Command::SceneRecall(cue_idx)`. Returns `None` otherwise.
-    pub fn tick(&mut self, delta_s: f32, bpm: f32, cues: &[Cue]) -> Option<usize> {
-        // Advance beat clock unconditionally (used for BPM-quantize boundary check).
-        self.beat_elapsed_s += delta_s;
+    pub fn tick(&mut self, delta_s: f32, beats: f64, cues: &[Cue]) -> Option<usize> {
+        let prev_beats = self.last_beats.replace(beats).unwrap_or(beats);
 
         // --- P6.5.3: BPM quantize pending cue check ---
         if let Some(pending_idx) = self.quantize_pending_cue {
-            if let Some(fire_idx) = self.check_quantize_boundary(pending_idx, bpm, cues, delta_s) {
+            if let Some(fire_idx) =
+                self.check_quantize_boundary(pending_idx, cues, prev_beats, beats)
+            {
                 self.quantize_pending_cue = None;
                 self.fire_cue(fire_idx);
                 return Some(fire_idx);
@@ -259,13 +290,10 @@ impl TransportState {
     fn check_quantize_boundary(
         &self,
         pending_idx: usize,
-        bpm: f32,
         cues: &[Cue],
-        delta_s: f32,
+        prev_beats: f64,
+        beats: f64,
     ) -> Option<usize> {
-        if bpm <= 0.0 {
-            return None;
-        }
         let bars = match self.global_quantize_override {
             Some(BpmQuantize::Bars(n)) => n,
             None => match cues.get(pending_idx).map(|c| c.bpm_quantize) {
@@ -277,24 +305,11 @@ impl TransportState {
         if bars == 0 {
             return Some(pending_idx);
         }
-        // A bar is 4 beats. Bar period = 4 * (60 / bpm) seconds.
-        // n-bar period = bars * 4 * (60 / bpm) seconds.
-        let bar_period_s = 4.0 * 60.0 / bpm;
-        let n_bar_period_s = bar_period_s * bars as f32;
-        if n_bar_period_s <= 0.0 {
-            return None;
-        }
-        // Fire when beat_elapsed_s is within one frame of an n-bar boundary.
-        // 009-T5.1 — "one frame" is this tick's musical delta (at least
-        // 1/60 s): at speed 2× or on a slow frame the delta exceeds 1/60 and
-        // a fixed window would step straight over the boundary.
-        let phase = self.beat_elapsed_s % n_bar_period_s;
-        let frame_budget_s = delta_s.max(1.0 / 60.0);
-        if phase < frame_budget_s {
-            Some(pending_idx)
-        } else {
-            None
-        }
+        // 011-T0.6 — fire on the tick whose beat count crossed an n-bar
+        // boundary (4 beats per bar), the same test `process_pending_cue`
+        // applies. No time window: a slow frame or speed 2× cannot step over
+        // it, and a boundary is counted exactly once.
+        crossed_n_bar_boundary_beats(prev_beats, beats, bars).then_some(pending_idx)
     }
 
     /// P6.5.3 — Check all cues with timecode triggers against the current
@@ -494,7 +509,7 @@ mod tests {
         let mut ts = TransportState::default();
         ts.fire_cue(0);
         // After 1 second of a 2-second fade, progress should be 0.5.
-        ts.tick(1.0, 120.0, &cues);
+        ts.tick(1.0, 0.0, &cues);
         assert!(
             (ts.fade_progress - 0.5).abs() < 1e-5,
             "fade_progress after 1s of 2s in_time: expected 0.5, got {}",
@@ -508,7 +523,7 @@ mod tests {
         let cues = vec![snap_cue("c0")];
         let mut ts = TransportState::default();
         ts.fire_cue(0);
-        let result = ts.tick(0.016, 120.0, &cues);
+        let result = ts.tick(0.016, 0.0, &cues);
         assert_eq!(result, None, "GoOnTrigger cue should not auto-fire");
     }
 
@@ -526,17 +541,17 @@ mod tests {
         ts.fire_cue(0);
 
         // Tick past hold time of cue 0 (> 0.1s).
-        let fired = ts.tick(0.2, 120.0, &cues);
+        let fired = ts.tick(0.2, 0.0, &cues);
         assert_eq!(fired, Some(1), "should auto-fire cue 1 after follow");
         assert_eq!(ts.current_cue, Some(1));
 
         // Tick again — cue 1 is also Follow with 0.1s hold.
-        let fired2 = ts.tick(0.2, 120.0, &cues);
+        let fired2 = ts.tick(0.2, 0.0, &cues);
         assert_eq!(fired2, Some(2), "should auto-fire cue 2 after follow");
         assert_eq!(ts.current_cue, Some(2));
 
         // Cue 2 is GoOnTrigger — no further auto-fire.
-        let fired3 = ts.tick(1.0, 120.0, &cues);
+        let fired3 = ts.tick(1.0, 0.0, &cues);
         assert_eq!(fired3, None, "GoOnTrigger should halt the chain");
         assert_eq!(ts.current_cue, Some(2));
     }
@@ -549,7 +564,7 @@ mod tests {
         ts.follow_chain = vec![]; // No follow entries
         ts.fire_cue(0);
         // Tick well past hold — follow chain is empty, nothing to fire.
-        let result = ts.tick(1.0, 120.0, &cues);
+        let result = ts.tick(1.0, 0.0, &cues);
         assert_eq!(result, None, "empty follow chain should not panic or fire");
     }
 
@@ -606,7 +621,7 @@ mod tests {
                 let max_ticks = cues.len() * 100;
                 let mut auto_fires = 0usize;
                 for _ in 0..max_ticks {
-                    let result = ts.tick(hold_s + 0.01, 120.0, &cues);
+                    let result = ts.tick(hold_s + 0.01, 0.0, &cues);
                     if result.is_some() {
                         auto_fires += 1;
                     }
@@ -629,7 +644,7 @@ mod tests {
                 let last_is_got = cues.last().map(|c| c.fire_mode == CueFireMode::GoOnTrigger).unwrap_or(false);
                 if last_is_got && cues.len() > 1 {
                     // After all Follow cues auto-fired, the GoOnTrigger cue must not auto-fire.
-                    let more_fires = (0..10).filter_map(|_| ts.tick(hold_s + 0.01, 120.0, &cues)).count();
+                    let more_fires = (0..10).filter_map(|_| ts.tick(hold_s + 0.01, 0.0, &cues)).count();
                     prop_assert_eq!(more_fires, 0, "GoOnTrigger cue fired automatically");
                 }
             }
@@ -647,7 +662,7 @@ mod tests {
         let mut ts = TransportState::default();
         ts.fire_cue(0);
         for _ in 0..100 {
-            ts.tick(0.1, 120.0, &cues);
+            ts.tick(0.1, 0.0, &cues);
             assert!(
                 (0.0..=1.0).contains(&ts.fade_progress),
                 "fade_progress out of range: {}",
@@ -682,22 +697,16 @@ mod tests {
         assert_eq!(result, None, "Bars(4) should defer the fire");
         assert_eq!(ts.quantize_pending_cue, Some(1), "cue should be pending");
 
-        // Advance beat_elapsed_s to just before a 4-bar boundary.
-        // At 120 BPM, 4 bars = 4 * (4 * 0.5s) = 8s. A 4-bar period = 8s.
-        // If beat_elapsed_s = 8.0 - 1/60 ≈ 7.983, phase ≈ 1/60 → within boundary.
-        ts.beat_elapsed_s = 0.0; // Reset so we control it
-        // Tick well before boundary → no fire
-        let fire_before = ts.tick(7.9, 120.0, &cues);
-        assert_eq!(fire_before, None, "should not fire before boundary");
-        // Tick to just after boundary (beat_elapsed_s > 8s)
-        // At beat_elapsed_s = 8s + epsilon, phase = epsilon < 1/60 → fires
-        ts.beat_elapsed_s = 8.0 + 1e-4; // Just past the 8s boundary
-        let fire_at = ts.tick(0.0, 120.0, &cues); // zero delta_s to not advance
-        assert_eq!(fire_at, Some(1), "should fire at 4-bar boundary");
+        // 4 bars = 16 beats. Before the boundary → no fire.
+        assert_eq!(ts.tick(0.016, 0.0, &cues), None);
+        assert_eq!(ts.tick(0.016, 15.9, &cues), None, "before the boundary");
+        // Crossing 16 beats fires, exactly once.
+        assert_eq!(ts.tick(0.016, 16.05, &cues), Some(1), "fires at 4 bars");
+        assert_eq!(ts.quantize_pending_cue, None);
     }
 
-    /// 009-T5.1 — musical deltas larger than 1/60 s (speed 2×, a slow
-    /// frame) still land in the boundary window instead of stepping over it.
+    /// 009-T5.1 / 011-T0.6 — large musical steps (speed 2×, a slow frame)
+    /// cannot step over the boundary: the floor-crossing test has no window.
     #[test]
     fn bpm_quantize_fires_with_double_speed_deltas() {
         let mut cue1 = snap_cue("c1");
@@ -706,22 +715,35 @@ mod tests {
         let mut ts = TransportState::default();
         ts.fire_cue(0);
         assert_eq!(ts.go(1, &cues, 120.0), None);
-        // 1 bar at 120 BPM = 2 s; step at 1/30 s (60 Hz frames at 2×) from
-        // an offset that never lands within 1/60 s after the boundary.
-        ts.beat_elapsed_s = 0.01;
+        // 1 bar = 4 beats; step 0.13 beats per frame from an offset that
+        // never lands on the boundary.
         let mut fired = None;
+        let mut b = 0.01;
+        ts.tick(0.0, b, &cues);
         for _ in 0..120 {
-            if let Some(i) = ts.tick(1.0 / 30.0, 120.0, &cues) {
-                fired = Some((i, ts.beat_elapsed_s));
+            b += 0.13;
+            if let Some(i) = ts.tick(1.0 / 30.0, b, &cues) {
+                fired = Some((i, b));
                 break;
             }
         }
         let (idx, at) = fired.expect("the bar boundary must fire");
         assert_eq!(idx, 1);
-        assert!(
-            (2.0..2.0 + 1.0 / 30.0 + 1e-4).contains(&at),
-            "fired at {at}"
-        );
+        assert!((4.0..4.0 + 0.13 + 1e-9).contains(&at), "fired at {at}");
+    }
+
+    /// 011-T0.6 — a tap snapping the grid back to beat 1 does not re-fire
+    /// the boundary it already passed; the next boundary still fires.
+    #[test]
+    fn quantize_boundary_ignores_backward_snap() {
+        assert!(!crossed_n_bar_boundary_beats(4.2, 4.0, 1));
+        assert!(crossed_n_bar_boundary_beats(3.9, 4.0, 1));
+        assert!(!crossed_n_bar_boundary_beats(4.0, 4.0, 1));
+        assert!(crossed_n_bar_boundary_beats(7.5, 8.2, 2));
+        assert!(!crossed_n_bar_boundary_beats(3.5, 4.5, 2));
+        assert!(!crossed_n_bar_boundary_beats(1.0, 99.0, 0));
+        assert_eq!(bar_index_from_beats(-3.0), 0);
+        assert_eq!(bar_index_from_beats(f64::NAN), 0);
     }
 
     /// P6.5.3 — timecode trigger fires the matching cue.
@@ -746,12 +768,12 @@ mod tests {
             ss: 5,
             ff: 0,
         });
-        let no_fire = ts.tick(0.016, 120.0, &cues);
+        let no_fire = ts.tick(0.016, 0.0, &cues);
         assert_eq!(no_fire, None, "non-matching timecode should not fire");
 
         // Inject timecode at the matching position — should fire cue 1.
         ts.last_timecode_position = Some(target_pos);
-        let fired = ts.tick(0.016, 120.0, &cues);
+        let fired = ts.tick(0.016, 0.0, &cues);
         assert_eq!(fired, Some(1), "matching timecode should fire cue 1");
         assert_eq!(ts.current_cue, Some(1));
     }

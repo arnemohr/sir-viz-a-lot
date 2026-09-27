@@ -198,6 +198,14 @@ director's QUIET → Aurora, or `Breathe`).
   of indexing `positions`. `RowView::global(local)` maps a *visual* index
   to a buffer index and `shared::row_x(i, row)` maps a buffer offset to a
   visual `0..1`; both honour `reversed` and are inverses.
+- **Musical phase comes from `EffectInput.beats` / `prev_beats` (011-T0.5),
+  never `t_secs × bpm`.** The clock's beat count is a stored accumulator; after
+  the first tempo change `t_secs × bpm / 60` is a different number and drifts.
+  Read it through `shared::phase::{beats, beats_f64, bar_index, crossed}`.
+  `prev_beats` is **stored** per slot (`EffectSlot.prev_beats`), not derived
+  from `prev_t_secs`. `NaN` in both (`EffectInput::STILL`) means "not
+  supplied" and falls back to the constant-tempo formula — tests and stills
+  only; `tests/phase_site_guard.rs` enforces it.
 - **`shared::crossed` / `crossings` are the only way to detect a beat or
   bar boundary.** Never compare this frame's `beat_phase` against a
   remembered one: a stalled frame skips a whole beat and a re-anchored

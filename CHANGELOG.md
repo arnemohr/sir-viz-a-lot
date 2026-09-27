@@ -13,6 +13,20 @@ The v2 UI and the `v3` feature flag are gone; what shipped behind `v3` is
 now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
 `specs/007-ui-overhaul-tasks.md` for the task-by-task landing record.
 
+### Changed (011 M0 — clock phase continuity)
+
+- **The beat grid is a stored accumulator.** `Clock::beats()` replaces
+  `elapsed × bpm / 60` everywhere (rig effects, patterns, `Modulator::Bpm`,
+  both quantise grids). A tempo change no longer makes beat-synced content jump.
+- **Tap tempo no longer moves musical time.** A tap snaps the beat count to
+  beat 1 of the bar; Sine / Triangle / Noise modulators keep running smoothly.
+- **Clock source selector** (top bar): Internal, MIDI clock (and DJ Link once
+  spec 011 M2 lands). **Behaviour change:** MIDI clock no longer overrides the
+  BPM just by being connected — select it as the source. A silent selected
+  source freewheels at its last tempo and shows "⚠ no signal". A tap while an
+  external source is selected is ignored with a toast. Persisted in
+  `rmap.toml` (`[clock] source`).
+
 ### Added
 
 - **Rows fixture kind (schema v20)** — `FixtureKind::Rows { rows:

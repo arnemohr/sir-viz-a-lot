@@ -172,6 +172,9 @@ pub enum Command {
     AcceptCalibrationOffer {
         path: std::path::PathBuf,
     },
+    /// 011-T0.10 — select which source drives the show clock (Internal,
+    /// MIDI clock, DJ Link). Session pref, persisted to `rmap.toml`.
+    SetClockSource(crate::clock::ClockSource),
 }
 
 /// A pluggable input. v1 ships [`KeyboardSource`] (T-M4-09); v0.4

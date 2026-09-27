@@ -143,7 +143,8 @@ impl TimeSample {
     }
 
     /// A sample at constant tempo since `t = 0` (`beats = t × bpm / 60`) —
-    /// tests and stills only; live paths come from the clock.
+    /// tests only; live paths come from the clock.
+    #[cfg(test)]
     pub fn constant_tempo(t: f32, bpm: f32) -> Self {
         Self {
             t,

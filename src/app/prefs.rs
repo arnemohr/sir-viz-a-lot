@@ -56,6 +56,48 @@ pub struct UserPrefs {
     /// any launcher start button. The "Recommended" badge on the demo
     /// button is suppressed once this is set.
     pub first_launch_completed: bool,
+    /// 011-T0.10 — the show clock's source and output latency offsets
+    /// (`[clock]` table). Session-level, not per project: a show file stays
+    /// portable between booths.
+    pub clock: ClockPrefs,
+    /// 011-T1.9 — Pro DJ Link input (`[djlink]` table).
+    pub djlink: DjLinkPrefs,
+}
+
+/// 011-T0.10 / T2.6 — `[clock]` in `rmap.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClockPrefs {
+    /// [`crate::clock::ClockSource::key`]; unknown / missing → Internal.
+    pub source: Option<String>,
+    /// Q9 — ms the rig (Art-Net) samples the beat grid *ahead*, to
+    /// compensate the Art-Net tick and LED latency. Clamped to ±500.
+    pub offset_artnet_ms: i32,
+    /// Q9 — ms the video path (pattern uniform, Look chain) samples ahead.
+    pub offset_video_ms: i32,
+}
+
+impl ClockPrefs {
+    pub fn source(&self) -> crate::clock::ClockSource {
+        self.source
+            .as_deref()
+            .and_then(crate::clock::ClockSource::from_key)
+            .unwrap_or_default()
+    }
+}
+
+/// 011-T1.9 — `[djlink]` in `rmap.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DjLinkPrefs {
+    /// Runtime switch; off by default even in builds with the feature.
+    pub enabled: bool,
+    /// Pin this interface (BSD name, e.g. `en5`) instead of auto-selecting.
+    pub interface: Option<String>,
+    /// Fixed player number 1..=15; `None` = auto (4 if free, else 7..15).
+    pub player_number: Option<u8>,
+    /// Follow a fixed deck instead of the tempo master.
+    pub follow_deck: Option<u8>,
 }
 
 impl UserPrefs {
@@ -229,10 +271,39 @@ mod tests {
         let original = UserPrefs {
             last_used_projector_uuid: Some("12345".into()),
             first_launch_completed: true,
+            clock: ClockPrefs {
+                source: Some("midi_clock".into()),
+                offset_artnet_ms: 12,
+                offset_video_ms: -3,
+            },
+            djlink: DjLinkPrefs {
+                enabled: true,
+                interface: Some("en5".into()),
+                player_number: Some(4),
+                follow_deck: None,
+            },
         };
         original.save_to_path(&path).expect("save");
         let loaded = UserPrefs::load_from_path(&path);
         assert_eq!(loaded, original);
+        assert_eq!(loaded.clock.source(), crate::clock::ClockSource::MidiClock);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 011-T0.10 — an old prefs file (no `[clock]` / `[djlink]`) still
+    /// loads, and an unknown source key falls back to Internal.
+    #[test]
+    fn old_file_and_unknown_source_fall_back() {
+        let path = temp_path("old-file");
+        std::fs::write(
+            &path,
+            "first_launch_completed = true\n[clock]\nsource = \"vinyl\"\n",
+        )
+        .expect("write fixture");
+        let prefs = UserPrefs::load_from_path(&path);
+        assert!(prefs.first_launch_completed);
+        assert_eq!(prefs.clock.source(), crate::clock::ClockSource::Internal);
+        assert!(!prefs.djlink.enabled);
         let _ = std::fs::remove_file(&path);
     }
 }

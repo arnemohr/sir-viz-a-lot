@@ -509,6 +509,13 @@ struct EditingState {
     /// Read each frame to update `state.clock` when MIDI Clock is active.
     #[cfg(feature = "midi")]
     midi_clock_bpm: Option<std::sync::Arc<std::sync::RwLock<Option<f32>>>>,
+    /// 011-T0.10 — newest MIDI-clock pulse instant (silence detection).
+    #[cfg(feature = "midi")]
+    midi_clock_last_pulse: Option<std::sync::Arc<std::sync::RwLock<Option<std::time::Instant>>>>,
+    /// 011-T0.10 — when the *selected* external clock source last delivered
+    /// a reading. `None` = never; drives the "source silent" warning chip
+    /// (the clock freewheels, the source stays selected — Q1b).
+    external_clock_last_seen: Option<std::time::Instant>,
     /// Optional OSC UDP listener (T-M7-06). Polled per frame; drop joins
     /// the receive thread.
     #[cfg(feature = "osc")]
@@ -1195,14 +1202,12 @@ fn next_unique_layer_id(project: &Project) -> String {
     }
 }
 
-/// V31.7.3 — compute the 4-beats-per-bar index from elapsed time and BPM.
-///
-/// Pure helper; extracted so unit tests can verify boundary arithmetic
-/// without constructing `EditingState`. Hardcoded to 4 beats per bar for
-/// v3.1; future variable-time-signature work would add a `beats_per_bar`
-/// argument.
-fn bar_index(elapsed_secs: f64, bpm: f64) -> u64 {
-    (elapsed_secs * bpm / 60.0 / 4.0).floor() as u64
+/// V31.7.3 / 011-T0.6 — the 4-beats-per-bar index of the clock's beat
+/// count. The same helper `TransportState`'s quantise uses
+/// ([`crate::transport::bar_index_from_beats`]), so `Project::quantize_bars`
+/// and per-cue `bpm_quantize` fire on one grid.
+fn bar_index(beats: f64) -> u64 {
+    crate::transport::bar_index_from_beats(beats)
 }
 
 /// V31.7.3 — true when advancing from `prior_bar_idx` to `bar_idx` crosses
@@ -1215,6 +1220,72 @@ fn crossed_n_bar_boundary(prior_bar_idx: u64, bar_idx: u64, n: u8) -> bool {
     (bar_idx / n64) > (prior_bar_idx / n64)
 }
 
+/// 011-T0.7 — seconds of silence after which the selected external clock
+/// source counts as lost (freewheel + warning chip; it stays selected).
+const EXTERNAL_CLOCK_SILENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 011-T0.7 / T0.10 — steps 1–2 of the frame order: drain every external
+/// clock feed and let **only the selected source** write to the `Clock`.
+/// Other feeds are still drained (their diagnostics stay live) but ignored.
+fn drain_external_clock(state: &mut EditingState, now: std::time::Instant) {
+    // P6.12.1 — timecode position from the MTC decoder (not a tempo
+    // source; the transport's timecode triggers read it).
+    #[cfg(feature = "midi")]
+    if let Some(slot) = state.mtc_position.as_ref() {
+        if let Ok(guard) = slot.lock() {
+            state.transport.last_timecode_position = *guard;
+        }
+    }
+    // P6.12.2 — MIDI clock drives the BPM, phase-continuously, when it is
+    // the selected source.
+    #[cfg(feature = "midi")]
+    {
+        let bpm = state
+            .midi_clock_bpm
+            .as_ref()
+            .and_then(|slot| slot.read().ok().and_then(|g| *g));
+        let last = state
+            .midi_clock_last_pulse
+            .as_ref()
+            .and_then(|slot| slot.read().ok().and_then(|g| *g));
+        let live = last.is_some_and(|t| now.saturating_duration_since(t) < EXTERNAL_CLOCK_SILENCE);
+        if follow_midi_clock(&mut state.clock, now, if live { bpm } else { None }) {
+            state.external_clock_last_seen = last;
+        }
+    }
+    #[cfg(not(feature = "midi"))]
+    let _ = now;
+}
+
+/// 011-T0.7 — the MIDI-clock step of [`drain_external_clock`], extracted so
+/// it is testable without an `EditingState`. Applies `reading` (the live
+/// MIDI-clock BPM, `None` when silent) only when MIDI clock is the selected
+/// source and it moved by more than 0.1 BPM (no thrash). Phase-continuous
+/// (`set_bpm_at`). Returns `true` when MIDI clock is selected and live.
+#[cfg_attr(not(feature = "midi"), allow(dead_code))]
+fn follow_midi_clock(clock: &mut Clock, now: std::time::Instant, reading: Option<f32>) -> bool {
+    if clock.source() != crate::clock::ClockSource::MidiClock {
+        return false;
+    }
+    let Some(bpm) = reading else {
+        // Silent: freewheel at the last tempo, stay selected (Q1b).
+        return false;
+    };
+    if (clock.bpm() - bpm).abs() > 0.1 {
+        clock.set_bpm_at(now, bpm);
+    }
+    true
+}
+
+/// 011-T0.10 — is the selected external source currently silent? `false`
+/// for `Internal`, which is never silent.
+fn external_clock_silent(state: &EditingState, now: std::time::Instant) -> bool {
+    state.clock.source().is_external()
+        && state
+            .external_clock_last_seen
+            .is_none_or(|t| now.saturating_duration_since(t) >= EXTERNAL_CLOCK_SILENCE)
+}
+
 /// V31.7.3 — called every render tick (output `RedrawRequested`) before
 /// input sources are polled.
 ///
@@ -1223,35 +1294,26 @@ fn crossed_n_bar_boundary(prior_bar_idx: u64, bar_idx: u64, n: u8) -> bool {
 /// existing `schedule_scene_recall` path. Returns `true` when a fire
 /// happened so the caller can trigger `RebuildLayers`.
 ///
-/// **Bar alignment:** bar index is floored beats-elapsed / 4, where beats
-/// = elapsed_secs × bpm / 60. 4 beats per bar is hardcoded for v3.1;
-/// variable time-signature work would parameterise this.
+/// **Bar alignment:** bar index is `floor(beats / 4)` of the clock's
+/// stored beat count (011-T0.6), never `elapsed × bpm` — that drifts after a
+/// tempo change. 4 beats per bar; variable time-signature work would
+/// parameterise this.
 ///
 /// **Rising-edge / slow-frame safety:** uses integer-division advancement
 /// (`bar_idx / n > prior_bar_idx / n`) rather than `bar_idx % n == 0` so
 /// a frame that skips from bar 3 to bar 5 still fires at the bar-4 boundary.
 ///
-/// **Tap-tempo note:** `Clock::tap` updates `bpm` but not `started`, so bar
-/// phase can drift after a tap. TODO: re-anchor bar phase on tap-tempo?
-/// This is a known clock-design choice, not a V31.7.3 bug; see the
-/// roadmap for a future tap-anchor task.
-fn process_pending_cue(state: &mut EditingState) -> bool {
+fn process_pending_cue(state: &mut EditingState, beats: f64) -> bool {
     let Some(n) = state.project.quantize_bars else {
         // Quantize turned off — clear any leftover pending so it doesn't
         // fire silently if quantize is later re-enabled.
         state.pending_cue = None;
         return false;
     };
-    let bpm = state.clock.bpm();
-    if bpm <= 0.0 {
-        return false;
-    }
-    // 4 beats per bar — hardcoded for v3.1; future variable-time-signature
-    // work would parameterise this constant.
-    // PCleanup.6.2 — bar phase is re-anchored on tap by `Clock::tap_at`
-    // (the tap lands on beat 1 of a new bar), so the bar index computed
-    // here stays coherent with the latest tap.
-    let bar_idx = bar_index(state.clock.elapsed().as_secs_f64(), bpm as f64);
+    // 4 beats per bar. 011-T0.6 — `beats` is the frame's single read of
+    // the clock's beat count (taken after the external-clock corrections),
+    // shared with `TransportState::tick`; a tap snaps it to beat 1.
+    let bar_idx = bar_index(beats);
     let did_cross = crossed_n_bar_boundary(state.prior_bar_idx, bar_idx, n);
     state.prior_bar_idx = bar_idx;
     if !did_cross {
@@ -1305,8 +1367,35 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             // tempo moved to `⇧Space`, so the dual role has nothing left to
             // justify it — and an operator tapping a beat in does not expect
             // the projector to change what it is showing.
+            // 011-T0.10 / Q6 — while an external source drives the clock a
+            // tap would fight it: ignore it and say why.
+            let clock_source = state.clock.source();
+            if clock_source.is_external() {
+                state
+                    .toast_queue
+                    .push(crate::windows::toast::Toast::info(format!(
+                        "Tap ignored — clock locked to {}",
+                        clock_source.label()
+                    )));
+                tracing::debug!(?source, ?clock_source, "tap ignored: external clock source");
+                return SideEffect::None;
+            }
             state.clock.tap(source);
             tracing::debug!(bpm = state.clock.bpm(), ?source, "tap tempo");
+            SideEffect::None
+        }
+        Command::SetClockSource(source) => {
+            if state.clock.source() != source {
+                state.clock.set_source(source);
+                state.external_clock_last_seen = None;
+                // Load-modify-save so the launcher's fields survive.
+                let mut prefs = prefs::UserPrefs::load();
+                prefs.clock.source = Some(source.key().to_string());
+                if let Err(err) = prefs.save() {
+                    tracing::warn!(%err, "failed to persist clock source pref");
+                }
+                tracing::info!(target: "rmap::ux", event = "clock_source", source = source.key());
+            }
             SideEffect::None
         }
         Command::ToggleClockPause => {
@@ -2651,7 +2740,12 @@ fn assemble_editing_state(
         led_composite: graph.led_composite,
         control_panel,
         ui_state: crate::ui::UiState::default(),
-        clock: Clock::new(),
+        clock: {
+            // 011-T0.10 — the operator's clock source is a session pref.
+            let mut c = Clock::new();
+            c.set_source(prefs::UserPrefs::load().clock.source());
+            c
+        },
         keyboard: inputs.keyboard,
         color_pipeline: output.color_pipeline,
         blur_pipeline: output.blur_pipeline,
@@ -2668,6 +2762,12 @@ fn assemble_editing_state(
         // P6.12.2 — extract the MIDI-clock BPM slot before moving midi.
         #[cfg(feature = "midi")]
         midi_clock_bpm: inputs.midi.as_ref().map(|m| m.midi_clock_bpm.clone()),
+        #[cfg(feature = "midi")]
+        midi_clock_last_pulse: inputs
+            .midi
+            .as_ref()
+            .map(|m| m.midi_clock_last_pulse.clone()),
+        external_clock_last_seen: None,
         #[cfg(feature = "midi")]
         midi: inputs.midi,
         #[cfg(feature = "osc")]
@@ -5226,7 +5326,11 @@ fn handle_editing_window_event(
                     monitor_names: live_monitors.iter().map(|m| m.name.clone()).collect(),
                     monitor_uuids: live_monitors.into_iter().map(|m| m.uuid).collect(),
                     // V31.7.2: live BPM telemetry for the toolbar BPM HUD badge.
-                    bpm_telemetry: state.clock.telemetry(),
+                    bpm_telemetry: {
+                        let mut t = state.clock.telemetry();
+                        t.source_silent = external_clock_silent(state, std::time::Instant::now());
+                        t
+                    },
                     // V31.7.3: pending-quantize cue index for the cue strip
                     // armed-tile visual. `None` when quantize is off or no cue
                     // is pending.
@@ -5867,12 +5971,22 @@ fn handle_editing_window_event(
             }
         }
         WindowEvent::RedrawRequested => {
-            // V31.7.3: tick the bar-boundary quantize gate BEFORE draining
+            // 011-T0.7 — frame order (spec 011 §6.2 item 6), normative:
+            //   1. external clock drain (MTC copy, MIDI clock, DJ Link)
+            //   2. corrections applied to the Clock (selected source only)
+            //   3. ONE beat-count read → the unified quantise gate
+            //   4. transport tick
+            //   5. input sources → apply_command
+            // A correction therefore reaches both quantise grids in the
+            // frame it arrives, and a cue armed across a snap fires once.
+            drain_external_clock(state, std::time::Instant::now());
+            let beats = state.clock.beats();
+            // V31.7.3: the bar-boundary quantize gate runs BEFORE draining
             // input sources. Any cue armed from a previous frame fires here
             // if the bar boundary was crossed. A fresh press this same frame
             // will go through apply_command afterwards and arm for the NEXT
             // boundary — no conflict.
-            if process_pending_cue(state) {
+            if process_pending_cue(state, beats) {
                 rebuild_layers_for_state(state);
             }
             // P6.5.1 — tick the transport state machine each frame.
@@ -5880,37 +5994,14 @@ fn handle_editing_window_event(
             // SideEffect pattern in apply_command). The transport tick
             // advances fade_progress and may fire a follow-chain auto-cue.
             {
-                // P6.12.1 — update timecode position from MTC decoder (if active).
-                #[cfg(feature = "midi")]
-                if let Some(slot) = state.mtc_position.as_ref() {
-                    if let Ok(guard) = slot.lock() {
-                        state.transport.last_timecode_position = *guard;
-                    }
-                }
-                // P6.12.2 — update BPM clock from MIDI-clock tracker (if active).
-                // When MIDI Clock 0xF8 pulses are received, they drive the BPM
-                // directly rather than through individual tap events. Only apply
-                // when the deviation exceeds 0.1 BPM to avoid thrashing.
-                #[cfg(feature = "midi")]
-                if let Some(slot) = state.midi_clock_bpm.as_ref() {
-                    if let Ok(guard) = slot.read() {
-                        if let Some(midi_bpm) = *guard {
-                            if (state.clock.bpm() - midi_bpm).abs() > 0.1 {
-                                state.clock.set_bpm(midi_bpm);
-                            }
-                        }
-                    }
-                }
-
                 // 009-T5.1 — the transport advances in musical time from
                 // the same `Clock` everything else reads (was a hardcoded
                 // 1/60): pause holds follow chains and quantise windows, speed
                 // scales them. Crossfade *progress* stays wall time
                 // (`started_at.elapsed()` in the render path).
                 let delta_s = state.clock.musical_delta();
-                let bpm = state.clock.bpm();
                 let cues = state.project.cues.clone();
-                if let Some(auto_fire_idx) = state.transport.tick(delta_s, bpm, &cues) {
+                if let Some(auto_fire_idx) = state.transport.tick(delta_s, beats, &cues) {
                     // Follow-chain, timecode-trigger, or a BPM-quantize
                     // boundary auto-fired a cue. `tick` already called
                     // `fire_cue` internally, so only the browser/strip
@@ -7959,20 +8050,68 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// `bar_index` at t=0 returns 0 regardless of BPM.
+    /// 011-T0.7 / T0.10 — MIDI clock only writes the clock when it is the
+    /// selected source; when selected it is phase-continuous; when silent
+    /// the clock freewheels at the last tempo.
+    #[test]
+    fn midi_clock_follows_only_when_selected_and_freewheels_when_silent() {
+        use crate::clock::ClockSource;
+        let mut clock = Clock::new();
+        let t0 = std::time::Instant::now();
+        // Internal selected: the MIDI reading is ignored.
+        assert!(!follow_midi_clock(&mut clock, t0, Some(128.0)));
+        assert_eq!(clock.bpm(), 120.0);
+        // MIDI clock selected: applied, beats continuous at the change.
+        clock.set_source(ClockSource::MidiClock);
+        let t1 = t0 + std::time::Duration::from_millis(500);
+        let before = clock.beats_at(t1);
+        assert!(follow_midi_clock(&mut clock, t1, Some(128.0)));
+        assert_eq!(clock.bpm(), 128.0);
+        assert!((clock.beats_at(t1) - before).abs() < 1e-9);
+        // Sub-0.1 BPM jitter does not thrash.
+        assert!(follow_midi_clock(&mut clock, t1, Some(128.05)));
+        assert_eq!(clock.bpm(), 128.0);
+        // Silent: freewheel at 128, still selected.
+        assert!(!follow_midi_clock(&mut clock, t1, None));
+        assert_eq!(clock.bpm(), 128.0);
+        assert_eq!(clock.source(), ClockSource::MidiClock);
+    }
+
+    proptest::proptest! {
+        /// 011-T0.6 — `Project::quantize_bars` (`process_pending_cue`, bar
+        /// indices) and per-cue `bpm_quantize` (`TransportState`, beats)
+        /// agree on every frame for any beat-count sequence, including a
+        /// tap snapping backwards.
+        #[test]
+        fn quantise_grids_agree(
+            steps in proptest::collection::vec(-4.0f64..3.0, 1..300),
+            n in 1u8..=8,
+        ) {
+            let mut beats = 0.0f64;
+            for d in steps {
+                let prev = beats;
+                beats = (beats + d).max(0.0);
+                let app = crossed_n_bar_boundary(bar_index(prev), bar_index(beats), n);
+                let transport = crate::transport::crossed_n_bar_boundary_beats(prev, beats, n);
+                proptest::prop_assert_eq!(app, transport, "prev {} now {} n {}", prev, beats, n);
+            }
+        }
+    }
+
     #[test]
     fn bar_index_zero_at_start() {
-        assert_eq!(bar_index(0.0, 120.0), 0);
-        assert_eq!(bar_index(0.0, 60.0), 0);
+        assert_eq!(bar_index(0.0), 0);
+        assert_eq!(bar_index(0.0), 0);
     }
 
     /// At 120 BPM, 4 beats = 2 seconds. Bar 1 starts at 2 s, bar 4 at 8 s.
     #[test]
     fn bar_index_at_120bpm() {
         // 120 BPM → 0.5 s/beat → 2 s/bar
-        assert_eq!(bar_index(1.999, 120.0), 0); // still bar 0 (just before bar 1)
-        assert_eq!(bar_index(2.0, 120.0), 1); // bar 1
-        assert_eq!(bar_index(4.0, 120.0), 2); // bar 2
-        assert_eq!(bar_index(8.0, 120.0), 4); // bar 4 — first n=4 boundary
+        assert_eq!(bar_index(1.999 * 2.0), 0); // still bar 0 (just before bar 1)
+        assert_eq!(bar_index(2.0 * 2.0), 1); // bar 1
+        assert_eq!(bar_index(4.0 * 2.0), 2); // bar 2
+        assert_eq!(bar_index(8.0 * 2.0), 4); // bar 4 — first n=4 boundary
     }
 
     /// `crossed_n_bar_boundary` is false when no N-boundary is crossed.
@@ -8027,7 +8166,7 @@ mod tests {
         assert!(!crossed_n_bar_boundary(7, 7, 4));
         // prior=7, curr=7.5 (floored to 7) → still bar 7, no crossing
         // (Verified arithmetically: bar_index at 120 bpm, t=15.5s → floor=7)
-        assert_eq!(bar_index(15.5, 120.0), 7);
+        assert_eq!(bar_index(15.5 * 2.0), 7);
         assert!(!crossed_n_bar_boundary(7, 7, 4));
     }
 
@@ -8083,7 +8222,7 @@ mod tests {
         // Bar 4 starts at 8 s.
         clock.set_elapsed(Duration::from_secs(8));
         let elapsed_secs = clock.elapsed().as_secs_f64();
-        let idx = bar_index(elapsed_secs, 120.0);
+        let idx = bar_index(elapsed_secs * 2.0);
         assert_eq!(idx, 4, "bar_index at 8 s, 120 BPM must be 4");
         // And we crossed from prior=3 to bar=4 (n=4).
         assert!(crossed_n_bar_boundary(3, idx, 4));

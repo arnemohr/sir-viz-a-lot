@@ -32,6 +32,9 @@ pub struct MidiClockTracker {
     write_idx: usize,
     /// Total pulses received (saturates at `PULSES_PER_BEAT` for the ring).
     pulse_count: usize,
+    /// 011-T0.10 — when the newest pulse arrived, so the frame loop can tell
+    /// a selected-but-silent MIDI clock (freewheel + warning) from a live one.
+    last_pulse: Arc<RwLock<Option<Instant>>>,
 }
 
 impl MidiClockTracker {
@@ -42,7 +45,13 @@ impl MidiClockTracker {
             pulse_times: [None; PULSES_PER_BEAT],
             write_idx: 0,
             pulse_count: 0,
+            last_pulse: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// 011-T0.10 — a clone of the shared "newest pulse" slot.
+    pub fn last_pulse(&self) -> Arc<RwLock<Option<Instant>>> {
+        self.last_pulse.clone()
     }
 
     /// Return a clone of the shared BPM slot.
@@ -59,6 +68,9 @@ impl MidiClockTracker {
     /// Like [`push_pulse`], but accepts an explicit timestamp for deterministic
     /// tests.
     pub fn push_pulse_at(&mut self, now: Instant) {
+        if let Ok(mut guard) = self.last_pulse.write() {
+            *guard = Some(now);
+        }
         self.pulse_times[self.write_idx] = Some(now);
         self.write_idx = (self.write_idx + 1) % PULSES_PER_BEAT;
         self.pulse_count += 1;

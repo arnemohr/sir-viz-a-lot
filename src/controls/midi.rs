@@ -85,6 +85,8 @@ pub struct MidiSource {
     /// been received yet. Read by the transport tick to update the BPM clock
     /// and display "MIDI Clock" as the tap source in the transport HUD.
     pub midi_clock_bpm: std::sync::Arc<std::sync::RwLock<Option<f32>>>,
+    /// 011-T0.10 — instant of the newest 0xF8 pulse (silence detection).
+    pub midi_clock_last_pulse: std::sync::Arc<std::sync::RwLock<Option<std::time::Instant>>>,
 }
 
 impl MidiSource {
@@ -116,9 +118,14 @@ impl MidiSource {
         let midi_clock_tracker = {
             let tracker = crate::sync::midi_clock::MidiClockTracker::new();
             let bpm = tracker.bpm();
-            (std::sync::Arc::new(std::sync::Mutex::new(tracker)), bpm)
+            let last = tracker.last_pulse();
+            (
+                std::sync::Arc::new(std::sync::Mutex::new(tracker)),
+                bpm,
+                last,
+            )
         };
-        let (midi_clock_arc, midi_clock_bpm) = midi_clock_tracker;
+        let (midi_clock_arc, midi_clock_bpm, midi_clock_last_pulse) = midi_clock_tracker;
 
         // First pass to enumerate; each `connect` consumes its `MidiInput`,
         // so allocate one per port.
@@ -210,6 +217,7 @@ impl MidiSource {
             connections,
             mtc_position,
             midi_clock_bpm,
+            midi_clock_last_pulse,
         })
     }
 }

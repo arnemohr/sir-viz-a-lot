@@ -103,6 +103,12 @@ pub struct BpmTelemetry {
     /// in seconds, for the top bar's clock tooltip.
     pub musical_secs: f32,
     pub wall_secs: f32,
+    /// 011-T0.10 — the selected clock source.
+    pub source: ClockSource,
+    /// 011-T0.10 — the selected *external* source has gone silent (the
+    /// clock freewheels). Always `false` from [`Clock::telemetry`]; the app
+    /// fills it, because only it knows when a feed last delivered.
+    pub source_silent: bool,
 }
 
 /// 009-T5.1 — slowest / fastest speed multiplier [`Clock::set_speed`]
@@ -420,15 +426,10 @@ impl Clock {
         self.bpm
     }
 
-    /// P6.12.2 — Directly set the BPM (used by MIDI-clock source to drive
-    /// the clock without tap events). The last-tap source is unchanged
-    /// so the UI can distinguish MIDI-clock-driven BPM from tap-tempo.
-    pub fn set_bpm(&mut self, bpm: f32) {
-        self.set_bpm_at(Instant::now(), bpm);
-    }
-
-    /// 011-T0.1 — phase-continuous BPM change: the beat count at `now` is
-    /// kept, only its rate changes from here on. Musical time (`elapsed`) is
+    /// 011-T0.1 — phase-continuous BPM change (MIDI clock, DJ Link — the
+    /// P6.12.2 direct-set path, which no longer jumps the phase). The
+    /// last-tap source is unchanged so the UI can tell it from tap tempo.
+    /// The beat count at `now` is kept; only its rate changes from here on. Musical time (`elapsed`) is
     /// untouched, so second-based modulators do not jump either. Non-finite
     /// input is ignored.
     pub fn set_bpm_at(&mut self, now: Instant, bpm: f32) {
@@ -574,6 +575,8 @@ impl Clock {
             speed: self.speed,
             musical_secs: self.elapsed().as_secs_f32(),
             wall_secs: self.wall_elapsed().as_secs_f32(),
+            source: self.source,
+            source_silent: false,
         }
     }
 }

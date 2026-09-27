@@ -712,8 +712,9 @@ to re-derive.
   the tap loses row identity. Aurora is the only candidate for a WGSL twin, and it is not needed.
 - **Pixel-level cue dissolve.** The director's freeze-dissolve is inside one effect on one
   fixture. A rig-wide pixel crossfade is Phase 6 territory and would overlap the cuelist work.
-- **DJ-Link or mic beat tracking in rmap.** The show clock is the grid (D3). The WLED node keeps
-  its DJ-Link usermod; rmap does not grow a second one.
+- **Mic beat tracking in rmap.** The show clock is the grid (D3). *Amended 2026-09-27
+  (spec 011, Q1):* DJ Link is no longer a non-goal — it **drives** the one show clock when the
+  operator selects it as the clock source, so there is still exactly one grid and D3 holds.
 - **Multi-projector / multi-fixture "one picture" booth effects.** The family is authored per
   fixture, across that fixture's rows. Stage-space patterns already exist for the other case.
 - **Porting the other 11 `mode_booth_*` effects** (D1).

@@ -17,6 +17,8 @@ path = "src/main.rs"
 # verify before first build.
 
 [dependencies]
+# 011 — Pro DJ Link sockets / interface enumeration (feature `djlink`).
+libc = { version = "0.2", optional = true }
 # Collections
 # SmallVec is already a transitive dep (wgpu/winit pull it in at 1.15.1).
 # We add it as a direct dep so we can use SmallVec in our own code.
@@ -201,7 +203,7 @@ osx_info_plist_exts = """
 # and audio-reactive LED content is table stakes for that surface, so both
 # ship in the default binary. Opt out of any of them with
 # `cargo build --no-default-features`.
-default = ["osc", "midi", "video", "lighting", "audio"]
+default = ["osc", "midi", "video", "lighting", "audio", "djlink"]
 # Enables the headless-wgpu golden-image tests; requires a working GPU adapter
 # at test time. Off by default so plain `cargo test` stays CPU-only.
 gpu-tests = []
@@ -234,6 +236,14 @@ video = [
 # not an add-on. `cargo build --no-default-features` must succeed with this
 # feature absent.
 lighting = ["dep:artnet_protocol"]
+
+# 011 — Pro DJ Link input (Pioneer CDJ/XDJ): device discovery, beats,
+# CDJ status, virtual player, dbserver metadata, NFS media. Default-on
+# (spec 011 Q4); the runtime pref `[djlink] enabled` defaults to false, so a
+# default build never touches the DJ network until the operator opts in.
+# Sockets are std + `libc` (SO_REUSEPORT, IP_BOUND_IF, getifaddrs) — no
+# socket2 (spec 011 §7 deviation: libc was already in the lockfile).
+djlink = ["dep:libc"]
 
 # P7.2.1 — Syphon output: thin objc2 wrapper around the bundled Syphon.framework
 # (BSD-licensed, ~800 KB, vendored in vendor/frameworks/). Off by default until
