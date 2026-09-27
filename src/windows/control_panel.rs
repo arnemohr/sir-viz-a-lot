@@ -280,6 +280,11 @@ pub struct ControlPanelInputs {
     /// 011-T1.10 — DJ Link snapshot for Show › DJ Link; `None` while off.
     #[cfg(feature = "djlink")]
     pub djlink: Option<crate::djlink::Summary>,
+    /// 011-T2.7 — the fixed deck DJ Link follows (`None` = tempo master).
+    #[cfg(feature = "djlink")]
+    pub djlink_follow: Option<u8>,
+    /// 011 Q9 — `(artnet_ms, video_ms)` latency offsets of the show clock.
+    pub clock_offsets_ms: (i32, i32),
     /// 007-T2.4 — per-universe "last packet queued" timestamps for the rig's
     /// Art-Net senders. 007-T2.7 reads this for the per-universe DMX meter
     /// (`ui::performbar`), the Show \u{203A} Art-Net table's activity dots

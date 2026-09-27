@@ -228,6 +228,10 @@ pub struct Clock {
     prev_segment: Option<Segment>,
     /// 011-T0.10 — which source may drive tempo and phase.
     source: ClockSource,
+    /// 011 Q9 — how far ahead (ms, may be negative) the rig / video paths
+    /// sample the grid, to compensate Art-Net and projector latency.
+    offset_artnet_ms: i32,
+    offset_video_ms: i32,
     speed: f32,
     paused: bool,
     bpm: f32,
@@ -255,6 +259,8 @@ impl Clock {
             slew_rate: PHASE_SLEW,
             prev_segment: None,
             source: ClockSource::Internal,
+            offset_artnet_ms: 0,
+            offset_video_ms: 0,
             speed: 1.0,
             paused: false,
             bpm: 120.0,
@@ -370,6 +376,35 @@ impl Clock {
 
     pub fn source(&self) -> ClockSource {
         self.source
+    }
+
+    /// 011 Q9 — per-output latency compensation, clamped to ±500 ms.
+    pub fn set_output_offsets(&mut self, artnet_ms: i32, video_ms: i32) {
+        self.offset_artnet_ms = artnet_ms.clamp(-500, 500);
+        self.offset_video_ms = video_ms.clamp(-500, 500);
+    }
+
+    pub fn output_offsets(&self) -> (i32, i32) {
+        (self.offset_artnet_ms, self.offset_video_ms)
+    }
+
+    fn shifted(now: Instant, ms: i32) -> Instant {
+        let d = Duration::from_millis(ms.unsigned_abs() as u64);
+        if ms >= 0 {
+            now.checked_add(d).unwrap_or(now)
+        } else {
+            now.checked_sub(d).unwrap_or(now)
+        }
+    }
+
+    /// The instant the rig (Art-Net) path samples musical time at.
+    pub fn artnet_instant(&self, now: Instant) -> Instant {
+        Self::shifted(now, self.offset_artnet_ms)
+    }
+
+    /// The instant the video path (pattern uniform) samples musical time at.
+    pub fn video_instant(&self, now: Instant) -> Instant {
+        Self::shifted(now, self.offset_video_ms)
     }
 
     /// 011-T0.10 — select the authoritative tempo source. Pure bookkeeping:
@@ -628,6 +663,8 @@ impl Clock {
             slew_rate: PHASE_SLEW,
             prev_segment: None,
             source: ClockSource::Internal,
+            offset_artnet_ms: 0,
+            offset_video_ms: 0,
             speed: 1.0,
             paused: false,
             bpm,

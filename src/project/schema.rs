@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 20;
+pub const CURRENT_SCHEMA_VERSION: u32 = 21;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Transform2D {
@@ -1335,6 +1335,37 @@ pub enum BpmQuantize {
     Bars(u8),
 }
 
+/// 011-T3.2 — a Pioneer DJ Link event that fires a cue (spec 011 §9). The
+/// transport checks it next to the timecode trigger; like every trigger
+/// the cue still honours its `bpm_quantize`. Additive (schema v21): older
+/// files load with `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DjTrigger {
+    /// A deck loads a (different) track.
+    TrackChange {
+        deck: crate::modulators::djlink::DeckSel,
+    },
+    /// A deck loads *this* track (Q7: title + artist now; the rekordbox
+    /// track signature — hex SHA-1 — is preferred once known).
+    TrackMatch {
+        deck: crate::modulators::djlink::DeckSel,
+        title: String,
+        artist: String,
+        #[serde(default)]
+        signature: Option<String>,
+    },
+    /// A deck goes on air (needs a DJM on the Link; best-effort otherwise).
+    OnAir {
+        deck: crate::modulators::djlink::DeckSel,
+    },
+    /// The tempo master moves to another deck.
+    MasterChange,
+    /// The master deck enters a phrase of this kind (rekordbox song
+    /// structure: `intro`, `verse`, `chorus`, `bridge`, `outro`, `up`,
+    /// `down`, …), when the export carries it.
+    Phrase { kind: String },
+}
+
 /// P6.2.1 — A timecode position (HH:MM:SS:FF) used as an optional cue
 /// trigger. When set, the transport fires the cue automatically when incoming
 /// timecode (LTC or MTC) reaches this position.
@@ -1390,6 +1421,9 @@ pub struct Cue {
     /// automatically when incoming LTC/MTC reaches the specified position.
     #[serde(default)]
     pub timecode_trigger: Option<TimecodePosition>,
+    /// 011-T3.2 — optional DJ Link trigger (schema v21).
+    #[serde(default)]
+    pub djlink_trigger: Option<DjTrigger>,
     // --- Per-cue CC bindings (Option A from binding-storage-decision.md) ---
     /// Optional MIDI CC binding for live-trim of in-time (channel, cc, scale, offset).
     #[serde(default)]
@@ -1431,6 +1465,7 @@ impl Cue {
             fire_mode: CueFireMode::GoOnTrigger,
             bpm_quantize: BpmQuantize::Off,
             timecode_trigger: None,
+            djlink_trigger: None,
             in_time_binding: None,
             hold_binding: None,
             out_time_binding: None,

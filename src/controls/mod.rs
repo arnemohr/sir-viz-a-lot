@@ -178,6 +178,13 @@ pub enum Command {
     /// 011-T1.9 — turn the Pro DJ Link input on or off (session pref,
     /// persisted to `rmap.toml`). A no-op in builds without `djlink`.
     SetDjLinkEnabled(bool),
+    /// 011-T2.7 — follow a fixed deck (`Some(n)`) or the tempo master.
+    SetDjLinkFollow(Option<u8>),
+    /// 011 Q9 — per-output latency offsets (ms), persisted to `rmap.toml`.
+    SetClockOffsets {
+        artnet_ms: i32,
+        video_ms: i32,
+    },
 }
 
 /// A pluggable input. v1 ships [`KeyboardSource`] (T-M4-09); v0.4

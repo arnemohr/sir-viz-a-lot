@@ -901,7 +901,8 @@ impl EditingState {
         // `t_secs` the effects registry (007-T2.2) expects. 011-T0.5 — beat
         // phase comes from the clock's stored beat count, read at the same
         // instant; never `t_secs × bpm` (it drifts after a tempo change).
-        let now = std::time::Instant::now();
+        // 011 Q9 — the rig samples at the Art-Net latency offset.
+        let now = self.clock.artnet_instant(std::time::Instant::now());
         let t_secs = self.clock.elapsed_at(now).as_secs_f32();
         let bpm = self.clock.bpm().max(1.0);
         let beats = self.clock.beats_at(now);
@@ -910,6 +911,25 @@ impl EditingState {
         // `rig::effects::AudioBands` exposes (energy_gradient, sparkle); the
         // same fold feeds the GPU pattern uniform (009-T2.4).
         let bands = current_audio_bands();
+        // 011-T2.9 — the followed deck, for deck-aware effects.
+        #[cfg(feature = "djlink")]
+        let deck_ctx: Option<crate::rig::effects::DeckContext> =
+            self.djlink.as_ref().and_then(|d| {
+                let st = d.state();
+                st.master.and_then(|m| st.decks.get(&m)).map(|deck| {
+                    crate::rig::effects::DeckContext {
+                        number: deck.number,
+                        playing: deck.playing,
+                        on_air: deck.on_air,
+                        beat_in_bar: deck.beat_in_bar,
+                        track_seq: deck.track_seq,
+                        beat_seq: deck.beat_seq,
+                        bpm: deck.bpm.unwrap_or(0.0) as f32,
+                    }
+                })
+            });
+        #[cfg(not(feature = "djlink"))]
+        let deck_ctx: Option<crate::rig::effects::DeckContext> = None;
         let input = crate::rig::effects::EffectInput {
             t_secs,
             beat_phase: beats.rem_euclid(1.0) as f32,
@@ -918,6 +938,7 @@ impl EditingState {
             // Stateful fixtures get their stored previous beat count from
             // `RigRuntime::tick`; this is the "no previous frame" case.
             prev_beats: beats,
+            deck: deck_ctx.as_ref(),
             bpm,
             audio: bands.as_ref(),
             // Per-fixture seeding happens inside `RigRuntime::tick`.
@@ -1284,6 +1305,42 @@ fn drain_external_clock(state: &mut EditingState, now: std::time::Instant) {
     let _ = now;
 }
 
+/// 011-T3.3 — this frame's DJ Link events in the transport's terms, plus
+/// the current tempo master.
+#[cfg(feature = "djlink")]
+fn djlink_cue_events(state: &EditingState) -> (Vec<crate::transport::DjCueEvent>, Option<u8>) {
+    use crate::djlink::DjEvent;
+    use crate::transport::DjCueEvent;
+    let master = state.djlink.as_ref().and_then(|d| d.state().master);
+    let events = state
+        .djlink_events
+        .iter()
+        .filter_map(|e| match e {
+            DjEvent::TrackLoaded { player, track } => Some(DjCueEvent::TrackChanged {
+                player: *player,
+                loaded: track.is_some(),
+            }),
+            DjEvent::OnAir { player, on } => Some(DjCueEvent::OnAir {
+                player: *player,
+                on: *on,
+            }),
+            DjEvent::MasterChanged(m) => Some(DjCueEvent::MasterChanged(*m)),
+            DjEvent::Metadata { player, info } => Some(DjCueEvent::TrackIdentified {
+                player: *player,
+                title: info.title.clone(),
+                artist: info.artist.clone(),
+                signature: info.signature.clone(),
+            }),
+            DjEvent::Phrase { player, kind } => Some(DjCueEvent::Phrase {
+                player: *player,
+                kind: kind.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+    (events, master)
+}
+
 /// 011-T2.6 — apply DJ Link clock corrections at `now`, in order.
 #[cfg(feature = "djlink")]
 fn apply_clock_corrections(
@@ -1440,6 +1497,36 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
                 }
                 tracing::info!(target: "rmap::ux", event = "clock_source", source = source.key());
             }
+            SideEffect::None
+        }
+        Command::SetClockOffsets {
+            artnet_ms,
+            video_ms,
+        } => {
+            state.clock.set_output_offsets(artnet_ms, video_ms);
+            let (a, v) = state.clock.output_offsets();
+            let mut prefs = prefs::UserPrefs::load();
+            prefs.clock.offset_artnet_ms = a;
+            prefs.clock.offset_video_ms = v;
+            if let Err(err) = prefs.save() {
+                tracing::warn!(%err, "failed to persist clock offsets");
+            }
+            SideEffect::None
+        }
+        Command::SetDjLinkFollow(deck) => {
+            #[cfg(feature = "djlink")]
+            {
+                if let Some(d) = state.djlink.as_mut() {
+                    d.set_follow_deck(deck);
+                }
+                let mut prefs = prefs::UserPrefs::load();
+                prefs.djlink.follow_deck = deck;
+                if let Err(err) = prefs.save() {
+                    tracing::warn!(%err, "failed to persist DJ Link follow deck");
+                }
+            }
+            #[cfg(not(feature = "djlink"))]
+            let _ = deck;
             SideEffect::None
         }
         Command::SetDjLinkEnabled(on) => {
@@ -1776,6 +1863,7 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
                 fire_mode: crate::project::schema::CueFireMode::GoOnTrigger,
                 bpm_quantize: crate::project::schema::BpmQuantize::Off,
                 timecode_trigger: None,
+                djlink_trigger: None,
                 in_time_binding: None,
                 hold_binding: None,
                 out_time_binding: None,
@@ -2866,7 +2954,9 @@ fn assemble_editing_state(
         clock: {
             // 011-T0.10 — the operator's clock source is a session pref.
             let mut c = Clock::new();
-            c.set_source(prefs::UserPrefs::load().clock.source());
+            let p = prefs::UserPrefs::load().clock;
+            c.set_source(p.source());
+            c.set_output_offsets(p.offset_artnet_ms, p.offset_video_ms);
             c
         },
         keyboard: inputs.keyboard,
@@ -4459,7 +4549,11 @@ fn render_m5_pipeline(
         // `tick_rig` read, audio from the one shared fold.
         // 011-T0.4 — one clock reading: seconds and the stored beat count.
         let pattern_frame = {
-            let sample = crate::modulators::TimeSample::from_clock(clock);
+            // 011 Q9 — sampled at the video latency offset.
+            let sample = crate::modulators::TimeSample::from_clock_at(
+                clock,
+                clock.video_instant(std::time::Instant::now()),
+            );
             crate::render::patterns::PatternFrame::with_beats(
                 sample.t,
                 sample.bpm,
@@ -5477,6 +5571,9 @@ fn handle_editing_window_event(
                         || state.rig_artnet.active(),
                     #[cfg(feature = "djlink")]
                     djlink: state.djlink.as_ref().map(|d| d.summary()),
+                    #[cfg(feature = "djlink")]
+                    djlink_follow: state.djlink.as_ref().and_then(|d| d.follow_deck()),
+                    clock_offsets_ms: state.clock.output_offsets(),
                     #[cfg(feature = "lighting")]
                     dmx_packet_rate: state
                         .lighting_thread
@@ -6138,6 +6235,19 @@ fn handle_editing_window_event(
                     schedule_scene_recall(state, auto_fire_idx);
                     sync_next_cue_after_fire(state, auto_fire_idx);
                     rebuild_layers_for_state(state);
+                }
+                // 011-T3.3 — DJ Link cue triggers (track change / match,
+                // on air, master change, phrase), same frame as the event.
+                #[cfg(feature = "djlink")]
+                {
+                    let (events, master) = djlink_cue_events(state);
+                    if let Some(idx) = state.transport.fire_djlink_triggers(&events, master, &cues)
+                    {
+                        tracing::info!(target: "rmap::ux", event = "cue_fired_djlink", cue = idx);
+                        schedule_scene_recall(state, idx);
+                        sync_next_cue_after_fire(state, idx);
+                        rebuild_layers_for_state(state);
+                    }
                 }
             }
             // Drain every registered source through one common dispatcher.

@@ -16,6 +16,7 @@
 //! off until `[djlink] enabled = true` in `rmap.toml`.
 
 pub mod clock_lock;
+pub mod metadata;
 pub mod net;
 pub mod packet;
 /// Replay-test tooling; the library's integration tests use it, the

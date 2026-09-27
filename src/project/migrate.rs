@@ -63,7 +63,7 @@ fn migrate_with(
         // layer's new `warp` field. `Project.warps` is preserved during
         // T3.0a so the renderer + audit + mutations keep compiling; T3.0b
         // deletes it once the render graph reads per-layer warps.
-        0..=19 => {
+        0..=20 => {
             if version <= 2 {
                 migrate_v2_to_v3_layers(&mut value);
             }
@@ -209,6 +209,9 @@ fn migrate_with(
             // step exists so an older build refuses a v20 file with
             // `UnsupportedVersion` instead of failing deep in serde on the
             // unknown `Rows` tag.
+            // v20 → v21 (011-T3.2): `Cue.djlink_trigger` — a new
+            //   `#[serde(default)]` field (`None`), live cues and cue
+            //   snapshots alike. Stamp-only, for the same reason.
             value["schema_version"] = serde_json::json!(CURRENT_SCHEMA_VERSION);
             Ok((value, outcome))
         }
@@ -1872,10 +1875,10 @@ mod tests {
     /// 010-T0.3 — `CURRENT_SCHEMA_VERSION == 20` (bumped from 19 by
     /// `FixtureKind::Rows`).
     #[test]
-    fn current_schema_version_is_20() {
+    fn current_schema_version_is_21() {
         assert_eq!(
-            CURRENT_SCHEMA_VERSION, 20,
-            "CURRENT_SCHEMA_VERSION must be 20 after 010-T0.3"
+            CURRENT_SCHEMA_VERSION, 21,
+            "CURRENT_SCHEMA_VERSION must be 21 after 011-T3.2"
         );
     }
 
@@ -3322,6 +3325,41 @@ mod tests {
         assert_eq!(again, m, "idempotent at the current version");
     }
 
+    // --- 011-T3.2 schema v20 → v21 (Cue.djlink_trigger) ---
+
+    /// v20 → v21 is additive: cues without the field load with `None`, only
+    /// the stamp moves, and a v21 trigger round-trips.
+    #[test]
+    fn migrate_v20_to_v21_is_additive_and_trigger_round_trips() {
+        let v20 = serde_json::json!({
+            "schema_version": 20,
+            "layers": [],
+            "cues": [ { "name": "drop", "snapshot": { "schema_version": 20, "layers": [] } } ]
+        });
+        let before = v20.clone();
+        let (m, _) = migrate(v20).expect("migrate v20 → v21");
+        assert_eq!(
+            m["schema_version"],
+            serde_json::json!(CURRENT_SCHEMA_VERSION)
+        );
+        let mut unstamped = m.clone();
+        unstamped["schema_version"] = serde_json::json!(20);
+        assert_eq!(unstamped, before, "only the version stamp changes");
+        let p: crate::project::Project = serde_json::from_value(m).expect("typed load");
+        assert_eq!(p.cues[0].djlink_trigger, None);
+
+        let mut cue = p.cues[0].clone();
+        cue.djlink_trigger = Some(crate::project::schema::DjTrigger::TrackMatch {
+            deck: crate::modulators::djlink::DeckSel::Master,
+            title: "Strobe".into(),
+            artist: "deadmau5".into(),
+            signature: None,
+        });
+        let j = serde_json::to_value(&cue).unwrap();
+        let back: crate::project::schema::Cue = serde_json::from_value(j).unwrap();
+        assert_eq!(back.djlink_trigger, cue.djlink_trigger);
+    }
+
     /// A v20 file carrying a `Rows` fixture loads, keeps every `RowSpan`
     /// field, and re-serialises to the same JSON.
     #[test]
@@ -3340,7 +3378,7 @@ mod tests {
             enabled: true,
         });
         let v = serde_json::to_value(&p).unwrap();
-        assert_eq!(v["schema_version"], serde_json::json!(20));
+        assert_eq!(v["schema_version"], serde_json::json!(CURRENT_SCHEMA_VERSION));
         let (m, _) = migrate(v.clone()).unwrap();
         assert_eq!(m, v, "already current: nothing to migrate");
         let loaded: crate::project::Project = serde_json::from_value(m).unwrap();

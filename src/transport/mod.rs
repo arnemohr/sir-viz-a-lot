@@ -149,6 +149,99 @@ impl Default for TransportState {
     }
 }
 
+/// 011-T3.3 — a DJ Link event as the transport sees it. Independent of the
+/// `djlink` feature (the transport and the cue schema exist in every
+/// build); the app translates `djlink::DjEvent`s into these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DjCueEvent {
+    /// `player` loaded a different track (or unloaded: `false`).
+    TrackChanged {
+        player: u8,
+        loaded: bool,
+    },
+    /// Metadata for `player`'s track arrived (Tier 2 / 3).
+    TrackIdentified {
+        player: u8,
+        title: String,
+        artist: String,
+        signature: Option<String>,
+    },
+    OnAir {
+        player: u8,
+        on: bool,
+    },
+    MasterChanged(Option<u8>),
+    /// The master deck entered a phrase (`kind` lower-case, e.g. `chorus`).
+    Phrase {
+        player: u8,
+        kind: String,
+    },
+}
+
+fn deck_matches(sel: crate::modulators::djlink::DeckSel, player: u8, master: Option<u8>) -> bool {
+    use crate::modulators::djlink::DeckSel;
+    match sel {
+        DeckSel::Any => true,
+        DeckSel::Master => master == Some(player),
+        DeckSel::Player(n) => n == player,
+    }
+}
+
+fn norm(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+/// 011-T3.3 — does `event` satisfy `trigger`? `TrackMatch` prefers the
+/// signature when both sides have one (Q7), else title + artist
+/// (case-insensitive, trimmed).
+pub fn dj_trigger_matches(
+    trigger: &crate::project::schema::DjTrigger,
+    event: &DjCueEvent,
+    master: Option<u8>,
+) -> bool {
+    use crate::project::schema::DjTrigger;
+    match (trigger, event) {
+        (
+            DjTrigger::TrackChange { deck },
+            DjCueEvent::TrackChanged {
+                player,
+                loaded: true,
+            },
+        ) => deck_matches(*deck, *player, master),
+        (
+            DjTrigger::TrackMatch {
+                deck,
+                title,
+                artist,
+                signature,
+            },
+            DjCueEvent::TrackIdentified {
+                player,
+                title: t,
+                artist: a,
+                signature: s,
+            },
+        ) => {
+            deck_matches(*deck, *player, master)
+                && match (signature, s) {
+                    (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
+                    _ => {
+                        norm(title) == norm(t)
+                            && (artist.trim().is_empty() || norm(artist) == norm(a))
+                    }
+                }
+        }
+        (DjTrigger::OnAir { deck }, DjCueEvent::OnAir { player, on: true }) => {
+            deck_matches(*deck, *player, master)
+        }
+        (DjTrigger::MasterChange, DjCueEvent::MasterChanged(Some(_))) => true,
+        (DjTrigger::Phrase { kind }, DjCueEvent::Phrase { player, kind: k }) => {
+            master == Some(*player) && norm(kind) == norm(k)
+        }
+        _ => false,
+    }
+}
+
 /// 011-T0.6 — whole bars (4/4) in a beat count; negative counts floor to 0.
 pub fn bar_index_from_beats(beats: f64) -> u64 {
     if beats.is_finite() && beats > 0.0 {
@@ -310,6 +403,27 @@ impl TransportState {
         // applies. No time window: a slow frame or speed 2× cannot step over
         // it, and a boundary is counted exactly once.
         crossed_n_bar_boundary_beats(prev_beats, beats, bars).then_some(pending_idx)
+    }
+
+    /// 011-T3.3 — fire the first cue whose `djlink_trigger` matches one of
+    /// this frame's DJ Link events. Goes through [`TransportState::go`], so a
+    /// quantised cue arms for its bar boundary instead of snapping. Returns
+    /// the index fired *now* (not an armed one), like `tick`.
+    pub fn fire_djlink_triggers(
+        &mut self,
+        events: &[DjCueEvent],
+        master: Option<u8>,
+        cues: &[Cue],
+    ) -> Option<usize> {
+        if events.is_empty() {
+            return None;
+        }
+        let idx = cues.iter().position(|c| {
+            c.djlink_trigger
+                .as_ref()
+                .is_some_and(|t| events.iter().any(|e| dj_trigger_matches(t, e, master)))
+        })?;
+        self.go(idx, cues, 0.0)
     }
 
     /// P6.5.3 — Check all cues with timecode triggers against the current
@@ -744,6 +858,112 @@ mod tests {
         assert!(!crossed_n_bar_boundary_beats(1.0, 99.0, 0));
         assert_eq!(bar_index_from_beats(-3.0), 0);
         assert_eq!(bar_index_from_beats(f64::NAN), 0);
+    }
+
+    /// 011-T3.3 — DJ Link triggers: each kind fires on its event, deck
+    /// selection is honoured, and a quantised cue arms instead of snapping.
+    #[test]
+    fn djlink_triggers_fire_matching_cues() {
+        use crate::modulators::djlink::DeckSel;
+        use crate::project::schema::DjTrigger;
+        let mut on_air = snap_cue("on-air 2");
+        on_air.djlink_trigger = Some(DjTrigger::OnAir {
+            deck: DeckSel::Player(2),
+        });
+        let mut track = snap_cue("track");
+        track.djlink_trigger = Some(DjTrigger::TrackMatch {
+            deck: DeckSel::Master,
+            title: "Strobe ".into(),
+            artist: "DEADMAU5".into(),
+            signature: None,
+        });
+        let mut chorus = snap_cue("chorus");
+        chorus.djlink_trigger = Some(DjTrigger::Phrase {
+            kind: "chorus".into(),
+        });
+        chorus.bpm_quantize = BpmQuantize::Bars(1);
+        let cues = vec![snap_cue("c0"), on_air, track, chorus];
+        let mut ts = TransportState::default();
+        let ev = |e| vec![e];
+        assert_eq!(
+            ts.fire_djlink_triggers(
+                &ev(DjCueEvent::OnAir {
+                    player: 1,
+                    on: true
+                }),
+                Some(1),
+                &cues
+            ),
+            None
+        );
+        assert_eq!(
+            ts.fire_djlink_triggers(
+                &ev(DjCueEvent::OnAir {
+                    player: 2,
+                    on: true
+                }),
+                Some(1),
+                &cues
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            ts.fire_djlink_triggers(
+                &ev(DjCueEvent::OnAir {
+                    player: 2,
+                    on: false
+                }),
+                Some(1),
+                &cues
+            ),
+            None
+        );
+        let id = |p: u8| DjCueEvent::TrackIdentified {
+            player: p,
+            title: "strobe".into(),
+            artist: "deadmau5".into(),
+            signature: None,
+        };
+        assert_eq!(
+            ts.fire_djlink_triggers(&ev(id(2)), Some(1), &cues),
+            None,
+            "not the master"
+        );
+        assert_eq!(ts.fire_djlink_triggers(&ev(id(1)), Some(1), &cues), Some(2));
+        // Phrase on the master arms the 1-bar-quantised cue.
+        let ph = DjCueEvent::Phrase {
+            player: 1,
+            kind: "Chorus".into(),
+        };
+        assert_eq!(ts.fire_djlink_triggers(&ev(ph), Some(1), &cues), None);
+        assert_eq!(ts.quantize_pending_cue, Some(3));
+    }
+
+    #[test]
+    fn track_match_prefers_the_signature() {
+        use crate::modulators::djlink::DeckSel;
+        use crate::project::schema::DjTrigger;
+        let t = DjTrigger::TrackMatch {
+            deck: DeckSel::Any,
+            title: "Strobe".into(),
+            artist: "deadmau5".into(),
+            signature: Some("ABC123".into()),
+        };
+        let e = |title: &str, sig: Option<&str>| DjCueEvent::TrackIdentified {
+            player: 1,
+            title: title.into(),
+            artist: "deadmau5".into(),
+            signature: sig.map(Into::into),
+        };
+        assert!(dj_trigger_matches(&t, &e("Strobe", Some("abc123")), None));
+        assert!(
+            !dj_trigger_matches(&t, &e("Strobe", Some("ffff")), None),
+            "same title, other recording"
+        );
+        assert!(
+            dj_trigger_matches(&t, &e("Strobe", None), None),
+            "no signature yet → title + artist"
+        );
     }
 
     /// P6.5.3 — timecode trigger fires the matching cue.

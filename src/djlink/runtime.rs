@@ -266,6 +266,10 @@ impl DjLink {
         self.lock.reset();
     }
 
+    pub fn follow_deck(&self) -> Option<u8> {
+        self.follow_deck
+    }
+
     pub fn set_follow_deck(&mut self, deck: Option<u8>) {
         self.follow_deck = deck;
         self.lock.reset();

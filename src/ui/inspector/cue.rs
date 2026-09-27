@@ -45,6 +45,7 @@ impl InspectorSection for CueSection {
         fire_mode_row(ui, cx, idx, &cue);
         quantize_row(ui, cx, idx, &cue);
         timecode_rows(ui, cx, idx, &cue);
+        djlink_trigger_rows(ui, cx, idx, &cue);
     }
 }
 
@@ -233,4 +234,168 @@ fn timecode_rows(ui: &mut Ui, cx: &mut SectionCx, idx: usize, cue: &crate::proje
             });
         }
     });
+}
+
+/// 011-T3.4 — the cue's DJ Link trigger: what on the DJ network fires it.
+/// Stored through `push_timing` (the whole-struct `CueTimingSnapshot`
+/// Reverse), so it undoes like every other timing field.
+fn djlink_trigger_rows(
+    ui: &mut Ui,
+    cx: &mut SectionCx,
+    idx: usize,
+    cue: &crate::project::schema::Cue,
+) {
+    use crate::modulators::djlink::DeckSel;
+    use crate::project::schema::DjTrigger;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Off,
+        TrackChange,
+        TrackMatch,
+        OnAir,
+        MasterChange,
+        Phrase,
+    }
+    let kind = match &cue.djlink_trigger {
+        None => Kind::Off,
+        Some(DjTrigger::TrackChange { .. }) => Kind::TrackChange,
+        Some(DjTrigger::TrackMatch { .. }) => Kind::TrackMatch,
+        Some(DjTrigger::OnAir { .. }) => Kind::OnAir,
+        Some(DjTrigger::MasterChange) => Kind::MasterChange,
+        Some(DjTrigger::Phrase { .. }) => Kind::Phrase,
+    };
+    let label = |k: Kind| match k {
+        Kind::Off => "Off",
+        Kind::TrackChange => "Track change",
+        Kind::TrackMatch => "Track match",
+        Kind::OnAir => "On air",
+        Kind::MasterChange => "Master change",
+        Kind::Phrase => "Phrase",
+    };
+    let deck = match &cue.djlink_trigger {
+        Some(DjTrigger::TrackChange { deck })
+        | Some(DjTrigger::TrackMatch { deck, .. })
+        | Some(DjTrigger::OnAir { deck }) => *deck,
+        _ => DeckSel::Master,
+    };
+    let mut staged: Option<Option<DjTrigger>> = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        ui.label(egui::RichText::new("DJ Link").color(theme::TEXT_SECONDARY))
+            .on_hover_text(
+                "Fire this cue from the DJ network. Needs Show \u{203A} DJ Link on; \
+                 On air needs a DJM on the Link; Track match needs metadata; \
+                 Phrase needs a rekordbox 6+ export. Quantize still applies.",
+            );
+        egui::ComboBox::from_id_salt(("cue_djl_kind", idx))
+            .selected_text(label(kind))
+            .show_ui(ui, |ui| {
+                for k in [
+                    Kind::Off,
+                    Kind::TrackChange,
+                    Kind::TrackMatch,
+                    Kind::OnAir,
+                    Kind::MasterChange,
+                    Kind::Phrase,
+                ] {
+                    if ui.selectable_label(k == kind, label(k)).clicked() && k != kind {
+                        staged = Some(match k {
+                            Kind::Off => None,
+                            Kind::TrackChange => Some(DjTrigger::TrackChange { deck }),
+                            Kind::TrackMatch => Some(DjTrigger::TrackMatch {
+                                deck,
+                                title: String::new(),
+                                artist: String::new(),
+                                signature: None,
+                            }),
+                            Kind::OnAir => Some(DjTrigger::OnAir { deck }),
+                            Kind::MasterChange => Some(DjTrigger::MasterChange),
+                            Kind::Phrase => Some(DjTrigger::Phrase {
+                                kind: "chorus".into(),
+                            }),
+                        });
+                    }
+                }
+            });
+        if matches!(kind, Kind::TrackChange | Kind::TrackMatch | Kind::OnAir) {
+            let deck_label = |d: DeckSel| match d {
+                DeckSel::Master => "master".to_string(),
+                DeckSel::Any => "any".to_string(),
+                DeckSel::Player(n) => format!("CDJ {n}"),
+            };
+            egui::ComboBox::from_id_salt(("cue_djl_deck", idx))
+                .selected_text(deck_label(deck))
+                .width(72.0)
+                .show_ui(ui, |ui| {
+                    let mut choices = vec![DeckSel::Master, DeckSel::Any];
+                    choices.extend((1..=6).map(DeckSel::Player));
+                    for d in choices {
+                        if ui.selectable_label(d == deck, deck_label(d)).clicked() && d != deck {
+                            let mut t = cue.djlink_trigger.clone();
+                            match t.as_mut() {
+                                Some(DjTrigger::TrackChange { deck })
+                                | Some(DjTrigger::TrackMatch { deck, .. })
+                                | Some(DjTrigger::OnAir { deck }) => *deck = d,
+                                _ => {}
+                            }
+                            staged = Some(t);
+                        }
+                    }
+                });
+        }
+    });
+    match &cue.djlink_trigger {
+        Some(DjTrigger::TrackMatch {
+            deck,
+            title,
+            artist,
+            signature,
+        }) => {
+            let (mut t, mut a) = (title.clone(), artist.clone());
+            let rt = ui
+                .horizontal(|ui| {
+                    ui.label(egui::RichText::new("Title").color(theme::TEXT_SECONDARY));
+                    ui.text_edit_singleline(&mut t)
+                })
+                .inner;
+            let ra = ui
+                .horizontal(|ui| {
+                    ui.label(egui::RichText::new("Artist").color(theme::TEXT_SECONDARY));
+                    ui.text_edit_singleline(&mut a)
+                })
+                .inner;
+            if (rt.lost_focus() && t != *title) || (ra.lost_focus() && a != *artist) {
+                staged = Some(Some(DjTrigger::TrackMatch {
+                    deck: *deck,
+                    title: t,
+                    artist: a,
+                    signature: signature.clone(),
+                }));
+            }
+            if signature.is_some() {
+                ui.weak("matched by track signature when the player reports one");
+            }
+        }
+        Some(DjTrigger::Phrase { kind }) => {
+            let mut k = kind.clone();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Phrase").color(theme::TEXT_SECONDARY));
+                egui::ComboBox::from_id_salt(("cue_djl_phrase", idx))
+                    .selected_text(k.clone())
+                    .show_ui(ui, |ui| {
+                        for p in ["intro", "verse", "chorus", "bridge", "outro", "up", "down"] {
+                            ui.selectable_value(&mut k, p.to_string(), p);
+                        }
+                    });
+            });
+            if k != *kind {
+                staged = Some(Some(DjTrigger::Phrase { kind: k }));
+            }
+        }
+        _ => {}
+    }
+    if let Some(new) = staged {
+        push_timing(cx, idx, cue, |s| s.djlink_trigger = new);
+    }
 }

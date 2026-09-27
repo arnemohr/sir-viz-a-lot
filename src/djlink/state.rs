@@ -142,6 +142,16 @@ pub enum DjEvent {
         number: u8,
         ip: Ipv4Addr,
     },
+    /// 011-T4.4 — metadata for `player`'s loaded track arrived.
+    Metadata {
+        player: u8,
+        info: std::sync::Arc<super::metadata::TrackInfo>,
+    },
+    /// 011-T5.5 — `player` entered a phrase of this kind (song structure).
+    Phrase {
+        player: u8,
+        kind: String,
+    },
 }
 
 /// The whole picture.

@@ -450,6 +450,27 @@ pub struct EffectInput<'a> {
     /// `prev_t_secs × bpm` — that would reintroduce the tempo-step jump into
     /// `crossed` / `crossings`. `NaN` → fallback, as for [`Self::beats`].
     pub prev_beats: f64,
+    /// 011-T2.9 — the followed DJ Link deck (the tempo master), when DJ Link
+    /// is running; `None` otherwise (and in every still / test input).
+    pub deck: Option<&'a DeckContext>,
+}
+
+/// 011-T2.9 — what an effect may know about the deck the show follows.
+/// Edge-like facts are wrapping sequence counters (compare with the value
+/// you saw last frame), as with `AudioBands::onset_seq`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DeckContext {
+    pub number: u8,
+    pub playing: bool,
+    pub on_air: bool,
+    /// 1–4, 0 unknown.
+    pub beat_in_bar: u8,
+    /// Bumps on every track change.
+    pub track_seq: u32,
+    /// Bumps on every beat packet.
+    pub beat_seq: u32,
+    /// Effective BPM (0 unknown).
+    pub bpm: f32,
 }
 
 /// Stage aspect used until the output surface reports a real size.
@@ -475,6 +496,7 @@ impl EffectInput<'static> {
         wall_clock_sod: None,
         beats: f64::NAN,
         prev_beats: f64::NAN,
+        deck: None,
     };
 }
 

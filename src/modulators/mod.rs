@@ -144,7 +144,12 @@ pub struct TimeSample {
 
 impl TimeSample {
     pub fn from_clock(clock: &Clock) -> Self {
-        let now = std::time::Instant::now();
+        Self::from_clock_at(clock, std::time::Instant::now())
+    }
+
+    /// A sample at an explicit instant (011 Q9: the video path samples at
+    /// `Clock::video_instant(now)`).
+    pub fn from_clock_at(clock: &Clock, now: std::time::Instant) -> Self {
         Self {
             t: clock.elapsed_at(now).as_secs_f32(),
             bpm: clock.bpm(),

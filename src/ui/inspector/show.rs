@@ -607,9 +607,53 @@ fn djlink_rows(ui: &mut Ui, cx: &mut SectionCx) {
             ));
         }
     });
+    // 011 Q9 — latency compensation for every clock source: the rig and
+    // the video path sample the beat grid this far ahead (set by ear).
+    let (mut artnet_ms, mut video_ms) = cx.inputs.clock_offsets_ms;
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        ui.label(egui::RichText::new("Latency").color(theme::TEXT_SECONDARY))
+            .on_hover_text(
+                "Shift the beat grid ahead to compensate output latency: LEDs                  (Art-Net tick + strip) and projector lag differ, so each has                  its own offset. Tune by ear against the kick at soundcheck.",
+            );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let v = ui.add(egui::DragValue::new(&mut video_ms).range(-500..=500).suffix(" ms video"));
+            let a = ui.add(egui::DragValue::new(&mut artnet_ms).range(-500..=500).suffix(" ms LED"));
+            if (a.drag_stopped() || a.lost_focus() || v.drag_stopped() || v.lost_focus())
+                && (artnet_ms, video_ms) != cx.inputs.clock_offsets_ms
+            {
+                cx.act(crate::ui::UiAction::EmitCommand(
+                    crate::controls::Command::SetClockOffsets { artnet_ms, video_ms },
+                ));
+            }
+        });
+    });
     let Some(s) = summary else {
         return;
     };
+    // 011-T2.7 — which deck drives the clock.
+    let follow = cx.inputs.djlink_follow;
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        ui.label(egui::RichText::new("Follow").color(theme::TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = |f: Option<u8>| match f {
+                None => "tempo master".to_string(),
+                Some(n) => format!("CDJ {n}"),
+            };
+            egui::ComboBox::from_id_salt("djlink_follow")
+                .selected_text(label(follow))
+                .show_ui(ui, |ui| {
+                    for f in [None, Some(1), Some(2), Some(3), Some(4)] {
+                        if ui.selectable_label(f == follow, label(f)).clicked() && f != follow {
+                            cx.act(crate::ui::UiAction::EmitCommand(
+                                crate::controls::Command::SetDjLinkFollow(f),
+                            ));
+                        }
+                    }
+                });
+        });
+    });
     let row = |ui: &mut Ui, label: &str, value: String, color: egui::Color32| {
         ui.horizontal(|ui| {
             ui.set_min_height(theme::ROW_H);

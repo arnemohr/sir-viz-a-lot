@@ -2254,6 +2254,7 @@ pub struct CueTimingSnapshot {
     pub fire_mode: crate::project::schema::CueFireMode,
     pub bpm_quantize: crate::project::schema::BpmQuantize,
     pub timecode_trigger: Option<crate::project::schema::TimecodePosition>,
+    pub djlink_trigger: Option<crate::project::schema::DjTrigger>,
     pub in_time_binding: Option<crate::project::schema::CcBinding>,
     pub hold_binding: Option<crate::project::schema::CcBinding>,
     pub out_time_binding: Option<crate::project::schema::CcBinding>,
@@ -2272,6 +2273,7 @@ impl CueTimingSnapshot {
             fire_mode: cue.fire_mode,
             bpm_quantize: cue.bpm_quantize,
             timecode_trigger: cue.timecode_trigger,
+            djlink_trigger: cue.djlink_trigger.clone(),
             in_time_binding: cue.in_time_binding.clone(),
             hold_binding: cue.hold_binding.clone(),
             out_time_binding: cue.out_time_binding.clone(),
@@ -2289,6 +2291,7 @@ impl CueTimingSnapshot {
         cue.fire_mode = self.fire_mode;
         cue.bpm_quantize = self.bpm_quantize;
         cue.timecode_trigger = self.timecode_trigger;
+        cue.djlink_trigger = self.djlink_trigger.clone();
         cue.in_time_binding = self.in_time_binding.clone();
         cue.hold_binding = self.hold_binding.clone();
         cue.out_time_binding = self.out_time_binding.clone();
@@ -8877,6 +8880,7 @@ mod tests {
                         None => BpmQuantize::Off,
                     },
                     timecode_trigger: None,
+                    djlink_trigger: None,
                     in_time_binding: None,
                     hold_binding: None,
                     out_time_binding: None,
