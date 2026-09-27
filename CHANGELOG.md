@@ -13,6 +13,24 @@ The v2 UI and the `v3` feature flag are gone; what shipped behind `v3` is
 now simply the app. See `specs/007-ui-overhaul.md` for the full spec and
 `specs/007-ui-overhaul-tasks.md` for the task-by-task landing record.
 
+### Added (011 — Pioneer Pro DJ Link)
+
+- **Follow Pioneer players** (Show ▸ DJ Link, off by default): rmap joins the
+  DJ network as a virtual player (player 4 if free, else 7+; it gives 4 up to a
+  real player and never sends commands) and sees every CDJ-2000NXS / NXS2 /
+  XDJ-1000 / XDJ-700 on the Link. Clock source ▸ **DJ Link** locks the show
+  clock's tempo and phase to the tempo master (receive-timestamped, ~1 ms rms
+  on real captures); a silent master freewheels.
+- **Browser ▸ Decks**: tempo, beat, master / on-air, title and phrase per deck.
+  Metadata comes from the players' database (dbserver), or from the stick over
+  NFS when four players leave no free player number.
+- **DJ Link cue triggers** (schema v21): track change, track match (title +
+  artist, or the rekordbox track signature), on air, master change, phrase
+  (intro / verse / chorus / … from rekordbox 6 phrase analysis).
+- **`Modulator::DjLink`** binding source (master BPM, beat in bar, playing /
+  on air per deck); `EffectInput.deck` for deck-aware effects.
+- **Latency offsets** for LEDs and video (Show ▸ DJ Link ▸ Latency).
+
 ### Changed (011 M0 — clock phase continuity)
 
 - **The beat grid is a stored accumulator.** `Clock::beats()` replaces

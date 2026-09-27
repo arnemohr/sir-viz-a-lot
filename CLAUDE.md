@@ -15,6 +15,7 @@ Nested `CLAUDE.md` files live next to the code they govern; Claude Code auto-loa
 - **`src/project/CLAUDE.md`** — scene snapshot invariants (`restore_scene` ≠ `restore`, `snapshots_share_layer_topology` gating); `Mutation` Reverse-storage rules (whole-enum, effects-vec, snapshot); the `Command` vs `Mutation` separation.
 - **`src/render/CLAUDE.md`** — GPU bring-up split (device before surface), per-frame render-graph order (including the Look chain — the per-layer `Vec<EffectNode>` that is the unified treatment + effects surface), surface-acquisition outcome mapping, the `panic_restore` frame wrapper, build-time WGSL validation.
 - **`src/ui/CLAUDE.md`** — the 007 workspace shell: the five regions and the panel-declaration order that produces them; the three registries (inspector section / browser section / stage overlay) and the "add a section in 2 files" recipe; `SectionCx`'s borrowing rules (mutations not field writes, `cx.select` not `scene.selected`); and the invariant that `Selection` is the single source of truth.
+- **`src/djlink/CLAUDE.md`** — Pro DJ Link (spec 011): clean-room rule, total parsers (release-show aborts on panic), never send commands, frame-thread state + receive-timestamped clock lock, off-frame-thread drop.
 - **`src/rig/CLAUDE.md`** — the Rig data/runtime/UI split; coherence rules (stage-normalised placement, wiring order = address order, universe-rollover pixel counts, colour order applied at pack time); what is and isn't wired (no GPU lighting tap yet; `LumaKey`/`ChromaKey` mask nodes are no-ops).
 
 ## Commands
@@ -60,6 +61,7 @@ Heavier checks (clippy `--all-features`, the full test suite, doctests) live in 
 
 - `gpu-tests` — opts in the headless-wgpu golden-image harness (`tests/headless_gpu.rs`). Off by default so `cargo test` stays CPU-only. Do not promote to default.
 - `audio` (`cpal` + `rustfft`), `midi` (`midir`), `osc` (`rosc`), `lighting` (`artnet_protocol`) — M7 input sources plus Art-Net DMX output. All four are default-on (007-T0.4): the Rig (fixtures, strips, panels) and audio-reactive modulation are first-class, table-stakes surfaces, not opt-in extras. `cargo build --no-default-features` still compiles with all of them stripped out for a leaner binary.
+- `djlink` (`libc`) — Pioneer Pro DJ Link input (spec 011): discovery, beats, CDJ status, a virtual player, dbserver metadata, NFS media. Default-on (Q4); the runtime switch `[djlink] enabled` in `rmap.toml` defaults to **off**, so a default build never touches a DJ network until the operator opts in.
 
 ## Architecture (big picture)
 

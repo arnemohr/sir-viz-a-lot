@@ -127,6 +127,40 @@ Use this top-to-bottom before doors; aim for under five minutes once you know yo
     stays at zero, the OSC datagram isn't reaching rmap (firewall? wrong
     port?) — debug with the macOS `nc -u -l <port>` listener.
 
+## Pioneer DJ Link (011)
+
+Skip if the booth has no Pioneer players on a network cable to the Mac.
+rmap joins the DJ network as a *virtual player* — it announces itself and
+listens; it never sends a command to a player.
+
+25b. **Cabling** — The players and the Mac must be on one switch (or the
+    DJM's LAN ports). An Allen & Heath Xone mixer is *not* on the Link:
+    the players still need their own switch. rekordbox must **not** run on
+    this Mac (it holds ports 50000–50002).
+25c. **Enable** — Show ▸ DJ Link ▸ *Follow Pioneer players*. On first run
+    macOS may ask to allow incoming network connections — allow it, or status
+    packets (tempo master, track, on-air) never arrive. Within ~5 s the rows
+    show the network interface (`en…  169.254.x.x`) and `rmap: player 4`
+    (or `player 7+` if 4 is taken by a real player — rmap gives 4 up to a
+    player that boots as 4).
+25d. **Decks** — Every player appears in Browser ▸ Decks. Play a
+    rekordbox-analysed track: ▶, BPM, beat pips 1–4 and `M` on the tempo
+    master. The title appears after a second or two (dbserver; with four real
+    players it comes from the stick over NFS instead). Unanalysed tracks and
+    CDs send no beats — the clock then freewheels.
+25e. **Clock** — Top bar clock source ▸ *DJ Link*. `♩` follows the master's
+    BPM; Show ▸ DJ Link ▸ *Clock lock* shows `CDJ n · x ms rms` (≤ 5 ms is
+    healthy). Taps are ignored with a toast while DJ Link drives the clock.
+    Pull the master's Ethernet: the clock keeps its tempo and phase and the
+    top bar shows `⚠ no signal`; plug back in and it re-locks.
+25f. **Latency** — Show ▸ DJ Link ▸ *Latency*: tune the **LED** offset until
+    strip beats land on the kick in the room, then the **video** offset for the
+    projector. Positive values sample the grid ahead. Saved in `rmap.toml`.
+25g. **Cue triggers** — A cue with a DJ Link trigger (Cue inspector ▸ DJ
+    Link: track change / track match / on air / master change / phrase) fires
+    on the event; its Quantize still applies. *On air* needs a DJM on the
+    Link; *Phrase* needs a rekordbox 6+ export with phrase analysis.
+
 ## Audio feature (v1.1)
 
 25b. **Audio feature compiled in?** — `audio` is default-on (007-T0.4), so

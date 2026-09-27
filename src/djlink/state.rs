@@ -182,7 +182,15 @@ pub struct DjLinkState {
     /// DJM on-air packets were seen (then status flags are not trusted
     /// for on-air, the mixer is).
     pub mixer_on_air_seen: bool,
+    /// 011-T1.7 — keep-alives that arrived twice within [`DUPLICATE_WINDOW`]:
+    /// the Mac is on the DJ network through two interfaces (Wi-Fi *and*
+    /// Ethernet), so every packet counts double. Surfaced in Diagnostics.
+    pub duplicates: u64,
 }
+
+/// Two keep-alives from one device closer than this are a duplicate (a CDJ
+/// sends one every ~2 s, a mixer every ~1.5 s).
+pub const DUPLICATE_WINDOW: Duration = Duration::from_millis(200);
 
 impl DjLinkState {
     pub fn new() -> Self {
@@ -236,6 +244,12 @@ impl DjLinkState {
                 number: k.device,
                 ip: k.ip,
             });
+        }
+        if let Some(prev) = self.devices.get(&k.device) {
+            if prev.ip == k.ip && r.rx.saturating_duration_since(prev.last_seen) < DUPLICATE_WINDOW
+            {
+                self.duplicates += 1;
+            }
         }
         let fresh = !self.devices.contains_key(&k.device);
         self.devices.insert(
@@ -514,6 +528,18 @@ mod tests {
         st.expire(t0 + Duration::from_secs(13), &mut ev);
         assert_eq!(ev, vec![DjEvent::DeviceLost(2)]);
         assert!(st.devices.is_empty());
+    }
+
+    #[test]
+    fn doubled_keepalives_are_counted_as_duplicates() {
+        let t0 = Instant::now();
+        let mut st = DjLinkState::new();
+        let mut ev = Vec::new();
+        let k = keepalive(2, [169, 254, 0, 2]);
+        st.apply(&rx(t0, 0, PORT_ANNOUNCE, [169, 254, 0, 2], &k), &mut ev);
+        st.apply(&rx(t0, 1, PORT_ANNOUNCE, [169, 254, 0, 2], &k), &mut ev);
+        st.apply(&rx(t0, 2000, PORT_ANNOUNCE, [169, 254, 0, 2], &k), &mut ev);
+        assert_eq!(st.duplicates, 1);
     }
 
     #[test]

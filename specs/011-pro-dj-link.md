@@ -1,6 +1,6 @@
 # 011 — Pro DJ Link input (native Rust port of beat-link core)
 
-Status: **draft for decision**. This is a planning doc with no implementation. Author: Claude, with Arne, 2026-09-24.
+Status: **implemented** (branch `011-pro-dj-link`, 2026-09-27) except the hardware-in-the-loop runs; see `011-pro-dj-link-tasks.md` for status and `011-pro-dj-link-sources.md` for the clean-room log and deviations. Originally a planning doc. Author: Claude, with Arne, 2026-09-24.
 
 **Rev 2 (2026-09-27).** Folds in two Fable reviews (code/design and protocol) and the conversation decisions:
 - rmap stays a **virtual player**: keep-alives only, never commands.

@@ -1513,6 +1513,25 @@ fn apply_command(state: &mut EditingState, event: Command) -> SideEffect {
             }
             SideEffect::None
         }
+        Command::SetDjLinkInterface(iface) => {
+            #[cfg(feature = "djlink")]
+            {
+                let mut prefs = prefs::UserPrefs::load();
+                prefs.djlink.interface = iface;
+                if let Err(err) = prefs.save() {
+                    tracing::warn!(%err, "failed to persist DJ Link interface");
+                }
+                if let Some(d) = state.djlink.take() {
+                    stop_djlink(d);
+                    // The old sockets close on the helper thread; SO_REUSEPORT
+                    // lets the new ones bind meanwhile.
+                    state.djlink = start_djlink(&prefs.djlink);
+                }
+            }
+            #[cfg(not(feature = "djlink"))]
+            let _ = iface;
+            SideEffect::None
+        }
         Command::SetDjLinkFollow(deck) => {
             #[cfg(feature = "djlink")]
             {
@@ -5573,6 +5592,8 @@ fn handle_editing_window_event(
                     djlink: state.djlink.as_ref().map(|d| d.summary()),
                     #[cfg(feature = "djlink")]
                     djlink_follow: state.djlink.as_ref().and_then(|d| d.follow_deck()),
+                    #[cfg(feature = "djlink")]
+                    djlink_interface: state.djlink.as_ref().and_then(|d| d.pinned_interface()),
                     clock_offsets_ms: state.clock.output_offsets(),
                     #[cfg(feature = "lighting")]
                     dmx_packet_rate: state

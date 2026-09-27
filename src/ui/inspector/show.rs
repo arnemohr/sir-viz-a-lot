@@ -667,7 +667,35 @@ fn djlink_rows(ui: &mut Ui, cx: &mut SectionCx) {
         (Some(n), Some(ip)) => format!("{n} {ip}"),
         _ => "waiting for a player\u{2026}".into(),
     };
-    row(ui, "Network", iface, theme::TEXT_TERTIARY);
+    // 011-T1.9 / Q12 — auto-pick (the interface a player is seen on), or
+    // pin one; pinning restarts DJ Link.
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_H);
+        ui.label(egui::RichText::new("Network").color(theme::TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let pinned = cx.inputs.djlink_interface.clone();
+            egui::ComboBox::from_id_salt("djlink_iface")
+                .selected_text(pinned.clone().unwrap_or_else(|| "auto".into()))
+                .width(64.0)
+                .show_ui(ui, |ui| {
+                    let mut choices: Vec<Option<String>> = vec![None];
+                    choices.extend(s.interfaces.iter().cloned().map(Some));
+                    for c in choices {
+                        let label = c.clone().unwrap_or_else(|| "auto".into());
+                        if ui.selectable_label(c == pinned, label).clicked() && c != pinned {
+                            cx.act(crate::ui::UiAction::EmitCommand(
+                                crate::controls::Command::SetDjLinkInterface(c),
+                            ));
+                        }
+                    }
+                });
+            ui.label(
+                egui::RichText::new(iface)
+                    .monospace()
+                    .color(theme::TEXT_TERTIARY),
+            );
+        });
+    });
     let phase_color = if s.status.own_number.is_some() {
         theme::LIVE
     } else if s.status.phase.starts_with("failed") {
@@ -743,6 +771,17 @@ fn djlink_rows(ui: &mut Ui, cx: &mut SectionCx) {
     }
     if s.devices.is_empty() {
         row(ui, "Devices", "none".into(), theme::TEXT_TERTIARY);
+    }
+    if s.duplicates > 0 {
+        row(
+            ui,
+            "Duplicates",
+            format!(
+                "{} \u{2014} two interfaces on the DJ network? Pin one",
+                s.duplicates
+            ),
+            theme::WARNING,
+        );
     }
     if let Some(e) = &s.meta_error {
         row(ui, "Metadata", e.clone(), theme::WARNING);

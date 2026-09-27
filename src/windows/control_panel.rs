@@ -280,6 +280,9 @@ pub struct ControlPanelInputs {
     /// 011-T1.10 — DJ Link snapshot for Show › DJ Link; `None` while off.
     #[cfg(feature = "djlink")]
     pub djlink: Option<crate::djlink::Summary>,
+    /// 011-T1.9 — the pinned DJ Link interface (`None` = auto).
+    #[cfg(feature = "djlink")]
+    pub djlink_interface: Option<String>,
     /// 011-T2.7 — the fixed deck DJ Link follows (`None` = tempo master).
     #[cfg(feature = "djlink")]
     pub djlink_follow: Option<u8>,

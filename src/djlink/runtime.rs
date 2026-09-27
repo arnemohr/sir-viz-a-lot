@@ -126,6 +126,10 @@ pub struct Summary {
     pub lock_rms_ms: f64,
     /// Last metadata problem (Tier 2), for Diagnostics.
     pub meta_error: Option<String>,
+    /// Doubled keep-alives (two interfaces on the DJ network).
+    pub duplicates: u64,
+    /// IPv4 interface names, for the pin picker.
+    pub interfaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -180,6 +184,10 @@ pub struct DjLink {
     lock: ClockLock,
     events: Vec<DjEvent>,
     follow_deck: Option<u8>,
+    /// Interface names at start (for the pin picker; enumeration is a
+    /// syscall, not something to repeat every frame).
+    interfaces: Vec<String>,
+    pinned: Option<String>,
 }
 
 impl DjLink {
@@ -250,6 +258,8 @@ impl DjLink {
             lock: ClockLock::new(),
             events: Vec::new(),
             follow_deck: cfg.follow_deck,
+            interfaces: net::interfaces().into_iter().map(|i| i.name).collect(),
+            pinned: cfg.interface.clone(),
         })
     }
 
@@ -378,6 +388,10 @@ impl DjLink {
         self.lock.reset();
     }
 
+    pub fn pinned_interface(&self) -> Option<String> {
+        self.pinned.clone()
+    }
+
     pub fn follow_deck(&self) -> Option<u8> {
         self.follow_deck
     }
@@ -439,6 +453,8 @@ impl DjLink {
             locked_to: self.lock.locked_deck(),
             lock_rms_ms: self.lock.stats.rms_error_beats * 60_000.0 / bpm.max(1.0),
             meta_error: self.meta_error.clone(),
+            duplicates: self.state.duplicates,
+            interfaces: self.interfaces.clone(),
         }
     }
 
